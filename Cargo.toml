@@ -39,7 +39,9 @@ arboard = { version = "3", default-features = false }
 # Reads the system's "lines to scroll per wheel notch" setting.
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
+# Optimized for size: 84 MB instead of 110 MB with opt-level 3 and thin LTO.
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = true
