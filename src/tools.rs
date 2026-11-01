@@ -1,0 +1,536 @@
+//! The web tools offered to the model when the globe is on: `web_search` and `web_get`, from
+//! haico's `tools/web.rs`.
+
+use crate::readable;
+use crate::store::Search;
+use reqwest::header::HeaderValue;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The Firefox release the web tools impersonate. A user agent that trails the real release
+/// train by too many versions is itself a bot signal, so bump it now and then.
+const FIREFOX_VERSION: &str = "153";
+/// How long cookies are kept: long enough that an anti-bot cookie earned on one fetch is still
+/// there for the next few, short enough not to carry tracking cookies around for hours.
+const COOKIE_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest page text handed back by web_get, in bytes; cut at a line boundary.
+pub const MAX_PAGE_BYTES: usize = 65536;
+/// Results web_search returns when the model does not ask for a number.
+const DEFAULT_RESULTS: usize = 10;
+const TINYFISH_URL: &str = "https://api.search.tinyfish.ai";
+
+/// The tool definitions, in the OpenAI `tools` format.
+pub fn definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the web by keywords. Returns titles, URLs and snippets. If the snippets answer the question, you are done; otherwise read the most promising result with web_get.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "The search query" },
+                        "max_results": { "type": "integer", "description": "Maximum number of results (default 10)" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web_get",
+                "description": "Fetch a web page by its exact URL and return its readable text (navigation, ads and other page chrome removed).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "The URL to fetch" }
+                    },
+                    "required": ["url"]
+                }
+            }
+        }
+    ])
+}
+
+/// What a tool call came to: text for the model, and whether it is a failure.
+pub struct Output {
+    pub text: String,
+    pub error: bool,
+}
+
+impl Output {
+    fn ok(text: String) -> Self {
+        Output { text, error: false }
+    }
+    fn err(text: String) -> Self {
+        Output { text, error: true }
+    }
+}
+
+/// A short human label for a call, shown on its card: the query or the URL.
+pub fn label(name: &str, arguments: &str) -> String {
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let key = if name == "web_search" { "query" } else { "url" };
+    args[key].as_str().map(str::to_string).unwrap_or_else(|| arguments.to_string())
+}
+
+/// The web client, kept for the whole session so connections are pooled and cookies survive
+/// from one fetch to the next.
+#[derive(Clone)]
+pub struct WebTools {
+    client: reqwest::Client,
+}
+
+impl WebTools {
+    pub fn new() -> Self {
+        WebTools { client: browser_client() }
+    }
+
+    pub async fn call(&self, search: &Search, name: &str, arguments: &str) -> Output {
+        let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
+            Ok(v) => v,
+            Err(e) => return Output::err(format!("The arguments are not valid JSON: {e}")),
+        };
+        match name {
+            "web_search" => {
+                let Some(query) = args["query"].as_str().filter(|q| !q.trim().is_empty()) else {
+                    return Output::err("web_search needs a `query`.".into());
+                };
+                let max = args["max_results"].as_u64().map(|n| n.clamp(1, 50) as usize).unwrap_or(DEFAULT_RESULTS);
+                self.search(search, query, max).await
+            }
+            "web_get" => {
+                let Some(url) = args["url"].as_str().filter(|u| !u.trim().is_empty()) else {
+                    return Output::err("web_get needs a `url`.".into());
+                };
+                self.get(url.trim()).await
+            }
+            other => Output::err(format!("There is no tool named `{other}`.")),
+        }
+    }
+
+    async fn get(&self, url: &str) -> Output {
+        let parsed = match url::Url::parse(url) {
+            Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
+            Ok(_) => return Output::err(format!("Only http and https URLs can be fetched: {url}")),
+            Err(e) => return Output::err(format!("Invalid URL {url}: {e}")),
+        };
+        let response = match self.client.get(parsed.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => return Output::err(format!("Failed to fetch {url}: {e}")),
+        };
+        let final_url = response.url().to_string();
+        // A redirect to another host is reported rather than followed silently: the model asked
+        // for one site and should know it is reading another.
+        if response.url().host_str() != parsed.host_str() {
+            return Output::ok(format!(
+                "The URL redirected to a different host: {final_url}\nRequest that URL if you want to read it."
+            ));
+        }
+        if let Some(reason) = blocked_reason(response.status(), response.headers()) {
+            return Output::err(format!("Failed to fetch {final_url}: {reason}"));
+        }
+        let html = match response.text().await {
+            Ok(t) => t,
+            Err(e) => return Output::err(format!("Failed to read {final_url}: {e}")),
+        };
+        // Readability and html2text are CPU work; keep it off the async workers.
+        let page_url = final_url.clone();
+        let text = tokio::task::spawn_blocking(move || readable::html_to_text(&html, &page_url)).await.unwrap_or_default();
+        let text = if text.len() > MAX_PAGE_BYTES {
+            let head = truncate_at_boundary(&text, MAX_PAGE_BYTES);
+            let end = head.rfind('\n').unwrap_or(head.len());
+            format!("{}\n\n[Page truncated]", &text[..end])
+        } else {
+            text
+        };
+        Output::ok(format!("URL: {final_url}\n\n=== Page Content ===\n\n{text}"))
+    }
+
+    async fn search(&self, search: &Search, query: &str, max: usize) -> Output {
+        match search.engine.as_str() {
+            "tinyfish" if !search.tinyfish_key.trim().is_empty() => self.tinyfish(search.tinyfish_key.trim(), query, max).await,
+            "tinyfish" => Output::err("Tinyfish search is chosen in Settings, but no API key is set.".into()),
+            "searxng" if !search.searxng_url.trim().is_empty() => {
+                self.searxng(search.searxng_url.trim().trim_end_matches('/'), query, max).await
+            }
+            "searxng" => Output::err("SearxNG search is chosen in Settings, but no instance URL is set.".into()),
+            _ => self.duckduckgo(query, max).await,
+        }
+    }
+
+    async fn duckduckgo(&self, query: &str, max: usize) -> Output {
+        let url = url::Url::parse_with_params("https://html.duckduckgo.com/html/", [("q", query)]).expect("static URL");
+        // Looks like the search form on duckduckgo.com was submitted, so the Referer and
+        // Sec-Fetch-Site have to agree with each other.
+        let response = match self
+            .client
+            .get(url)
+            .header(reqwest::header::REFERER, "https://duckduckgo.com/")
+            .header("Sec-Fetch-Site", "same-site")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Output::err(format!("Failed to fetch search results: {e}")),
+        };
+        let status = response.status();
+        let html = match response.text().await {
+            Ok(t) => t,
+            Err(e) => return Output::err(format!("Failed to read search results: {e}")),
+        };
+        // Requests DuckDuckGo flags as automated get an HTTP 202 CAPTCHA page instead of results.
+        if status == reqwest::StatusCode::ACCEPTED || html.contains("anomaly-modal") {
+            return Output::err(format!(
+                "DuckDuckGo blocked this search with a bot-detection challenge (HTTP {}). Web search is unavailable for now.",
+                status.as_u16()
+            ));
+        }
+        let results = parse_duckduckgo(&html, max);
+        Output::ok(format_results(query, &results))
+    }
+
+    async fn searxng(&self, base: &str, query: &str, max: usize) -> Output {
+        let Ok(search_url) = url::Url::parse_with_params(&format!("{base}/search"), [("q", query)]) else {
+            return Output::err(format!("The SearxNG URL in Settings is not valid: {base}"));
+        };
+        // JSON is not in SearxNG's default formats, so fall back to the HTML page when refused.
+        let mut json_url = search_url.clone();
+        json_url.query_pairs_mut().append_pair("format", "json");
+        if let Ok(response) = self.client.get(json_url).header(reqwest::header::ACCEPT, "application/json").send().await
+            && response.status().is_success()
+            && let Ok(body) = response.text().await
+            && let Ok(parsed) = serde_json::from_str::<SearxngResponse>(&body)
+        {
+            let results: Vec<SearchResult> = parsed
+                .results
+                .into_iter()
+                .take(max)
+                .map(|r| SearchResult { title: r.title, url: r.url, snippet: r.content })
+                .collect();
+            return Output::ok(format_results(query, &results));
+        }
+        let html = match self.client.get(search_url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(r) => r.text().await.unwrap_or_default(),
+            Err(e) => return Output::err(format!("SearxNG at {base} failed: {e}")),
+        };
+        let results = parse_searxng_html(&html, max);
+        if results.is_empty() && !html.contains("id=\"urls\"") && !html.contains("id=\"results\"") {
+            return Output::err(format!(
+                "SearxNG at {base} did not return a results page: it may be behind an anti-bot challenge, or the URL is not a SearxNG instance."
+            ));
+        }
+        Output::ok(format_results(query, &results))
+    }
+
+    async fn tinyfish(&self, key: &str, query: &str, max: usize) -> Output {
+        let url = url::Url::parse_with_params(TINYFISH_URL, [("query", query)]).expect("static URL");
+        let response = match self.client.get(url).header("X-API-Key", key).header(reqwest::header::ACCEPT, "application/json").send().await {
+            Ok(r) => r,
+            Err(e) => return Output::err(format!("Failed to reach Tinyfish search: {e}")),
+        };
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let reason = match status.as_u16() {
+                401 => "the API key was rejected; check it in Settings.".to_string(),
+                402 => "the free daily allowance is used up and the wallet is empty.".to_string(),
+                429 => "too many searches in the last minute; wait a minute before searching again.".to_string(),
+                _ => truncate_at_boundary(body.trim(), 1000).to_string(),
+            };
+            return Output::err(format!("Tinyfish search failed (HTTP {}): {reason}", status.as_u16()));
+        }
+        let parsed: TinyfishResponse = match serde_json::from_str(&body) {
+            Ok(p) => p,
+            Err(e) => return Output::err(format!("Tinyfish returned an unreadable answer: {e}")),
+        };
+        let results: Vec<SearchResult> = parsed
+            .results
+            .into_iter()
+            .take(max)
+            .map(|r| SearchResult {
+                title: r.title,
+                url: r.url,
+                // The date leads: a model judging whether a page is current has nothing else.
+                snippet: match r.date.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                    Some(date) => format!("[{date}] {}", r.snippet),
+                    None => r.snippet,
+                },
+            })
+            .collect();
+        Output::ok(format_results(query, &results))
+    }
+}
+
+struct SearchResult {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn format_results(query: &str, results: &[SearchResult]) -> String {
+    if results.is_empty() {
+        return format!("No search results found for query: '{query}'");
+    }
+    let body = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. {}\n   URL: {}\n   {}\n", i + 1, r.title, if r.url.is_empty() { "N/A" } else { &r.url }, r.snippet))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Search results for '{query}' ({} results):\n\n{body}", results.len())
+}
+
+fn parse_duckduckgo(html: &str, max: usize) -> Vec<SearchResult> {
+    use scraper::{Html, Selector};
+    let document = Html::parse_document(html);
+    let result_sel = Selector::parse(".result").unwrap();
+    let title_sel = Selector::parse(".result__a").unwrap();
+    let snippet_sel = Selector::parse(".result__snippet").unwrap();
+    let url_sel = Selector::parse(".result__url").unwrap();
+    let text = |e: scraper::ElementRef| e.text().collect::<String>().trim().to_string();
+
+    let mut results = Vec::new();
+    for result in document.select(&result_sel).take(max) {
+        let title = result.select(&title_sel).next().map(text).unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let snippet = result.select(&snippet_sel).next().map(text).unwrap_or_default();
+        let url = result
+            .select(&url_sel)
+            .next()
+            .map(|e| resolve_result_url(e.value().attr("href"), &e.text().collect::<String>()))
+            .filter(|u| !u.is_empty())
+            // Some layouts only carry the target on the title link.
+            .or_else(|| result.select(&title_sel).next().map(|e| resolve_result_url(e.value().attr("href"), "")))
+            .unwrap_or_default();
+        results.push(SearchResult { title, url, snippet });
+    }
+    results
+}
+
+/// SearxNG's "simple" theme: `<article class="result">`, the target on the `<h3>` link and
+/// repeated on the `a.url_header` wrapper (`a.url_wrapper` on older versions).
+fn parse_searxng_html(html: &str, max: usize) -> Vec<SearchResult> {
+    use scraper::{Html, Selector};
+    let document = Html::parse_document(html);
+    let result_sel = Selector::parse(".result").unwrap();
+    let title_sel = Selector::parse("h3 a").unwrap();
+    let url_sel = Selector::parse("a.url_header, a.url_wrapper").unwrap();
+    let snippet_sel = Selector::parse("p.content").unwrap();
+
+    let mut results = Vec::new();
+    for result in document.select(&result_sel) {
+        if results.len() >= max {
+            break;
+        }
+        let title_el = result.select(&title_sel).next();
+        let title = title_el.map(|e| e.text().collect::<String>()).unwrap_or_default().trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let url = title_el
+            .map(|e| resolve_result_url(e.value().attr("href"), ""))
+            .filter(|u| !u.is_empty())
+            .or_else(|| result.select(&url_sel).next().map(|e| resolve_result_url(e.value().attr("href"), "")))
+            .unwrap_or_default();
+        let snippet = result
+            .select(&snippet_sel)
+            .next()
+            .map(|e| e.text().collect::<String>())
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        results.push(SearchResult { title, url, snippet });
+    }
+    results
+}
+
+/// A result's URL made absolute. DuckDuckGo prints it without a scheme and wraps the target in
+/// a protocol-relative redirect (`//duckduckgo.com/l/?uddg=<target>`); the decoded target wins,
+/// then the display text with https:// put in front.
+fn resolve_result_url(href: Option<&str>, display_text: &str) -> String {
+    if let Some(href) = href {
+        let absolute = if href.starts_with("//") { format!("https:{href}") } else { href.to_string() };
+        if let Ok(parsed) = url::Url::parse(&absolute) {
+            if let Some((_, target)) = parsed.query_pairs().find(|(key, _)| key == "uddg") {
+                return target.into_owned();
+            }
+            if parsed.scheme() == "http" || parsed.scheme() == "https" {
+                return absolute;
+            }
+        }
+    }
+    let text = display_text.trim();
+    if text.is_empty() || text.starts_with("http://") || text.starts_with("https://") {
+        text.to_string()
+    } else {
+        format!("https://{text}")
+    }
+}
+
+#[derive(Deserialize)]
+struct SearxngResponse {
+    #[serde(default)]
+    results: Vec<SearxngResult>,
+}
+
+#[derive(Deserialize)]
+struct SearxngResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct TinyfishResponse {
+    #[serde(default)]
+    results: Vec<TinyfishResult>,
+}
+
+#[derive(Deserialize)]
+struct TinyfishResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    snippet: String,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+/// Why a fetched page is not the page: a failing status, or Cloudflare's challenge marker
+/// (which it also sends with a 200). Read before the body, because a challenge page is still
+/// valid HTML and would otherwise be reported as a successful read.
+fn blocked_reason(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let challenged = headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("challenge"));
+    if challenged {
+        return Some(format!(
+            "blocked by a bot-detection challenge (HTTP {}). The page was not served; its content is not available",
+            status.as_u16()
+        ));
+    }
+    (!status.is_success()).then(|| format!("the server answered HTTP {status}"))
+}
+
+fn truncate_at_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// The header set a desktop Firefox sends for a top-level page load: many sites challenge or
+/// reject requests that look like a bare HTTP library. Only the headers are disguised; the TLS
+/// fingerprint is still reqwest's.
+fn browser_client() -> reqwest::Client {
+    use reqwest::header::{ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, HeaderMap, UPGRADE_INSECURE_REQUESTS};
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8"),
+    );
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.5"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate, br, zstd"));
+    headers.insert(UPGRADE_INSECURE_REQUESTS, HeaderValue::from_static("1"));
+    headers.insert("Sec-Fetch-Dest", HeaderValue::from_static("document"));
+    headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("navigate"));
+    headers.insert("Sec-Fetch-Site", HeaderValue::from_static("none"));
+    headers.insert("Sec-Fetch-User", HeaderValue::from_static("?1"));
+    headers.insert("Priority", HeaderValue::from_static("u=0, i"));
+    reqwest::Client::builder()
+        .user_agent(format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{v}.0) Gecko/20100101 Firefox/{v}.0", v = FIREFOX_VERSION))
+        .default_headers(headers)
+        .cookie_provider(Arc::new(ShortLivedJar::new(COOKIE_LIFETIME)))
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .expect("HTTP client")
+}
+
+/// A cookie jar emptied once its first cookie is `COOKIE_LIFETIME` old. Per jar rather than per
+/// cookie, because reqwest's `Jar` already does domain and path matching right.
+struct ShortLivedJar {
+    state: Mutex<(reqwest::cookie::Jar, Option<Instant>)>,
+    lifetime: Duration,
+}
+
+impl ShortLivedJar {
+    fn new(lifetime: Duration) -> Self {
+        ShortLivedJar { state: Mutex::new((reqwest::cookie::Jar::default(), None)), lifetime }
+    }
+
+    fn expire(&self, state: &mut (reqwest::cookie::Jar, Option<Instant>)) {
+        if state.1.is_some_and(|first| first.elapsed() >= self.lifetime) {
+            *state = (reqwest::cookie::Jar::default(), None);
+        }
+    }
+}
+
+impl reqwest::cookie::CookieStore for ShortLivedJar {
+    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &url::Url) {
+        let mut headers = headers.peekable();
+        if headers.peek().is_none() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.expire(&mut state);
+        state.1.get_or_insert_with(Instant::now);
+        reqwest::cookie::CookieStore::set_cookies(&state.0, &mut headers, url);
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<HeaderValue> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.expire(&mut state);
+        reqwest::cookie::CookieStore::cookies(&state.0, url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_duckduckgo_redirect() {
+        assert_eq!(
+            resolve_result_url(
+                Some("//duckduckgo.com/l/?uddg=https%3A%2F%2Frust%2Dlang.org%2Ftools%2Finstall%2F&rut=ae4a"),
+                "rust-lang.org/tools/install",
+            ),
+            "https://rust-lang.org/tools/install/"
+        );
+        assert_eq!(resolve_result_url(None, "example.com/page"), "https://example.com/page");
+    }
+
+    #[test]
+    fn names_a_cloudflare_challenge_even_on_a_200() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        assert!(blocked_reason(reqwest::StatusCode::OK, &headers).unwrap().contains("challenge"));
+        assert!(blocked_reason(reqwest::StatusCode::OK, &Default::default()).is_none());
+        assert!(blocked_reason(reqwest::StatusCode::NOT_FOUND, &Default::default()).unwrap().contains("404"));
+    }
+
+    #[test]
+    fn labels_show_the_query_or_url() {
+        assert_eq!(label("web_search", r#"{"query":"rust"}"#), "rust");
+        assert_eq!(label("web_get", r#"{"url":"https://a.b/"}"#), "https://a.b/");
+    }
+}

@@ -1,0 +1,41 @@
+[package]
+name = "haico_agent"
+version = "0.1.0"
+edition = "2024"
+description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by Servo."
+
+[dependencies]
+# The web engine. `no-wgl` renders through ANGLE (GL ES on Direct3D): Servo's WGL path reads
+# GL_VERSION before its context is current and panics. ANGLE needs libclang 19+ to build.
+# `bundled` bakes in Servo's resources and freetype, so the exe needs no resources folder.
+servo = { version = "0.7", default-features = false, features = ["bundled", "clipboard", "js_jit", "no-wgl"] }
+winit = "0.30.13"
+euclid = "0.22"
+url = "2.5"
+http = "1.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+log = "0.4"
+# Screenshots (HAICO_SCREENSHOT) and the window icon.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+# Compression and cookies are for the web tools, which present themselves as a browser.
+reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "brotli", "zstd", "cookies"] }
+# web_search parses result pages; web_get turns a page into reader-mode text (from haico).
+scraper = "0.29"
+ego-tree = "0.11"
+html2text = "0.17.1"
+dom_smoothie = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+anyhow = "1"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+base64 = "0.23"
+rfd = { version = "0.15", default-features = false, features = ["tokio"] }
+arboard = { version = "3", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

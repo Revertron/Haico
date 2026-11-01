@@ -1,0 +1,334 @@
+//! The OpenAI-compatible client, trimmed from haico's `llm.rs` to what chat needs: streaming
+//! with reasoning, retries of the server's own failures, and model listing (LM Studio's
+//! native API when the server is one).
+
+use crate::store::{Server, ServerKind, ToolCall};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const USER_AGENT: &str = concat!("Haico/", env!("CARGO_PKG_VERSION"));
+
+/// Waits before each retry of a request the server failed on its own account. Only tried
+/// while nothing of the reply has arrived yet: a half-shown answer is not silently replaced.
+const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+
+pub fn normalize_base_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/').to_string()
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    token: Option<String>,
+}
+
+/// A piece of the reply as it lands.
+pub enum Chunk {
+    Content(String),
+    Reasoning(String),
+    /// The request failed and is sent again after `delay`.
+    Retrying { error: String, delay: Duration },
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Reply {
+    pub content: String,
+    pub reasoning: String,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Value>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Folds one streamed `tool_calls` delta into the calls so far. Calls arrive in pieces keyed
+/// by `index`: the id and name first, the arguments a fragment at a time.
+fn merge_tool_calls(calls: &mut Vec<ToolCall>, deltas: &Value) {
+    for (n, delta) in deltas.as_array().into_iter().flatten().enumerate() {
+        let index = delta["index"].as_u64().map(|i| i as usize).unwrap_or(n);
+        while calls.len() <= index {
+            calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new(), result: None, error: false });
+        }
+        let call = &mut calls[index];
+        if let Some(id) = delta["id"].as_str().filter(|s| !s.is_empty()) {
+            call.id = id.to_string();
+        }
+        if let Some(name) = delta["function"]["name"].as_str() {
+            call.name.push_str(name);
+        }
+        if let Some(args) = delta["function"]["arguments"].as_str() {
+            call.arguments.push_str(args);
+        }
+    }
+}
+
+/// Calls that came without an id get one, since the tool results are matched up by it.
+fn finish_tool_calls(calls: &mut Vec<ToolCall>) {
+    calls.retain(|c| !c.name.is_empty());
+    for (i, call) in calls.iter_mut().enumerate() {
+        if call.id.is_empty() {
+            call.id = format!("call_{i}");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Transient(String);
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+// "Not now" rather than "not this": a timeout, a rate limit, the server-side family.
+fn status_is_transient(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
+fn is_transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<Transient>()
+            || cause.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
+    })
+}
+
+fn error_message(error: &Value) -> String {
+    error.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| error.to_string())
+}
+
+impl Client {
+    pub fn new(server: &Server) -> Self {
+        let http = reqwest::Client::builder().user_agent(USER_AGENT).build().expect("HTTP client");
+        let token = Some(server.token.trim().to_string()).filter(|t| !t.is_empty());
+        Client { http, base_url: normalize_base_url(&server.url), token }
+    }
+
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        self.auth(self.http.get(format!("{}{}", self.base_url, path)))
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        }
+    }
+
+    async fn status_error(response: reqwest::Response) -> anyhow::Error {
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return anyhow!("The server rejected the request (401 Unauthorized): check the server's API token in Settings.");
+        }
+        let body = response.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error").map(error_message))
+            .unwrap_or_else(|| body.trim().chars().take(500).collect());
+        let message = format!("The server returned {status}: {detail}");
+        if status_is_transient(status.as_u16()) { anyhow::Error::new(Transient(message)) } else { anyhow!(message) }
+    }
+
+    /// Streams a chat completion, handing each piece to `on_chunk` as it arrives. Servers that
+    /// ignore `"stream": true` are handled: the whole body is read as an ordinary completion.
+    pub async fn stream_chat(&self, mut body: Value, mut on_chunk: impl FnMut(Chunk)) -> Result<Reply> {
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true });
+        let mut attempt = 0;
+        loop {
+            let mut produced = false;
+            let result = self
+                .stream_once(&body, &mut |chunk| {
+                    produced = true;
+                    on_chunk(chunk)
+                })
+                .await;
+            match result {
+                Err(e) if !produced && attempt < RETRY_DELAYS.len() && is_transient(&e) => {
+                    let delay = RETRY_DELAYS[attempt];
+                    attempt += 1;
+                    on_chunk(Chunk::Retrying { error: format!("{e:#}"), delay });
+                    tokio::time::sleep(delay).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn stream_once(&self, body: &Value, on_chunk: &mut impl FnMut(Chunk)) -> Result<Reply> {
+        let mut response = self
+            .auth(self.http.post(format!("{}/v1/chat/completions", self.base_url)))
+            .json(body)
+            .send()
+            .await
+            .context("Could not reach the server")?;
+        if !response.status().is_success() {
+            return Err(Self::status_error(response).await);
+        }
+
+        let mut reply = Reply::default();
+        // Bytes, not a String: a network chunk can end inside a multi-byte character.
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut raw: Vec<u8> = Vec::new();
+        let mut saw_event = false;
+
+        'read: while let Some(bytes) = response.chunk().await.context("The connection dropped mid-reply")? {
+            raw.extend_from_slice(&bytes);
+            buffer.extend_from_slice(&bytes);
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(payload) = line.trim().strip_prefix("data:") else { continue };
+                let payload = payload.trim();
+                if payload == "[DONE]" {
+                    break 'read;
+                }
+                let Ok(event) = serde_json::from_str::<Value>(payload) else { continue };
+                saw_event = true;
+                if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
+                    bail!("The server reported an error: {}", error_message(error));
+                }
+                if let Some(usage) = event.get("usage").filter(|u| u.is_object()) {
+                    reply.usage = Some(usage.clone());
+                }
+                let choice = &event["choices"][0];
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    reply.finish_reason = Some(reason.to_string());
+                }
+                let delta = &choice["delta"];
+                // Models stream their chain of thought under either key.
+                for key in ["reasoning", "reasoning_content"] {
+                    if let Some(text) = delta[key].as_str().filter(|s| !s.is_empty()) {
+                        reply.reasoning.push_str(text);
+                        on_chunk(Chunk::Reasoning(text.to_string()));
+                    }
+                }
+                if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                    reply.content.push_str(text);
+                    on_chunk(Chunk::Content(text.to_string()));
+                }
+                if delta["tool_calls"].is_array() {
+                    merge_tool_calls(&mut reply.tool_calls, &delta["tool_calls"]);
+                }
+            }
+        }
+
+        if !saw_event {
+            let parsed: Value = serde_json::from_slice(&raw)
+                .map_err(|_| anyhow::Error::new(Transient("The server sent neither a stream nor a readable reply".into())))?;
+            if let Some(error) = parsed.get("error").filter(|e| !e.is_null()) {
+                bail!("The server reported an error: {}", error_message(error));
+            }
+            let message = &parsed["choices"][0]["message"];
+            reply.reasoning = ["reasoning_content", "reasoning"]
+                .iter()
+                .find_map(|k| message[*k].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or_default()
+                .to_string();
+            reply.content = message["content"].as_str().unwrap_or_default().to_string();
+            reply.finish_reason = parsed["choices"][0]["finish_reason"].as_str().map(str::to_string);
+            reply.usage = parsed.get("usage").filter(|u| u.is_object()).cloned();
+            merge_tool_calls(&mut reply.tool_calls, &message["tool_calls"]);
+            if !reply.reasoning.is_empty() {
+                on_chunk(Chunk::Reasoning(reply.reasoning.clone()));
+            }
+            if !reply.content.is_empty() {
+                on_chunk(Chunk::Content(reply.content.clone()));
+            }
+        }
+        finish_tool_calls(&mut reply.tool_calls);
+        Ok(reply)
+    }
+
+    /// One short non-streamed answer, for side questions such as naming a chat.
+    pub async fn complete(&self, body: Value) -> Result<String> {
+        let response = self
+            .auth(self.http.post(format!("{}/v1/chat/completions", self.base_url)))
+            .json(&body)
+            .send()
+            .await
+            .context("Could not reach the server")?;
+        if !response.status().is_success() {
+            return Err(Self::status_error(response).await);
+        }
+        let parsed: Value = response.json().await.context("Unreadable reply")?;
+        Ok(parsed["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// The models a server offers. LM Studio's native API is asked first when the server is
+    /// one, for what `/v1/models` cannot say; anything else gets the plain listing.
+    pub async fn list_models(&self, kind: &ServerKind) -> Result<Vec<ModelInfo>> {
+        if *kind == ServerKind::Lmstudio {
+            match self.lmstudio_models().await {
+                Ok(models) if !models.is_empty() => return Ok(models),
+                Ok(_) => {}
+                Err(e) => eprintln!("LM Studio model list failed, falling back to /v1/models: {e:#}"),
+            }
+        }
+        let response = self.get("/v1/models").send().await.context("Could not reach the server")?;
+        if !response.status().is_success() {
+            return Err(Self::status_error(response).await);
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            data: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+        }
+        let listed: Listed = response.json().await.context("Unreadable model list")?;
+        Ok(listed.data.into_iter().map(|m| ModelInfo { name: m.id.clone(), id: m.id, ..Default::default() }).collect())
+    }
+
+    async fn lmstudio_models(&self) -> Result<Vec<ModelInfo>> {
+        let response = self.get("/api/v1/models").send().await?;
+        if !response.status().is_success() {
+            return Err(Self::status_error(response).await);
+        }
+        let listed: Value = response.json().await?;
+        let mut models: Vec<ModelInfo> = listed["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| !m["type"].as_str().unwrap_or_default().starts_with("embedding"))
+            .filter_map(|m| {
+                let id = m["key"].as_str()?.to_string();
+                let instances = m["loaded_instances"].as_array().cloned().unwrap_or_default();
+                // A loaded instance's own window is what the requests actually get.
+                let loaded_ctx = instances.iter().find_map(|i| i["config"]["context_length"].as_u64());
+                let reasoning = m["capabilities"]["reasoning"]["allowed_options"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+                Some(ModelInfo {
+                    name: m["display_name"].as_str().unwrap_or(&id).to_string(),
+                    id,
+                    loaded: !instances.is_empty(),
+                    vision: m["capabilities"]["vision"].as_bool().unwrap_or(false),
+                    reasoning: reasoning.unwrap_or_default(),
+                    context_length: loaded_ctx.or(m["max_context_length"].as_u64()),
+                    params: m["params_string"].as_str().map(str::to_string),
+                    quant: m["quantization"]["name"].as_str().map(str::to_string),
+                })
+            })
+            .collect();
+        // Loaded first: those answer without a minute of loading.
+        models.sort_by(|a, b| b.loaded.cmp(&a.loaded).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok(models)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub loaded: bool,
+    pub vision: bool,
+    /// The levels the model's template accepts ("on", "off"), when the server says.
+    pub reasoning: Vec<String>,
+    pub context_length: Option<u64>,
+    pub params: Option<String>,
+    pub quant: Option<String>,
+}

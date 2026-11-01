@@ -1,0 +1,955 @@
+// Haico's page. Talks to Rust by console.log lines with a prefix (see shell.rs), and is
+// driven back through haico.recv(event).
+"use strict";
+
+const IPC = "\u0001haico:";
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function send(cmd, args = {}) {
+  console.log(IPC + JSON.stringify(Object.assign({ cmd }, args)));
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "html") node.innerHTML = value;
+    else if (key === "text") node.textContent = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+const S = {
+  config: null,
+  chats: [],
+  chat: null,            // the open chat, as the controller sent it; null for a new one
+  opts: { server: "", model: "", expert: "", thinking: null, web: false },
+  models: {},            // server name -> { list, error, loading }
+  attachments: [],       // { id, name, url }
+  filter: "",
+  openReasoning: new Set(), // "chatId:index" the user opened by hand; all start collapsed
+};
+
+// ---------------------------------------------------------------------------------------
+// Events from Rust
+
+window.haico = {
+  recv(event) {
+    const handler = handlers[event.ev];
+    if (handler) handler(event);
+    else console.warn("unknown event " + event.ev);
+  },
+};
+
+const handlers = {
+  init(e) {
+    S.config = e.config;
+    S.chats = e.chats;
+    const last = e.config.last || {};
+    S.opts = { server: last.server || "", model: last.model || "", expert: last.expert || "", thinking: null, web: !!last.web };
+    fixOpts();
+    renderChatList();
+    newChat();
+    ensureModels(S.opts.server);
+  },
+  config(e) {
+    S.config = e.config;
+    fixOpts();
+    S.models = {};
+    ensureModels(S.opts.server);
+    renderOptions();
+  },
+  chats(e) {
+    S.chats = e.chats;
+    renderChatList();
+    if (S.chat) {
+      const meta = S.chats.find((c) => c.id === S.chat.id);
+      if (meta) { S.chat.title = meta.title; $("#chat-title").textContent = meta.title; }
+    }
+  },
+  chat(e) {
+    const firstOpen = !S.chat || S.chat.id !== e.chat.id;
+    S.chat = e.chat;
+    S.opts = { server: e.chat.server, model: e.chat.model, expert: e.chat.expert, thinking: e.chat.thinking, web: !!e.chat.web };
+    fixOpts();
+    ensureModels(S.opts.server);
+    if (firstOpen) S.pin = null;
+    renderChat();
+    renderChatList();
+    if (e.turn) pinLastQuestion();
+    else if (firstOpen) { layoutPin(); scrollToBottom(); }
+    else layoutPin();
+  },
+  msg(e) {
+    if (!S.chat || S.chat.id !== e.chat_id) return;
+    const stick = !S.pin && nearBottom();
+    S.chat.messages[e.index] = e.msg;
+    S.chat.context_tokens = e.context_tokens;
+    const node = $(`.msg[data-index="${e.index}"]`);
+    const fresh = renderMessage(e.msg, e.index);
+    if (node) node.replaceWith(fresh); else $("#transcript").appendChild(fresh);
+    refreshLastActions();
+    renderContext();
+    layoutPin();
+    if (stick) scrollToBottom();
+  },
+  busy(e) {
+    if (S.chat && S.chat.id === e.chat_id) {
+      S.chat.busy = e.busy;
+      renderSendButton();
+      refreshLastActions();
+    }
+  },
+  models(e) {
+    S.models[e.server] = { list: e.models, error: e.error, loading: false };
+    if (e.server === S.opts.server) renderOptions();
+    if (popoverRefresh) popoverRefresh();
+  },
+  attachment(e) {
+    S.attachments.push({ id: e.id, name: e.name, url: e.url });
+    renderAttachments();
+    renderSendButton();
+  },
+  toast(e) { toast(e.text); },
+};
+
+// ---------------------------------------------------------------------------------------
+// Options: server, model, expert, thinking
+
+function fixOpts() {
+  const c = S.config;
+  if (!c) return;
+  if (!c.servers.some((s) => s.name === S.opts.server)) S.opts.server = c.servers[0] ? c.servers[0].name : "";
+  if (!c.experts.some((x) => x.name === S.opts.expert)) S.opts.expert = c.experts[0] ? c.experts[0].name : "";
+  renderOptions();
+}
+
+function ensureModels(server) {
+  if (!server || S.models[server]) return;
+  S.models[server] = { list: [], error: null, loading: true };
+  send("list_models", { server });
+}
+
+function currentModelInfo() {
+  const entry = S.models[S.opts.server];
+  return entry && entry.list.find((m) => m.id === S.opts.model);
+}
+
+function renderOptions() {
+  $("#server-label").textContent = S.opts.server || "No server";
+  $("#expert-label").textContent = S.opts.expert || "No expert";
+  const info = currentModelInfo();
+  $("#model-label").textContent = info ? info.name : (S.opts.model || "Server default");
+  const bits = [];
+  if (info) {
+    if (info.params) bits.push(info.params);
+    if (info.quant) bits.push(info.quant);
+    if (info.context_length) bits.push(formatTokens(info.context_length) + " context");
+    if (info.vision) bits.push("vision");
+  }
+  $("#model-info").textContent = bits.join(" · ");
+  const web = $("#web-btn");
+  web.classList.toggle("on", S.opts.web);
+  web.title = S.opts.web ? "Web search on: the model can search and read pages" : "Web search off";
+  const thinking = $("#thinking-btn");
+  const levels = info ? info.reasoning : [];
+  thinking.classList.toggle("hidden", !(levels && levels.length > 1));
+  thinking.classList.toggle("on", S.opts.thinking === true);
+  $("#thinking-label").textContent =
+    S.opts.thinking === true ? "Thinking on" : S.opts.thinking === false ? "Thinking off" : "Thinking";
+  renderContext();
+}
+
+function renderContext() {
+  const info = currentModelInfo();
+  const used = S.chat && S.chat.context_tokens;
+  const box = $("#ctx");
+  if (!info || !info.context_length || !used) { box.classList.add("hidden"); return; }
+  const pct = Math.min(100, Math.round((used / info.context_length) * 100));
+  box.classList.remove("hidden");
+  box.classList.toggle("warn", pct >= 70 && pct < 90);
+  box.classList.toggle("full", pct >= 90);
+  $("#ctx-fill").style.width = Math.max(pct, 2) + "%";
+  $("#ctx-label").textContent = `${pct}% · ${formatTokens(used)} / ${formatTokens(info.context_length)}`;
+}
+
+function formatTokens(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + "M";
+  if (n >= 1000) return Math.round(n / 1000) + "K";
+  return String(n);
+}
+
+// ---------------------------------------------------------------------------------------
+// Sidebar
+
+function renderChatList() {
+  const list = $("#chat-list");
+  list.textContent = "";
+  const q = S.filter.trim().toLowerCase();
+  const chats = S.chats.filter((c) => !q || c.title.toLowerCase().includes(q));
+  if (!chats.length) {
+    list.appendChild(el("div", { class: "list-empty", text: q ? "No chats match." : "No chats yet." }));
+    return;
+  }
+  let group = null;
+  for (const chat of chats) {
+    const label = dayGroup(chat.updated);
+    if (label !== group) {
+      group = label;
+      list.appendChild(el("div", { class: "group-label", text: label }));
+    }
+    const item = el("div", {
+      class: "chat-item" + (S.chat && S.chat.id === chat.id ? " active" : ""),
+      title: chat.title,
+      onclick: () => openChat(chat.id),
+    },
+      el("span", { class: "title", text: chat.title }),
+      chat.busy ? el("span", { class: "busy-dot" }) : null,
+      el("button", {
+        class: "more i-dots-horizontal", title: "More",
+        onclick: (ev) => { ev.stopPropagation(); chatMenu(ev.currentTarget, chat.id, item); },
+      }),
+    );
+    list.appendChild(item);
+  }
+}
+
+function dayGroup(ms) {
+  const day = 86400000;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const t = today.getTime();
+  if (ms >= t) return "Today";
+  if (ms >= t - day) return "Yesterday";
+  if (ms >= t - 7 * day) return "Previous 7 days";
+  if (ms >= t - 30 * day) return "Previous 30 days";
+  return "Older";
+}
+
+function chatMenu(anchor, id, item) {
+  const chat = S.chats.find((c) => c.id === id);
+  if (!chat) return;
+  if (item) item.classList.add("menu-open");
+  showMenu(anchor, [
+    { icon: "pencil-outline", label: "Rename", onclick: () => renameChat(chat) },
+    { icon: "export-variant", label: "Export as Markdown", onclick: () => send("export_chat", { id }) },
+    { sep: true },
+    { icon: "trash-can-outline", label: "Delete", danger: true, onclick: () => deleteChat(chat) },
+  ], { onclose: () => item && item.classList.remove("menu-open") });
+}
+
+function renameChat(chat) {
+  const input = el("input", { class: "input", value: chat.title, spellcheck: "false" });
+  modal("Rename chat", el("div", { class: "field" }, input), [
+    { label: "Cancel" },
+    { label: "Rename", primary: true, onclick: () => send("rename_chat", { id: chat.id, title: input.value }) },
+  ], input);
+}
+
+function deleteChat(chat) {
+  modal("Delete chat?", el("p", { text: `“${chat.title}” will be deleted for good.` }), [
+    { label: "Cancel" },
+    {
+      label: "Delete", danger: true,
+      onclick: () => {
+        send("delete_chat", { id: chat.id });
+        if (S.chat && S.chat.id === chat.id) newChat();
+      },
+    },
+  ]);
+}
+
+function openChat(id) {
+  if (S.chat && S.chat.id === id) return;
+  send("open_chat", { id });
+}
+
+function newChat() {
+  S.chat = null;
+  const last = (S.config && S.config.last) || {};
+  S.opts = { server: last.server || S.opts.server, model: last.model || S.opts.model, expert: last.expert || S.opts.expert, thinking: null, web: S.opts.web };
+  fixOpts();
+  ensureModels(S.opts.server);
+  renderChat();
+  renderChatList();
+  $("#input").focus();
+}
+
+// ---------------------------------------------------------------------------------------
+// Transcript
+
+function renderChat() {
+  const t = $("#transcript");
+  t.textContent = "";
+  const chat = S.chat;
+  $("#empty").classList.toggle("hidden", !!(chat && chat.messages.length));
+  $("#chat-title").textContent = chat ? chat.title : "New chat";
+  $("#chat-menu-btn").classList.toggle("hidden", !chat);
+  $("#input").placeholder = chat ? "Continue this conversation…" : "Ask anything…";
+  if (chat) chat.messages.forEach((m, i) => t.appendChild(renderMessage(m, i)));
+  refreshLastActions();
+  renderSendButton();
+  renderOptions();
+}
+
+function renderMessage(m, index) {
+  return m.role === "user" ? renderUser(m, index) : renderAssistant(m, index);
+}
+
+function renderUser(m, index) {
+  const node = el("div", { class: "msg user", "data-index": index });
+  if (m.images && m.images.length) {
+    node.appendChild(el("div", { class: "imgs" }, m.images.map((src) => el("img", { src }))));
+  }
+  if (m.text.trim()) node.appendChild(el("div", { class: "bubble", html: m.html }));
+  node.appendChild(el("div", { class: "actions" },
+    el("button", { class: "i-content-copy", title: "Copy", onclick: () => copy(m.text) }),
+    el("button", { class: "i-pencil-outline edit-btn hidden", title: "Edit", onclick: () => editUser(node, m) }),
+  ));
+  return node;
+}
+
+function renderAssistant(m, index) {
+  const node = el("div", { class: "msg assistant", "data-index": index });
+  const key = (S.chat ? S.chat.id : "") + ":" + index;
+  if (m.reasoning_html) {
+    const live = m.thinking;
+    const open = S.openReasoning.has(key);
+    const secs = m.stats && m.stats.thinking_ms ? Math.max(1, Math.round(m.stats.thinking_ms / 1000)) : null;
+    const label = live ? "Thinking…" : secs ? `Thought for ${secs}s` : "Thoughts";
+    const box = el("div", { class: "reasoning" + (open ? " open" : "") + (live ? " live" : "") },
+      el("button", {
+        class: "reasoning-head",
+        onclick: () => {
+          const nowOpen = !box.classList.contains("open");
+          box.classList.toggle("open", nowOpen);
+          caret.className = "caret " + (nowOpen ? "i-chevron-down" : "i-chevron-right");
+          if (nowOpen) S.openReasoning.add(key); else S.openReasoning.delete(key);
+        },
+      }, el("span", { class: "i-lightbulb-outline" }), el("span", { text: label })),
+      el("div", { class: "reasoning-body md", html: m.reasoning_html }),
+    );
+    const caret = el("span", { class: "caret " + (open ? "i-chevron-down" : "i-chevron-right") });
+    box.firstChild.appendChild(caret);
+    node.appendChild(box);
+  }
+  if (m.text.trim()) node.appendChild(el("div", { class: "content md", html: m.html }));
+  else if (m.streaming && !m.thinking) node.appendChild(el("div", { class: "typing" }, el("span"), el("span"), el("span")));
+  if (m.error) {
+    node.appendChild(el("div", { class: "msg-error" }, el("span", { class: "i-alert-circle-outline" }), el("span", { text: m.error })));
+  }
+  const calls = m.tools || [];
+  if (calls.length) {
+    node.appendChild(renderTools(calls, key, m));
+    node.classList.add("step");
+  }
+  if (m.stopped) node.appendChild(el("div", { class: "stopped-note", text: "Stopped." }));
+  // A message that called tools is a step of the reply; the actions go under its end.
+  if (!m.streaming && (!calls.length || m.stopped || m.error)) {
+    node.appendChild(el("div", { class: "actions" },
+      el("button", { class: "i-content-copy", title: "Copy", onclick: () => copy(m.text) }),
+      el("button", { class: "i-refresh regen-btn hidden", title: "Regenerate", onclick: regenerate }),
+      el("span", { class: "stats", text: statsText(m.stats) }),
+    ));
+  }
+  return node;
+}
+
+const TOOL_LOOK = {
+  web_search: { icon: "magnify", doing: "Searching", done: "Searched" },
+  web_get: { icon: "file-document-outline", doing: "Reading", done: "Read" },
+};
+
+function renderTools(calls, key, m) {
+  const busy = !!(S.chat && S.chat.busy);
+  const list = el("div", { class: "tools" });
+  calls.forEach((t, i) => {
+    const look = TOOL_LOOK[t.name] || { icon: "web", doing: t.name, done: t.name };
+    const toolKey = key + ":tool" + i;
+    const hasResult = t.result !== null && t.result !== undefined;
+    const pending = !hasResult && busy && !m.stopped;
+    const verb = pending ? look.doing : hasResult ? (t.error ? look.done + " (failed)" : look.done) : look.done + " (not run)";
+    const card = el("div", { class: "tool" + (pending ? " pending" : "") + (t.error ? " failed" : "") + (S.openReasoning.has(toolKey) ? " open" : "") });
+    const caret = hasResult ? el("span", { class: "caret " + (card.classList.contains("open") ? "i-chevron-down" : "i-chevron-right") }) : null;
+    card.append(
+      el("button", {
+        class: "tool-head", title: t.label,
+        onclick: () => {
+          if (!hasResult) return;
+          const open = !card.classList.contains("open");
+          card.classList.toggle("open", open);
+          caret.className = "caret " + (open ? "i-chevron-down" : "i-chevron-right");
+          if (open) S.openReasoning.add(toolKey); else S.openReasoning.delete(toolKey);
+        },
+      }, el("span", { class: "i-" + look.icon }), el("span", { class: "tool-verb", text: verb }), el("span", { class: "tool-label", text: t.label }), caret),
+      hasResult ? el("div", { class: "tool-body", text: t.result }) : null,
+    );
+    list.appendChild(card);
+  });
+  return list;
+}
+
+function statsText(s) {
+  if (!s) return "";
+  const parts = [];
+  if (s.model) parts.push(s.model);
+  if (s.completion_tokens) parts.push(`${s.completion_tokens} tokens`);
+  if (s.tokens_per_sec) parts.push(`${s.tokens_per_sec.toFixed(1)} tok/s`);
+  if (s.ttft_ms) parts.push(`${(s.ttft_ms / 1000).toFixed(2)}s to first token`);
+  return parts.join(" · ");
+}
+
+// Edit and regenerate act on the last exchange only, and not while it is being written.
+function refreshLastActions() {
+  const busy = !!(S.chat && S.chat.busy);
+  const msgs = $$("#transcript .msg");
+  $$(".edit-btn, .regen-btn").forEach((b) => b.classList.add("hidden"));
+  if (busy) return;
+  const lastUser = msgs.filter((n) => n.classList.contains("user")).pop();
+  const lastAssistant = msgs.filter((n) => n.classList.contains("assistant")).pop();
+  if (lastUser) $(".edit-btn", lastUser).classList.remove("hidden");
+  if (lastAssistant && lastAssistant === msgs[msgs.length - 1]) {
+    const b = $(".regen-btn", lastAssistant);
+    if (b) b.classList.remove("hidden");
+  }
+}
+
+function editUser(node, m) {
+  const area = el("textarea", { spellcheck: "false" });
+  area.value = m.text;
+  const box = el("div", { class: "edit-box" }, area,
+    el("div", { class: "row" },
+      el("button", { class: "btn small", text: "Cancel", onclick: () => renderChat() }),
+      el("button", {
+        class: "btn small primary", text: "Send",
+        onclick: () => send("edit_last", { chat_id: S.chat.id, text: area.value, options: S.opts }),
+      }),
+    ));
+  node.replaceWith(box);
+  area.focus();
+  area.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); send("edit_last", { chat_id: S.chat.id, text: area.value, options: S.opts }); }
+    if (ev.key === "Escape") renderChat();
+  });
+}
+
+function regenerate() {
+  if (S.chat) send("regenerate", { chat_id: S.chat.id, options: S.opts });
+}
+
+function copy(text) {
+  send("copy", { text });
+  toast("Copied");
+}
+
+function nearBottom() {
+  const s = $("#scroller");
+  return s.scrollHeight - s.scrollTop - s.clientHeight < 120;
+}
+
+function scrollToBottom() {
+  const s = $("#scroller");
+  s.scrollTop = s.scrollHeight;
+}
+
+// After a send the new question moves to the top of the view and the answer grows below it,
+// rather than the view chasing the bottom. While the exchange is shorter than the view, a
+// spacer under the transcript leaves room for that.
+const PIN_GAP = 16;
+
+function pinLastQuestion() {
+  const users = $$("#transcript .msg.user");
+  const last = users[users.length - 1];
+  S.pin = last ? { chatId: S.chat.id, index: last.dataset.index } : null;
+  layoutPin();
+  if (!last) return scrollToBottom();
+  const s = $("#scroller");
+  s.scrollTop += last.getBoundingClientRect().top - s.getBoundingClientRect().top - PIN_GAP;
+}
+
+function layoutPin() {
+  const t = $("#transcript");
+  const node = S.pin && S.chat && S.pin.chatId === S.chat.id && $(`.msg[data-index="${S.pin.index}"]`);
+  if (!node) { t.style.paddingBottom = ""; return; }
+  const msgs = $$("#transcript .msg");
+  const below = msgs[msgs.length - 1].getBoundingClientRect().bottom - node.getBoundingClientRect().top;
+  const room = $("#scroller").clientHeight - below - PIN_GAP;
+  t.style.paddingBottom = Math.max(24, room) + "px";
+}
+
+// ---------------------------------------------------------------------------------------
+// Composer
+
+function renderSendButton() {
+  const b = $("#send");
+  const busy = !!(S.chat && S.chat.busy);
+  const empty = !$("#input").value.trim() && !S.attachments.length;
+  b.className = "send " + (busy ? "stop i-stop" : "i-arrow-up" + (empty ? " disabled" : ""));
+  b.title = busy ? "Stop" : "Send (Enter)";
+}
+
+function renderAttachments() {
+  const box = $("#attachments");
+  box.textContent = "";
+  for (const a of S.attachments) {
+    box.appendChild(el("div", { class: "thumb", title: a.name },
+      el("img", { src: a.url }),
+      el("button", {
+        class: "i-close", title: "Remove",
+        onclick: () => {
+          S.attachments = S.attachments.filter((x) => x.id !== a.id);
+          send("remove_attachment", { id: a.id });
+          renderAttachments();
+          renderSendButton();
+        },
+      })));
+  }
+}
+
+function submit() {
+  if (S.chat && S.chat.busy) { send("stop", { chat_id: S.chat.id }); return; }
+  const input = $("#input");
+  const text = input.value;
+  if (!text.trim() && !S.attachments.length) return;
+  send("send", {
+    chat_id: S.chat ? S.chat.id : null,
+    text,
+    attachments: S.attachments.map((a) => a.id),
+    options: S.opts,
+  });
+  S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, web: S.opts.web };
+  input.value = "";
+  S.attachments = [];
+  renderAttachments();
+  autosize();
+  renderSendButton();
+}
+
+function autosize() {
+  const input = $("#input");
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 240) + "px";
+}
+
+// ---------------------------------------------------------------------------------------
+// Menus
+
+let popoverClose = null;
+let popoverRefresh = null;
+
+function hidePopover() {
+  const p = $("#popover");
+  if (p.classList.contains("hidden")) return;
+  p.classList.add("hidden");
+  p.textContent = "";
+  popoverRefresh = null;
+  const close = popoverClose;
+  popoverClose = null;
+  if (close) close();
+}
+
+// items: { label, sub, icon, checked, danger, badge, onclick } | { sep } | { header } | { note, error }
+function showMenu(anchor, items, opts = {}) {
+  hidePopover();
+  const p = $("#popover");
+  const build = () => {
+    p.textContent = "";
+    const list = typeof items === "function" ? items() : items;
+    if (opts.search) p.appendChild(opts.search);
+    for (const it of list) {
+      if (it.sep) { p.appendChild(el("div", { class: "menu-sep" })); continue; }
+      if (it.header) { p.appendChild(el("div", { class: "menu-label", text: it.header })); continue; }
+      if (it.note) { p.appendChild(el("div", { class: "menu-note" + (it.error ? " error" : ""), text: it.note })); continue; }
+      p.appendChild(el("button", {
+        class: "menu-item" + (it.danger ? " danger" : ""),
+        onclick: (ev) => { ev.stopPropagation(); hidePopover(); if (it.onclick) it.onclick(); },
+      },
+        it.icon ? el("span", { class: "mi-icon i-" + it.icon }) : null,
+        el("span", { class: "mi-text" }, it.label, ...(it.badges || []).map((b) => el("span", { class: "badge" + (b.grey ? " grey" : ""), text: b.text })),
+          it.sub ? el("span", { class: "mi-sub", text: it.sub }) : null),
+        opts.checks ? el("span", { class: "mi-check" + (it.checked ? " i-check" : "") }) : null,
+      ));
+    }
+  };
+  build();
+  popoverRefresh = () => build();
+  popoverClose = opts.onclose || null;
+  p.classList.remove("hidden");
+  const r = anchor.getBoundingClientRect();
+  const w = p.offsetWidth, h = p.offsetHeight;
+  let left = opts.alignRight ? r.right - w : r.left;
+  left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+  p.style.left = left + "px";
+  p.style.top = top + "px";
+  if (opts.search) $("input", opts.search).focus();
+}
+
+function modelMenu(anchor) {
+  const server = S.opts.server;
+  ensureModels(server);
+  let query = "";
+  const search = el("div", { class: "menu-search" }, el("input", {
+    placeholder: "Search models", spellcheck: "false",
+    oninput: (ev) => { query = ev.target.value.toLowerCase(); popoverRefresh(); },
+  }));
+  const pick = (id) => { S.opts.model = id; renderOptions(); };
+  const items = () => {
+    const entry = S.models[server] || { list: [], loading: true };
+    const out = [];
+    if (!query) {
+      out.push({ label: "Server default", sub: "Whatever the server has loaded", icon: "creation-outline", checked: !S.opts.model, onclick: () => pick("") });
+      out.push({ sep: true });
+    }
+    if (entry.loading) out.push({ note: "Loading models…" });
+    if (entry.error) out.push({ note: entry.error, error: true });
+    const shown = entry.list.filter((m) => !query || m.name.toLowerCase().includes(query) || m.id.toLowerCase().includes(query));
+    for (const m of shown) {
+      const sub = [m.params, m.quant, m.context_length ? formatTokens(m.context_length) + " ctx" : null].filter(Boolean).join(" · ");
+      const badges = [];
+      if (m.loaded) badges.push({ text: "loaded" });
+      if (m.vision) badges.push({ text: "vision", grey: true });
+      out.push({ label: m.name, sub: sub || (m.name !== m.id ? m.id : ""), badges, checked: m.id === S.opts.model, onclick: () => pick(m.id) });
+    }
+    if (!entry.loading && !entry.error && !shown.length) out.push({ note: "No models." });
+    if (!query) {
+      out.push({ sep: true });
+      out.push({ label: "Refresh list", icon: "refresh", onclick: () => { delete S.models[server]; ensureModels(server); } });
+    }
+    return out;
+  };
+  showMenu(anchor, items, { checks: true, alignRight: true, search: (S.models[server] && S.models[server].list.length > 8) ? search : null });
+}
+
+function expertMenu(anchor) {
+  showMenu(anchor, [
+    { header: "Expert" },
+    ...S.config.experts.map((x) => ({
+      label: x.name, sub: x.system_prompt ? x.system_prompt.slice(0, 60) + (x.system_prompt.length > 60 ? "…" : "") : "No system prompt",
+      checked: x.name === S.opts.expert, onclick: () => { S.opts.expert = x.name; renderOptions(); },
+    })),
+    { sep: true },
+    { label: "Edit experts…", icon: "pencil-outline", onclick: () => openSettings("experts") },
+  ], { checks: true });
+}
+
+function serverMenu(anchor) {
+  showMenu(anchor, [
+    { header: "Server" },
+    ...S.config.servers.map((s) => ({
+      label: s.name, sub: s.url, checked: s.name === S.opts.server,
+      onclick: () => { S.opts.server = s.name; S.opts.model = ""; ensureModels(s.name); renderOptions(); },
+    })),
+    { sep: true },
+    { label: "Edit servers…", icon: "pencil-outline", onclick: () => openSettings("servers") },
+  ], { checks: true });
+}
+
+function thinkingMenu(anchor) {
+  const set = (v) => { S.opts.thinking = v; renderOptions(); };
+  showMenu(anchor, [
+    { header: "Reasoning" },
+    { label: "Model default", checked: S.opts.thinking === null, onclick: () => set(null) },
+    { label: "On", checked: S.opts.thinking === true, onclick: () => set(true) },
+    { label: "Off", checked: S.opts.thinking === false, onclick: () => set(false) },
+  ], { checks: true, alignRight: true });
+}
+
+function themeMenu(anchor) {
+  const set = (theme) => { S.config.theme = theme; send("set_theme", { theme }); };
+  showMenu(anchor, [
+    { header: "Theme" },
+    { label: "System", checked: S.config.theme === "system", onclick: () => set("system") },
+    { label: "Light", checked: S.config.theme === "light", onclick: () => set("light") },
+    { label: "Dark", checked: S.config.theme === "dark", onclick: () => set("dark") },
+  ], { checks: true });
+}
+
+// ---------------------------------------------------------------------------------------
+// Modals
+
+let modalClose = null;
+
+function modal(title, body, buttons, focus, wide) {
+  const root = $("#modal-root");
+  root.textContent = "";
+  const close = () => { root.classList.add("hidden"); root.textContent = ""; modalClose = null; };
+  const box = el("div", { class: "modal" + (wide ? " wide" : ""), onclick: (ev) => ev.stopPropagation() },
+    el("div", { class: "modal-head" }, el("h2", { text: title }), el("button", { class: "icon-btn i-close", onclick: close })),
+    el("div", { class: "modal-body" }, body),
+    buttons ? el("div", { class: "modal-foot" }, buttons.map((b) => el("button", {
+      class: "btn" + (b.primary ? " primary" : "") + (b.danger ? " danger" : ""),
+      text: b.label,
+      onclick: () => { if (b.onclick && b.onclick() === false) return; close(); },
+    }))) : null,
+  );
+  root.appendChild(box);
+  root.classList.remove("hidden");
+  root.onclick = close;
+  modalClose = close;
+  const primary = buttons && buttons.find((b) => b.primary || b.danger);
+  if (focus) {
+    focus.focus();
+    focus.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && primary && focus.tagName === "INPUT") { ev.preventDefault(); if (!primary.onclick || primary.onclick() !== false) close(); }
+    });
+  }
+  return { box, close };
+}
+
+function openSettings(tab = "servers") {
+  // Edited on a copy; nothing reaches the controller until Save.
+  const draft = JSON.parse(JSON.stringify(S.config));
+  let current = tab;
+  let selServer = Math.max(0, draft.servers.findIndex((s) => s.name === S.opts.server));
+  let selExpert = Math.max(0, draft.experts.findIndex((x) => x.name === S.opts.expert));
+  const pane = el("div", { class: "settings-pane" });
+  const tabs = el("div", { class: "settings-tabs" });
+  const wrap = el("div", { class: "settings" }, tabs, pane);
+
+  const field = (label, input, hint) => el("label", { class: "field" }, el("span", { text: label }), input, hint ? el("small", { text: hint }) : null);
+  const text = (value, oninput, attrs = {}) => {
+    const i = el("input", Object.assign({ class: "input", spellcheck: "false" }, attrs));
+    i.value = value == null ? "" : String(value);
+    i.addEventListener("input", () => oninput(i.value));
+    return i;
+  };
+  const num = (v, set, float) => text(v, (s) => {
+    const t = s.trim();
+    const n = float ? parseFloat(t) : parseInt(t, 10);
+    set(t === "" || isNaN(n) ? null : n);
+  }, { placeholder: "Server default" });
+  const seg = (options, value, set) => {
+    const box = el("div", { class: "seg" });
+    for (const [v, label] of options) {
+      box.appendChild(el("button", { class: v === value ? "on" : "", text: label, onclick: () => { set(v); render(); } }));
+    }
+    return box;
+  };
+
+  const renderTabs = () => {
+    tabs.textContent = "";
+    for (const [id, label, icon] of [["servers", "Servers", "server-outline"], ["experts", "Experts", "account-cog-outline"], ["web", "Web", "web"], ["general", "General", "cog-outline"]]) {
+      tabs.appendChild(el("button", { class: "nav-item" + (current === id ? " active" : ""), onclick: () => { current = id; render(); } },
+        el("span", { class: "i-" + icon }), el("span", { class: "label", text: label })));
+    }
+  };
+
+  const listCol = (items, sel, onSelect, onAdd, addLabel) => {
+    const col = el("div", { class: "list-col" });
+    items.forEach((it, i) => col.appendChild(el("button", { class: "nav-item" + (i === sel ? " active" : ""), onclick: () => onSelect(i) },
+      el("span", { class: "label", text: it.name || "(unnamed)" }))));
+    col.appendChild(el("button", { class: "nav-item add-btn", onclick: onAdd }, el("span", { class: "i-plus" }), el("span", { class: "label", text: addLabel })));
+    return col;
+  };
+
+  const renderServers = () => {
+    pane.appendChild(listCol(draft.servers, selServer, (i) => { selServer = i; render(); }, () => {
+      draft.servers.push({ name: "New server", url: "http://localhost:1234", token: "", kind: "openai" });
+      selServer = draft.servers.length - 1;
+      render();
+    }, "Add server"));
+    const s = draft.servers[selServer];
+    const form = el("div", { class: "form-col" });
+    if (!s) { form.appendChild(el("p", { class: "menu-note", text: "No servers. Add one to start chatting." })); pane.appendChild(form); return; }
+    const result = el("span", { class: "test-result" });
+    form.append(
+      field("Name", text(s.name, (v) => { s.name = v; }, { onchange: () => render() })),
+      field("Type", seg([["lmstudio", "LM Studio"], ["openai", "OpenAI-compatible"]], s.kind, (v) => { s.kind = v; }),
+        s.kind === "lmstudio" ? "Uses LM Studio's own API for model details: loaded state, vision, reasoning, context size." : "Works with llama.cpp, Ollama, vLLM, OpenRouter, OpenAI and others."),
+      field("Base URL", text(s.url, (v) => { s.url = v; }, { placeholder: "http://localhost:1234" }), "Without /v1; it is added for you."),
+      field("API token", text(s.token, (v) => { s.token = v; }, { type: "password", placeholder: "None" })),
+      el("div", { class: "field-row" },
+        el("div", {},
+          el("button", { class: "btn small", text: "Test connection", onclick: () => testServer(s, result) }), result),
+        el("span", { class: "spacer" }),
+        el("button", {
+          class: "btn small", text: "Remove server",
+          onclick: () => { draft.servers.splice(selServer, 1); selServer = Math.max(0, selServer - 1); render(); },
+        })),
+    );
+    pane.appendChild(form);
+  };
+
+  const renderExperts = () => {
+    pane.appendChild(listCol(draft.experts, selExpert, (i) => { selExpert = i; render(); }, () => {
+      draft.experts.push({ name: "New expert", system_prompt: "" });
+      selExpert = draft.experts.length - 1;
+      render();
+    }, "Add expert"));
+    const x = draft.experts[selExpert];
+    const form = el("div", { class: "form-col" });
+    if (!x) { pane.appendChild(form); return; }
+    const prompt = el("textarea", { class: "input", spellcheck: "false", placeholder: "You are a helpful assistant." });
+    prompt.value = x.system_prompt || "";
+    prompt.addEventListener("input", () => { x.system_prompt = prompt.value; });
+    form.append(
+      field("Name", text(x.name, (v) => { x.name = v; }, { onchange: () => render() })),
+      field("System prompt", prompt),
+      el("div", { class: "field-row" },
+        field("Temperature", num(x.temperature, (v) => { x.temperature = v; }, true)),
+        field("Top P", num(x.top_p, (v) => { x.top_p = v; }, true)),
+        field("Max tokens", num(x.max_tokens, (v) => { x.max_tokens = v; }, false))),
+      el("small", { class: "menu-note", text: "Empty fields leave the setting to the server, so its own per-model settings apply." }),
+      el("div", { class: "field-row" }, el("span", { class: "spacer" }),
+        draft.experts.length > 1 ? el("button", {
+          class: "btn small", text: "Remove expert",
+          onclick: () => { draft.experts.splice(selExpert, 1); selExpert = Math.max(0, selExpert - 1); render(); },
+        }) : null),
+    );
+    pane.appendChild(form);
+  };
+
+  const renderWeb = () => {
+    const form = el("div", { class: "form-col" });
+    const s = draft.search;
+    form.appendChild(field("Search engine",
+      seg([["duckduckgo", "DuckDuckGo"], ["searxng", "SearxNG"], ["tinyfish", "Tinyfish"]], s.engine, (v) => { s.engine = v; })));
+    if (s.engine === "searxng") {
+      form.appendChild(field("SearxNG URL", text(s.searxng_url, (v) => { s.searxng_url = v; }, { placeholder: "https://searx.example.org" })));
+    } else if (s.engine === "tinyfish") {
+      form.appendChild(field("Tinyfish API key", text(s.tinyfish_key, (v) => { s.tinyfish_key = v; }, { type: "password" })));
+    } else {
+      form.appendChild(el("small", { class: "menu-note", text: "No key needed, but DuckDuckGo sometimes answers automated searches with a CAPTCHA." }));
+    }
+    form.appendChild(field("Most model requests per reply",
+      num(draft.max_tool_rounds, (v) => { draft.max_tool_rounds = v || 10; }, false),
+      "How often one reply may go back to the model with tool results. The last request offers no tools, so the model has to answer."));
+    pane.appendChild(form);
+  };
+
+  const renderGeneral = () => {
+    const form = el("div", { class: "form-col" });
+    form.append(
+      field("Theme", seg([["system", "System"], ["light", "Light"], ["dark", "Dark"]], draft.theme, (v) => { draft.theme = v; })),
+      field("Largest image to attach (MB)", num(draft.max_image_mb, (v) => { draft.max_image_mb = v || 20; }, false)),
+      el("small", { class: "menu-note", text: `Haico ${S.version || ""} · chats and settings live in %APPDATA%\\haico_agent` }),
+    );
+    pane.appendChild(form);
+  };
+
+  const render = () => {
+    renderTabs();
+    pane.textContent = "";
+    if (current === "servers") renderServers();
+    else if (current === "experts") renderExperts();
+    else if (current === "web") renderWeb();
+    else renderGeneral();
+  };
+  render();
+
+  modal("Settings", wrap, [
+    { label: "Cancel" },
+    {
+      label: "Save", primary: true,
+      onclick: () => {
+        const names = (list) => list.map((x) => x.name.trim());
+        const dup = (list) => names(list).some((n, i, all) => !n || all.indexOf(n) !== i);
+        if (dup(draft.servers) || dup(draft.experts)) { toast("Names must be filled in and unique"); return false; }
+        draft.servers.forEach((s) => { s.name = s.name.trim(); s.url = s.url.trim(); });
+        draft.experts.forEach((x) => { x.name = x.name.trim(); });
+        send("save_settings", { config: draft });
+      },
+    },
+  ], null, true);
+  $(".modal.wide .modal-body").style.padding = "0";
+  $(".modal.wide .modal-body").style.display = "flex";
+}
+
+// The draft is tested as it stands, before it is saved.
+let pendingTest = null;
+function testServer(server, out) {
+  out.className = "test-result";
+  out.textContent = "Testing…";
+  pendingTest = out;
+  send("probe_server", { server });
+}
+handlers.probe = (e) => {
+  if (!pendingTest) return;
+  pendingTest.className = "test-result " + (e.error ? "error" : "ok");
+  pendingTest.textContent = e.error ? e.error : `Connected · ${e.count} model${e.count === 1 ? "" : "s"}`;
+  pendingTest = null;
+};
+
+// ---------------------------------------------------------------------------------------
+// Toasts
+
+function toast(text) {
+  const node = el("div", { class: "toast", text });
+  $("#toasts").appendChild(node);
+  setTimeout(() => node.remove(), text.length > 60 ? 6000 : 2200);
+}
+
+// ---------------------------------------------------------------------------------------
+// Wiring
+
+function wire() {
+  const input = $("#input");
+  input.addEventListener("input", () => { autosize(); renderSendButton(); });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); submit(); }
+  });
+  input.addEventListener("focus", () => $("#composer").classList.add("focus"));
+  input.addEventListener("blur", () => $("#composer").classList.remove("focus"));
+  // Stop acts on mousedown: while a reply streams the page re-renders constantly, and Servo
+  // can lose the click between the button's mousedown and mouseup.
+  $("#send").addEventListener("mousedown", (ev) => {
+    if (S.chat && S.chat.busy) { ev.preventDefault(); send("stop", { chat_id: S.chat.id }); }
+  });
+  $("#send").addEventListener("click", () => { if (!(S.chat && S.chat.busy)) submit(); });
+  $("#attach").addEventListener("click", () => send("pick_images"));
+  $("#new-chat").addEventListener("click", newChat);
+  $("#search").addEventListener("input", (ev) => { S.filter = ev.target.value; renderChatList(); });
+  $("#open-settings").addEventListener("click", () => openSettings());
+  $("#theme-btn").addEventListener("click", (ev) => { ev.stopPropagation(); themeMenu(ev.currentTarget); });
+  $("#model-btn").addEventListener("click", (ev) => { ev.stopPropagation(); modelMenu(ev.currentTarget); });
+  $("#expert-btn").addEventListener("click", (ev) => { ev.stopPropagation(); expertMenu(ev.currentTarget); });
+  $("#server-btn").addEventListener("click", (ev) => { ev.stopPropagation(); serverMenu(ev.currentTarget); });
+  $("#web-btn").addEventListener("click", () => { S.opts.web = !S.opts.web; renderOptions(); });
+  $("#thinking-btn").addEventListener("click", (ev) => { ev.stopPropagation(); thinkingMenu(ev.currentTarget); });
+  $("#chat-menu-btn").addEventListener("click", (ev) => { ev.stopPropagation(); if (S.chat) chatMenu(ev.currentTarget, S.chat.id); });
+  $("#collapse").addEventListener("click", () => setSidebar(false));
+  $("#expand").addEventListener("click", () => setSidebar(true));
+  $("#popover").addEventListener("click", (ev) => ev.stopPropagation());
+
+  document.addEventListener("click", (ev) => {
+    hidePopover();
+    const copyBtn = ev.target.closest && ev.target.closest(".code-copy");
+    if (copyBtn) {
+      const code = copyBtn.closest(".code");
+      if (code) copy($("pre", code).textContent);
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (!$("#popover").classList.contains("hidden")) hidePopover();
+      else if (modalClose) modalClose();
+      else if (S.chat && S.chat.busy) send("stop", { chat_id: S.chat.id });
+    } else if (ev.ctrlKey && (ev.key === "n" || ev.key === "N")) {
+      ev.preventDefault();
+      newChat();
+    } else if (ev.ctrlKey && ev.key === ",") {
+      ev.preventDefault();
+      openSettings();
+    }
+  });
+  $("#scroller").addEventListener("scroll", hidePopover);
+  window.addEventListener("resize", layoutPin);
+}
+
+function setSidebar(open) {
+  $("#sidebar").classList.toggle("hidden", !open);
+  $("#expand").classList.toggle("hidden", open);
+  $("#main").style.marginLeft = open ? "0" : "8px";
+}
+
+wire();
+send("ready");

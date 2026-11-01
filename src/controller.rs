@@ -1,0 +1,856 @@
+//! The app's state and logic, as one actor on the tokio runtime.
+//!
+//! The page sends commands (`UiCmd`) and gets events back as JSON; nothing here knows about
+//! Servo or the window. A turn runs as its own task and reports to the actor through the
+//! same channel, so the actor is the only owner of the chats. An agent loop with tools can
+//! later be a different turn runner speaking the same events.
+
+use crate::llm::{self, Chunk, Client, ModelInfo};
+use crate::markdown;
+use crate::shell::AppEvent;
+use crate::store::{Chat, Config, Message, Role, Stats, Store, ToolCall, now_ms};
+use crate::tools::{self, WebTools};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use winit::event_loop::EventLoopProxy;
+
+/// How often a streaming reply is re-rendered on the page.
+const FLUSH_EVERY: Duration = Duration::from_millis(250);
+const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum UiCmd {
+    Ready,
+    OpenChat { id: String },
+    DeleteChat { id: String },
+    RenameChat { id: String, title: String },
+    Send { chat_id: Option<String>, text: String, attachments: Vec<u64>, options: ChatOptions },
+    Stop { chat_id: String },
+    Regenerate { chat_id: String, options: ChatOptions },
+    EditLast { chat_id: String, text: String, options: ChatOptions },
+    ListModels { server: String },
+    ProbeServer { server: crate::store::Server },
+    SaveSettings { config: Config },
+    SetTheme { theme: String },
+    Copy { text: String },
+    PickImages,
+    RemoveAttachment { id: u64 },
+    ExportChat { id: String },
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ChatOptions {
+    pub server: String,
+    pub model: String,
+    pub expert: String,
+    pub thinking: Option<bool>,
+    #[serde(default)]
+    pub web: bool,
+}
+
+pub enum Input {
+    Ui(UiCmd),
+    Dropped(PathBuf),
+    Chunk { chat_id: String, chunk: Chunk },
+    Done { chat_id: String, result: Result<(llm::Reply, Stats), String> },
+    /// A reply that called tools; they run next.
+    Round { chat_id: String, reply: llm::Reply, stats: Stats },
+    ToolResult { chat_id: String, index: usize, text: String, error: bool },
+    /// The tool results are in and the model is asked again.
+    NextRound { chat_id: String },
+    Title { chat_id: String, title: String },
+    Models { server: String, result: Result<Vec<ModelInfo>, String> },
+    Attach(Vec<PathBuf>),
+}
+
+struct Attachment {
+    name: String,
+    data_url: String,
+}
+
+struct Turn {
+    task: tokio::task::JoinHandle<()>,
+    started: Instant,
+    reasoning_started: Option<Instant>,
+    reasoning_ended: Option<Instant>,
+}
+
+pub struct Controller {
+    store: Store,
+    config: Config,
+    chats: Vec<Chat>,
+    turns: HashMap<String, Turn>,
+    dirty: HashSet<String>,
+    attachments: Vec<(u64, Attachment)>,
+    next_attachment: u64,
+    proxy: EventLoopProxy<AppEvent>,
+    tx: UnboundedSender<Input>,
+    web: WebTools,
+}
+
+impl Controller {
+    pub fn new(store: Store, proxy: EventLoopProxy<AppEvent>, tx: UnboundedSender<Input>) -> Controller {
+        let config = store.load_config();
+        let chats = store.load_chats();
+        Controller {
+            store,
+            config,
+            chats,
+            turns: HashMap::new(),
+            dirty: HashSet::new(),
+            attachments: Vec::new(),
+            next_attachment: 1,
+            proxy,
+            tx,
+            web: WebTools::new(),
+        }
+    }
+
+    pub fn theme(&self) -> String {
+        self.config.theme.clone()
+    }
+
+    pub async fn run(mut self, mut rx: UnboundedReceiver<Input>) {
+        let mut tick = tokio::time::interval(FLUSH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                input = rx.recv() => match input {
+                    Some(input) => self.handle(input),
+                    None => break,
+                },
+                _ = tick.tick(), if !self.dirty.is_empty() => self.flush(),
+            }
+        }
+    }
+
+    fn emit(&self, event: Value) {
+        let _ = self.proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+    }
+
+    fn toast(&self, text: impl Into<String>) {
+        self.emit(json!({ "ev": "toast", "text": text.into() }));
+    }
+
+    fn chat(&mut self, id: &str) -> Option<&mut Chat> {
+        self.chats.iter_mut().find(|c| c.id == id)
+    }
+
+    fn handle(&mut self, input: Input) {
+        match input {
+            Input::Ui(cmd) => self.handle_ui(cmd),
+            Input::Dropped(path) => self.attach(vec![path]),
+            Input::Attach(paths) => self.attach(paths),
+            Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
+            Input::Done { chat_id, result } => self.on_done(chat_id, result),
+            Input::Round { chat_id, reply, stats } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                self.dirty.remove(&chat_id);
+                self.finish_reply(&chat_id, reply, stats);
+                self.emit_last_message(&chat_id, false);
+            }
+            Input::ToolResult { chat_id, index, text, error } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                if let Some(call) = chat.messages.last_mut().and_then(|m| m.tool_calls.get_mut(index)) {
+                    call.result = Some(text);
+                    call.error = error;
+                }
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_last_message(&chat_id, false);
+            }
+            Input::NextRound { chat_id } => {
+                let Some(turn) = self.turns.get_mut(&chat_id) else { return };
+                turn.reasoning_started = None;
+                turn.reasoning_ended = None;
+                let Some(chat) = self.chat(&chat_id) else { return };
+                chat.messages.push(Message::assistant());
+                self.emit_last_message(&chat_id, true);
+            }
+            Input::Title { chat_id, title } => {
+                if let Some(chat) = self.chat(&chat_id) {
+                    chat.title = title;
+                    let chat = chat.clone();
+                    self.save(&chat);
+                    self.emit_chat_list();
+                }
+            }
+            Input::Models { server, result } => match result {
+                Ok(models) => self.emit(json!({ "ev": "models", "server": server, "models": models })),
+                Err(error) => self.emit(json!({ "ev": "models", "server": server, "models": [], "error": error })),
+            },
+        }
+    }
+
+    fn handle_ui(&mut self, cmd: UiCmd) {
+        match cmd {
+            UiCmd::Ready => {
+                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
+                self.emit(json!({
+                    "ev": "init",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "config": self.config,
+                    "chats": self.chat_list(),
+                }));
+            }
+            UiCmd::OpenChat { id } => {
+                if let Some(chat) = self.chats.iter().find(|c| c.id == id) {
+                    self.emit(json!({ "ev": "chat", "chat": self.chat_view(chat) }));
+                }
+            }
+            UiCmd::DeleteChat { id } => {
+                if let Some(turn) = self.turns.remove(&id) {
+                    turn.task.abort();
+                }
+                self.chats.retain(|c| c.id != id);
+                if let Err(e) = self.store.delete_chat(&id) {
+                    self.toast(format!("{e:#}"));
+                }
+                self.emit_chat_list();
+            }
+            UiCmd::RenameChat { id, title } => {
+                let title = title.trim().to_string();
+                if title.is_empty() {
+                    return;
+                }
+                if let Some(chat) = self.chat(&id) {
+                    chat.title = title;
+                    let chat = chat.clone();
+                    self.save(&chat);
+                    self.emit_chat_list();
+                }
+            }
+            UiCmd::Send { chat_id, text, attachments, options } => self.send(chat_id, text, attachments, options),
+            UiCmd::Stop { chat_id } => {
+                if let Some(turn) = self.turns.remove(&chat_id) {
+                    turn.task.abort();
+                    let elapsed = turn.started.elapsed();
+                    if let Some(chat) = self.chat(&chat_id) {
+                        if let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant) {
+                            last.stopped = true;
+                            last.stats = Some(Stats { duration_ms: elapsed.as_millis() as u64, model: chat.model.clone(), ..Default::default() });
+                        }
+                        let chat = chat.clone();
+                        self.save(&chat);
+                        self.emit_last_message(&chat_id, false);
+                    }
+                    self.emit_busy(&chat_id);
+                }
+            }
+            UiCmd::Regenerate { chat_id, options } => {
+                if self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                while chat.messages.last().is_some_and(|m| m.role == Role::Assistant) {
+                    chat.messages.pop();
+                }
+                if chat.messages.is_empty() {
+                    return;
+                }
+                self.start_turn(&chat_id, options);
+            }
+            UiCmd::EditLast { chat_id, text, options } => {
+                if self.turns.contains_key(&chat_id) || text.trim().is_empty() {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                let Some(index) = chat.messages.iter().rposition(|m| m.role == Role::User) else { return };
+                let images = chat.messages[index].images.clone();
+                chat.messages.truncate(index);
+                chat.messages.push(Message::user(text, images));
+                self.start_turn(&chat_id, options);
+            }
+            UiCmd::ListModels { server } => self.list_models(server),
+            UiCmd::ProbeServer { server } => {
+                let proxy = self.proxy.clone();
+                tokio::spawn(async move {
+                    let event = match Client::new(&server).list_models(&server.kind).await {
+                        Ok(models) => json!({ "ev": "probe", "count": models.len() }),
+                        Err(e) => json!({ "ev": "probe", "error": format!("{e:#}") }),
+                    };
+                    let _ = proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+                });
+            }
+            UiCmd::SaveSettings { config } => {
+                self.config = config;
+                self.save_config();
+                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
+                self.emit(json!({ "ev": "config", "config": self.config }));
+            }
+            UiCmd::SetTheme { theme } => {
+                self.config.theme = theme;
+                self.save_config();
+                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
+            }
+            UiCmd::Copy { text } => {
+                if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    self.toast(format!("Copy failed: {e}"));
+                }
+            }
+            UiCmd::PickImages => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .add_filter("Images", &IMAGE_EXTENSIONS)
+                        .set_title("Attach images")
+                        .pick_files()
+                        .await;
+                    if let Some(files) = picked {
+                        let _ = tx.send(Input::Attach(files.iter().map(|f| f.path().to_path_buf()).collect()));
+                    }
+                });
+            }
+            UiCmd::RemoveAttachment { id } => self.attachments.retain(|(i, _)| *i != id),
+            UiCmd::ExportChat { id } => self.export(id),
+        }
+    }
+
+    fn save(&self, chat: &Chat) {
+        if let Err(e) = self.store.save_chat(chat) {
+            self.toast(format!("Saving the chat failed: {e:#}"));
+        }
+    }
+
+    fn save_config(&self) {
+        if let Err(e) = self.store.save_config(&self.config) {
+            self.toast(format!("Saving settings failed: {e:#}"));
+        }
+    }
+
+    fn attach(&mut self, paths: Vec<PathBuf>) {
+        let limit = self.config.max_image_mb.saturating_mul(1024 * 1024);
+        for path in paths {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+                self.toast(format!("{name}: only PNG, JPEG and GIF images can be attached"));
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) if bytes.len() as u64 > limit => {
+                    self.toast(format!("{name} is larger than {} MB", self.config.max_image_mb));
+                }
+                Ok(bytes) => {
+                    let mime = match ext.as_str() {
+                        "png" => "image/png",
+                        "gif" => "image/gif",
+                        _ => "image/jpeg",
+                    };
+                    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+                    let id = self.next_attachment;
+                    self.next_attachment += 1;
+                    self.emit(json!({ "ev": "attachment", "id": id, "name": name, "url": data_url }));
+                    self.attachments.push((id, Attachment { name, data_url }));
+                }
+                Err(e) => self.toast(format!("{name}: {e}")),
+            }
+        }
+    }
+
+    fn send(&mut self, chat_id: Option<String>, text: String, attachment_ids: Vec<u64>, options: ChatOptions) {
+        let images: Vec<String> = attachment_ids
+            .iter()
+            .filter_map(|id| self.attachments.iter().find(|(i, _)| i == id))
+            .map(|(_, a)| a.data_url.clone())
+            .collect();
+        self.attachments.retain(|(id, a)| {
+            let used = attachment_ids.contains(id);
+            if used {
+                log::debug!("sending {}", a.name);
+            }
+            !used
+        });
+        if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        let id = match chat_id.filter(|id| self.chats.iter().any(|c| &c.id == id)) {
+            Some(id) => {
+                if self.turns.contains_key(&id) {
+                    return;
+                }
+                id
+            }
+            None => {
+                let now = now_ms();
+                let chat = Chat {
+                    id: format!("{now:x}"),
+                    title: fallback_title(&text),
+                    created: now,
+                    updated: now,
+                    server: options.server.clone(),
+                    model: options.model.clone(),
+                    expert: options.expert.clone(),
+                    thinking: options.thinking,
+                    web: options.web,
+                    messages: Vec::new(),
+                    context_tokens: None,
+                };
+                let id = chat.id.clone();
+                self.chats.insert(0, chat);
+                self.spawn_title(&id, &text, &options);
+                id
+            }
+        };
+        self.chat(&id).unwrap().messages.push(Message::user(text, images));
+        self.start_turn(&id, options);
+    }
+
+    fn start_turn(&mut self, chat_id: &str, options: ChatOptions) {
+        let Some(server) = self.config.server(&options.server).cloned() else {
+            self.toast("Add a server in Settings first");
+            return;
+        };
+        let expert = self.config.expert(&options.expert).cloned();
+        self.config.last = crate::store::Last {
+            server: server.name.clone(),
+            model: options.model.clone(),
+            expert: expert.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+            web: options.web,
+        };
+        self.save_config();
+
+        let chat = self.chat(chat_id).unwrap();
+        chat.server = server.name.clone();
+        chat.model = options.model.clone();
+        chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+        chat.thinking = options.thinking;
+        chat.web = options.web;
+        chat.updated = now_ms();
+        let body = request_body(chat, expert.as_ref());
+        chat.messages.push(Message::assistant());
+        let chat = chat.clone();
+        // Most recently used first.
+        if let Some(pos) = self.chats.iter().position(|c| c.id == chat.id) {
+            let c = self.chats.remove(pos);
+            self.chats.insert(0, c);
+        }
+        self.save(&chat);
+
+        let client = Client::new(&server);
+        let tx = self.tx.clone();
+        let id = chat_id.to_string();
+        let model = options.model.clone();
+        let web = options.web.then(|| (self.web.clone(), self.config.search.clone()));
+        let max_rounds = self.config.max_tool_rounds.max(1);
+        let task = tokio::spawn(async move {
+            let mut body = body;
+            let mut round = 1;
+            loop {
+                // The last round is offered no tools, so the model has to answer with what it has.
+                match &web {
+                    Some(_) if round < max_rounds => body["tools"] = tools::definitions(),
+                    _ => {
+                        if let Some(map) = body.as_object_mut() {
+                            map.remove("tools");
+                        }
+                    }
+                }
+                let result = stream_round(&client, body.clone(), &tx, &id, &model).await;
+                let (reply, stats) = match result {
+                    Ok(done) => done,
+                    Err(e) => {
+                        let _ = tx.send(Input::Done { chat_id: id, result: Err(format!("{e:#}")) });
+                        return;
+                    }
+                };
+                let Some((tools, search)) = web.as_ref().filter(|_| !reply.tool_calls.is_empty()) else {
+                    let _ = tx.send(Input::Done { chat_id: id, result: Ok((reply, stats)) });
+                    return;
+                };
+                let calls = reply.tool_calls.clone();
+                body["messages"].as_array_mut().expect("messages").push(assistant_json(&reply.content, &calls));
+                let _ = tx.send(Input::Round { chat_id: id.clone(), reply, stats });
+                for (index, call) in calls.iter().enumerate() {
+                    let out = tools.call(search, &call.name, &call.arguments).await;
+                    body["messages"].as_array_mut().expect("messages").push(json!({
+                        "role": "tool", "tool_call_id": call.id, "content": out.text,
+                    }));
+                    let _ = tx.send(Input::ToolResult { chat_id: id.clone(), index, text: out.text, error: out.error });
+                }
+                let _ = tx.send(Input::NextRound { chat_id: id.clone() });
+                round += 1;
+            }
+        });
+        self.turns.insert(
+            chat_id.to_string(),
+            Turn { task, started: Instant::now(), reasoning_started: None, reasoning_ended: None },
+        );
+        self.emit_chat_list();
+        self.emit(json!({ "ev": "chat", "chat": self.chat_view(&chat), "turn": true }));
+    }
+
+    fn on_chunk(&mut self, chat_id: String, chunk: Chunk) {
+        let Some(turn) = self.turns.get_mut(&chat_id) else { return };
+        match &chunk {
+            Chunk::Reasoning(_) if turn.reasoning_started.is_none() => turn.reasoning_started = Some(Instant::now()),
+            Chunk::Content(_) if turn.reasoning_started.is_some() && turn.reasoning_ended.is_none() => {
+                turn.reasoning_ended = Some(Instant::now())
+            }
+            _ => {}
+        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+        let Some(last) = chat.messages.last_mut() else { return };
+        match chunk {
+            Chunk::Content(text) => last.content.push_str(&text),
+            Chunk::Reasoning(text) => last.reasoning.push_str(&text),
+            Chunk::Retrying { error, delay } => {
+                last.content.clear();
+                last.reasoning.clear();
+                self.toast(format!("{error} — retrying in {}s", delay.as_secs()));
+            }
+        }
+        self.dirty.insert(chat_id);
+    }
+
+    fn on_done(&mut self, chat_id: String, result: Result<(llm::Reply, Stats), String>) {
+        if !self.turns.contains_key(&chat_id) {
+            return;
+        }
+        self.dirty.remove(&chat_id);
+        match result {
+            Ok((reply, stats)) => self.finish_reply(&chat_id, reply, stats),
+            Err(error) => {
+                if let Some(chat) = self.chat(&chat_id) {
+                    if let Some(last) = chat.messages.last_mut() {
+                        last.error = Some(error);
+                    }
+                    chat.updated = now_ms();
+                    let chat = chat.clone();
+                    self.save(&chat);
+                }
+            }
+        }
+        self.turns.remove(&chat_id);
+        self.emit_last_message(&chat_id, false);
+        self.emit_busy(&chat_id);
+    }
+
+    /// Puts a completed model reply into the chat's last message and saves the chat.
+    fn finish_reply(&mut self, chat_id: &str, reply: llm::Reply, mut stats: Stats) {
+        let Some(turn) = self.turns.get(chat_id) else { return };
+        if let (Some(a), Some(b)) = (turn.reasoning_started, turn.reasoning_ended.or(Some(Instant::now()))) {
+            stats.thinking_ms = Some((b - a).as_millis() as u64);
+        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+        let Some(last) = chat.messages.last_mut() else { return };
+        last.content = reply.content;
+        if !reply.reasoning.is_empty() {
+            last.reasoning = reply.reasoning;
+        }
+        // Inline <think> becomes reasoning proper, so history and display agree.
+        if last.reasoning.is_empty()
+            && let (Some(think), answer) = markdown::split_think(&last.content)
+        {
+            let (think, answer) = (think.trim().to_string(), answer.to_string());
+            last.reasoning = think;
+            last.content = answer;
+        }
+        if let Some(usage) = &reply.usage {
+            chat.context_tokens =
+                usage["total_tokens"].as_u64().or_else(|| Some(stats.prompt_tokens? + stats.completion_tokens.unwrap_or(0)));
+        }
+        if reply.finish_reason.as_deref() == Some("length") {
+            last.error = Some("The reply was cut off: it reached the token limit.".into());
+        }
+        last.tool_calls = reply.tool_calls;
+        last.stats = Some(stats);
+        chat.updated = now_ms();
+        let chat = chat.clone();
+        self.save(&chat);
+    }
+
+    fn flush(&mut self) {
+        for chat_id in std::mem::take(&mut self.dirty) {
+            self.emit_last_message(&chat_id, true);
+        }
+    }
+
+    fn emit_last_message(&self, chat_id: &str, streaming: bool) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
+        let Some(message) = chat.messages.last() else { return };
+        let index = chat.messages.len() - 1;
+        self.emit(json!({
+            "ev": "msg",
+            "chat_id": chat_id,
+            "index": index,
+            "msg": message_view(message, streaming),
+            "context_tokens": chat.context_tokens,
+        }));
+    }
+
+    fn emit_busy(&self, chat_id: &str) {
+        self.emit(json!({ "ev": "busy", "chat_id": chat_id, "busy": self.turns.contains_key(chat_id) }));
+        self.emit_chat_list();
+    }
+
+    fn emit_chat_list(&self) {
+        self.emit(json!({ "ev": "chats", "chats": self.chat_list() }));
+    }
+
+    fn chat_list(&self) -> Vec<Value> {
+        self.chats
+            .iter()
+            .map(|c| json!({ "id": c.id, "title": c.title, "updated": c.updated, "busy": self.turns.contains_key(&c.id) }))
+            .collect()
+    }
+
+    fn chat_view(&self, chat: &Chat) -> Value {
+        let busy = self.turns.contains_key(&chat.id);
+        let count = chat.messages.len();
+        let messages: Vec<Value> =
+            chat.messages.iter().enumerate().map(|(i, m)| message_view(m, busy && i + 1 == count)).collect();
+        json!({
+            "id": chat.id,
+            "title": chat.title,
+            "server": chat.server,
+            "model": chat.model,
+            "expert": chat.expert,
+            "thinking": chat.thinking,
+            "web": chat.web,
+            "context_tokens": chat.context_tokens,
+            "busy": busy,
+            "messages": messages,
+        })
+    }
+
+    fn list_models(&self, server_name: String) {
+        let Some(server) = self.config.server(&server_name).cloned() else {
+            self.emit(json!({ "ev": "models", "server": server_name, "models": [], "error": "No such server" }));
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = Client::new(&server).list_models(&server.kind).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Input::Models { server: server_name, result });
+        });
+    }
+
+    /// Asks the model for a short title. The first words of the message stand in meanwhile,
+    /// and stay if the model's answer is unusable.
+    fn spawn_title(&self, chat_id: &str, text: &str, options: &ChatOptions) {
+        let Some(server) = self.config.server(&options.server).cloned() else { return };
+        let excerpt: String = text.chars().take(1500).collect();
+        let mut body = json!({
+            "messages": [
+                { "role": "system", "content": "Write a title of at most six words for a conversation that starts with the user's message below. Reply with the title only: no quotes, no trailing period." },
+                { "role": "user", "content": excerpt },
+            ],
+            "max_tokens": 48,
+            "temperature": 0.3,
+            "stream": false,
+        });
+        set_thinking(&mut body, false);
+        if !options.model.is_empty() {
+            body["model"] = json!(options.model);
+        }
+        let tx = self.tx.clone();
+        let chat_id = chat_id.to_string();
+        tokio::spawn(async move {
+            if let Ok(answer) = Client::new(&server).complete(body).await {
+                let (_, answer) = markdown::split_think(&answer);
+                let title = answer.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+                let title = title.trim_matches(|c: char| c == '"' || c == '\'' || c == '*' || c == '#').trim_end_matches('.').trim();
+                if !title.is_empty() && title.chars().count() <= 80 {
+                    let _ = tx.send(Input::Title { chat_id, title: title.to_string() });
+                }
+            }
+        });
+    }
+
+    fn export(&self, id: String) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else { return };
+        let mut text = format!("# {}\n\n", chat.title);
+        for m in chat.messages.iter().filter(|m| !m.content.trim().is_empty()) {
+            let who = if m.role == Role::User { "User" } else { "Assistant" };
+            text.push_str(&format!("## {who}\n\n{}\n\n", m.content.trim()));
+        }
+        let file_name: String =
+            chat.title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+        let proxy = self.proxy.clone();
+        tokio::spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_file_name(format!("{}.md", file_name.trim()))
+                .add_filter("Markdown", &["md"])
+                .save_file()
+                .await;
+            if let Some(file) = picked {
+                let message = match std::fs::write(file.path(), text) {
+                    Ok(()) => format!("Saved to {}", file.path().display()),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+                let event = json!({ "ev": "toast", "text": message });
+                let _ = proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+            }
+        });
+    }
+}
+
+/// One model request of a turn, streamed to the actor, with its timing.
+async fn stream_round(
+    client: &Client,
+    body: Value,
+    tx: &UnboundedSender<Input>,
+    chat_id: &str,
+    model: &str,
+) -> anyhow::Result<(llm::Reply, Stats)> {
+    let started = Instant::now();
+    let mut first: Option<Instant> = None;
+    let reply = client
+        .stream_chat(body, |chunk| {
+            if first.is_none() && !matches!(chunk, Chunk::Retrying { .. }) {
+                first = Some(Instant::now());
+            }
+            let _ = tx.send(Input::Chunk { chat_id: chat_id.to_string(), chunk });
+        })
+        .await?;
+    let end = Instant::now();
+    let usage = reply.usage.clone().unwrap_or(Value::Null);
+    let completion = usage["completion_tokens"].as_u64();
+    let generating = first.map(|f| end - f).unwrap_or_default().as_secs_f64();
+    let stats = Stats {
+        prompt_tokens: usage["prompt_tokens"].as_u64(),
+        completion_tokens: completion,
+        ttft_ms: first.map(|f| (f - started).as_millis() as u64),
+        duration_ms: (end - started).as_millis() as u64,
+        tokens_per_sec: completion.filter(|_| generating > 0.05).map(|n| n as f64 / generating),
+        thinking_ms: None,
+        model: model.to_string(),
+    };
+    Ok((reply, stats))
+}
+
+/// An assistant message that called tools, as the API takes it back in the history.
+fn assistant_json(content: &str, calls: &[ToolCall]) -> Value {
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
+        .collect();
+    json!({ "role": "assistant", "content": content, "tool_calls": calls })
+}
+
+/// Today's date as YYYY-MM-DD (UTC), for the web prompt: without it a model searching for
+/// "latest" has no idea what now is.
+fn today() -> String {
+    let days = (now_ms() / 86_400_000) as i64;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn fallback_title(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().take(6).collect();
+    if words.is_empty() { "New chat".into() } else { words.join(" ") }
+}
+
+fn message_view(m: &Message, streaming: bool) -> Value {
+    // While streaming, an inline <think> preamble shows as reasoning already.
+    let (think, answer) = if m.reasoning.is_empty() { markdown::split_think(&m.content) } else { (None, m.content.as_str()) };
+    let reasoning = if m.reasoning.is_empty() { think.unwrap_or_default() } else { &m.reasoning };
+    let html = match m.role {
+        Role::Assistant => markdown::to_html(answer),
+        // The user's own words are shown as typed.
+        Role::User => format!("<p class=\"plain\">{}</p>", markdown::escape(&m.content)),
+    };
+    json!({
+        "role": m.role,
+        "text": answer,
+        "html": html,
+        "reasoning_html": if reasoning.is_empty() { String::new() } else { markdown::to_html(reasoning) },
+        "thinking": streaming && answer.trim().is_empty() && !reasoning.is_empty(),
+        "streaming": streaming,
+        "images": m.images,
+        "stats": m.stats,
+        "error": m.error,
+        "stopped": m.stopped,
+        "tools": m.tool_calls.iter().map(|c| json!({
+            "name": c.name,
+            "label": tools::label(&c.name, &c.arguments),
+            "result": c.result,
+            "error": c.error,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The request for the next reply: the expert's system prompt and sampling, then the
+/// history. Failed replies are left out; a reply's reasoning is not sent back.
+fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>) -> Value {
+    let mut messages = Vec::new();
+    let mut system = expert.map(|e| e.system_prompt.trim().to_string()).unwrap_or_default();
+    if chat.web {
+        let note = format!(
+            "Today is {}. You can search the web with web_search and read a page with web_get; use them for anything recent or that you are unsure of, and cite the URLs you used.",
+            today()
+        );
+        system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
+    }
+    if !system.is_empty() {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    for m in &chat.messages {
+        match m.role {
+            Role::User if m.images.is_empty() => messages.push(json!({ "role": "user", "content": m.content })),
+            Role::User => {
+                let mut parts = vec![json!({ "type": "text", "text": m.content })];
+                parts.extend(m.images.iter().map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
+                messages.push(json!({ "role": "user", "content": parts }));
+            }
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                messages.push(assistant_json(&m.content, &m.tool_calls));
+                // Every call needs an answer, even one a stop cut short.
+                for call in &m.tool_calls {
+                    let result = call.result.as_deref().unwrap_or("The call was interrupted before it finished.");
+                    messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
+                }
+            }
+            Role::Assistant if m.content.trim().is_empty() => {}
+            Role::Assistant => messages.push(json!({ "role": "assistant", "content": m.content })),
+        }
+    }
+    let mut body = json!({ "messages": messages });
+    if !chat.model.is_empty() {
+        body["model"] = json!(chat.model);
+    }
+    if let Some(e) = expert {
+        if let Some(t) = e.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = e.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(n) = e.max_tokens {
+            body["max_tokens"] = json!(n);
+        }
+    }
+    if let Some(on) = chat.thinking {
+        set_thinking(&mut body, on);
+    }
+    body
+}
+
+/// LM Studio's OpenAI endpoint takes OpenAI's levels for `reasoning_effort` ("on"/"off" are
+/// refused there) and maps "none" to thinking off; llama.cpp's templates read
+/// `enable_thinking` instead. Both are sent so the switch works on either.
+fn set_thinking(body: &mut Value, on: bool) {
+    body["reasoning_effort"] = json!(if on { "medium" } else { "none" });
+    body["chat_template_kwargs"] = json!({ "enable_thinking": on });
+}

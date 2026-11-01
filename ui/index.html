@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Haico</title>
+<link rel="stylesheet" href="icons.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="logo i-chat-outline"></span>
+      <span class="brand-name">Haico</span>
+      <span class="spacer"></span>
+      <button class="icon-btn i-dock-left" id="collapse" title="Hide sidebar"></button>
+    </div>
+    <nav class="nav">
+      <button class="nav-item" id="new-chat"><span class="i-square-edit-outline"></span><span class="label">New chat</span><span class="kbd">Ctrl N</span></button>
+      <label class="search"><span class="i-magnify"></span><input id="search" placeholder="Search chats" spellcheck="false"></label>
+    </nav>
+    <div id="chat-list"></div>
+    <div class="sidebar-foot">
+      <button class="nav-item" id="open-settings"><span class="i-cog-outline"></span><span class="label">Settings</span></button>
+      <button class="icon-btn i-theme-light-dark" id="theme-btn" title="Theme"></button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <button class="icon-btn i-dock-left hidden" id="expand" title="Show sidebar"></button>
+      <span id="chat-title">New chat</span>
+      <button class="icon-btn i-dots-horizontal hidden" id="chat-menu-btn" title="Chat actions"></button>
+      <span class="spacer"></span>
+    </header>
+
+    <section id="scroller">
+      <div id="empty">
+        <div class="empty-logo i-chat-outline"></div>
+        <h1>What can I help with?</h1>
+        <p id="empty-sub">Pick a model below and start typing.</p>
+      </div>
+      <div id="transcript"></div>
+    </section>
+
+    <footer id="composer-wrap">
+      <div id="composer">
+        <div id="attachments"></div>
+        <textarea id="input" rows="1" placeholder="Ask anything…" spellcheck="false"></textarea>
+        <div class="composer-bar">
+          <button class="icon-btn i-paperclip" id="attach" title="Attach images"></button>
+          <button class="chip" id="expert-btn" title="Expert: system prompt and sampling"><span class="i-account-cog-outline"></span><span id="expert-label"></span><span class="i-chevron-down caret"></span></button>
+          <button class="icon-btn i-web" id="web-btn" title="Web search"></button>
+          <span class="spacer"></span>
+          <button class="chip hidden" id="thinking-btn" title="Reasoning"><span class="i-lightbulb-outline"></span><span id="thinking-label"></span><span class="i-chevron-down caret"></span></button>
+          <button class="chip" id="model-btn" title="Model"><span class="i-creation-outline"></span><span id="model-label"></span><span class="i-chevron-down caret"></span></button>
+          <button id="send" class="send i-arrow-up" title="Send (Enter)"></button>
+        </div>
+      </div>
+      <div id="statusbar">
+        <button class="status-item" id="server-btn" title="Server"><span class="i-server-outline"></span><span id="server-label"></span></button>
+        <span class="status-item" id="model-info"></span>
+        <span class="spacer"></span>
+        <span class="status-item hidden" id="ctx" title="Context used by this chat"><span class="ctx-bar"><span id="ctx-fill"></span></span><span id="ctx-label"></span></span>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<div id="popover" class="hidden"></div>
+<div id="modal-root" class="hidden"></div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>
