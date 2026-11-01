@@ -34,6 +34,7 @@ pub enum UiCmd {
     Stop { chat_id: String },
     Regenerate { chat_id: String, options: ChatOptions },
     EditLast { chat_id: String, text: String, options: ChatOptions },
+    DeleteMessage { chat_id: String, index: usize },
     ListModels { server: String },
     ProbeServer { server: crate::store::Server },
     SaveSettings { config: Config },
@@ -271,6 +272,31 @@ impl Controller {
                 chat.messages.truncate(index);
                 chat.messages.push(Message::user(text, images));
                 self.start_turn(&chat_id, options);
+            }
+            UiCmd::DeleteMessage { chat_id, index } => {
+                if self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                if index >= chat.messages.len() {
+                    return;
+                }
+                // A reply that used tools spans several assistant messages; they go together.
+                let (mut start, mut end) = (index, index + 1);
+                if chat.messages[index].role == Role::Assistant {
+                    while start > 0 && chat.messages[start - 1].role == Role::Assistant {
+                        start -= 1;
+                    }
+                    while end < chat.messages.len() && chat.messages[end].role == Role::Assistant {
+                        end += 1;
+                    }
+                }
+                chat.messages.drain(start..end);
+                // The meter showed the last exchange; it is known again after the next one.
+                chat.context_tokens = None;
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit(json!({ "ev": "chat", "chat": self.chat_view(&chat) }));
             }
             UiCmd::ListModels { server } => self.list_models(server),
             UiCmd::ProbeServer { server } => {

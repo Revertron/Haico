@@ -312,6 +312,8 @@ function renderUser(m, index) {
   node.appendChild(el("div", { class: "actions" },
     el("button", { class: "i-content-copy", title: "Copy", onclick: () => copy(m.text) }),
     el("button", { class: "i-pencil-outline edit-btn hidden", title: "Edit", onclick: () => editUser(node, m) }),
+    el("button", { class: "i-refresh regen-btn hidden", title: "Get a reply", onclick: regenerate }),
+    deleteButton(index),
   ));
   return node;
 }
@@ -356,6 +358,7 @@ function renderAssistant(m, index) {
     node.appendChild(el("div", { class: "actions" },
       el("button", { class: "i-content-copy", title: "Copy", onclick: () => copy(m.text) }),
       el("button", { class: "i-refresh regen-btn hidden", title: "Regenerate", onclick: regenerate }),
+      deleteButton(index),
       el("span", { class: "stats", text: statsText(m.stats) }),
     ));
   }
@@ -411,12 +414,15 @@ function refreshLastActions() {
   const busy = !!(S.chat && S.chat.busy);
   const msgs = $$("#transcript .msg");
   $$(".edit-btn, .regen-btn").forEach((b) => b.classList.add("hidden"));
+  $$(".del-btn").forEach((b) => b.classList.toggle("hidden", busy));
   if (busy) return;
   const lastUser = msgs.filter((n) => n.classList.contains("user")).pop();
   const lastAssistant = msgs.filter((n) => n.classList.contains("assistant")).pop();
   if (lastUser) $(".edit-btn", lastUser).classList.remove("hidden");
-  if (lastAssistant && lastAssistant === msgs[msgs.length - 1]) {
-    const b = $(".regen-btn", lastAssistant);
+  // Regenerate on the last message: the reply, or a question left unanswered by a delete.
+  const last = msgs[msgs.length - 1];
+  if (last && (last === lastAssistant || last === lastUser)) {
+    const b = $(".regen-btn", last);
     if (b) b.classList.remove("hidden");
   }
 }
@@ -437,6 +443,18 @@ function editUser(node, m) {
   area.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); send("edit_last", { chat_id: S.chat.id, text: area.value, options: S.opts }); }
     if (ev.key === "Escape") renderChat();
+  });
+}
+
+// Deletes one message; for a reply that used tools, all of its steps. Not while replying.
+function deleteButton(index) {
+  return el("button", {
+    class: "i-trash-can-outline del-btn", title: "Delete message",
+    onclick: () => {
+      if (!S.chat || S.chat.busy) return;
+      S.pin = null; // the indices below this one shift
+      send("delete_message", { chat_id: S.chat.id, index });
+    },
   });
 }
 
