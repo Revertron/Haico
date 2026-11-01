@@ -21,6 +21,7 @@
   --accent-soft: #e5f1ea;
   --danger: #c4372f;
   --plus: #2e9d5b;
+  --scrollbar: rgba(20, 30, 25, 0.22);
   --selection: #bfe3cd;
   --selection-text: #1c1e1d;
   --shadow: 0 1px 2px rgba(20, 30, 25, 0.05), 0 4px 16px rgba(20, 30, 25, 0.06);
@@ -50,6 +51,7 @@
     --accent-soft: #1f3a2b;
     --danger: #ef6b62;
     --plus: #5cc68a;
+    --scrollbar: rgba(255, 255, 255, 0.2);
     --selection: #2f6b4a;
     --selection-text: #ffffff;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 16px rgba(0, 0, 0, 0.25);
@@ -69,6 +71,10 @@ body {
 }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 input, textarea { font: inherit; color: inherit; }
+/* Scrollbar indicators, drawn by app.js since Servo has none. */
+.sb { position: absolute; display: none; z-index: 5; pointer-events: none; border-radius: 999px; background: var(--scrollbar); }
+.sb-y { width: 5px; }
+.sb-x { height: 5px; }
 ::selection { background: var(--selection); color: var(--selection-text); }
 .hidden { display: none !important; }
 .spacer { flex: 1; }

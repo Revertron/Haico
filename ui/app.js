@@ -459,6 +459,75 @@ function scrollToBottom() {
   s.scrollTop = s.scrollHeight;
 }
 
+// ---------------------------------------------------------------------------------------
+// Scrollbars
+//
+// Servo draws none (servo#41341), so every scrollable area gets a thin thumb that only shows
+// where the area is and how much there is; it takes no clicks. It is shown whenever the
+// content overflows. The thumbs sit in the area's parent, laid over the area from outside:
+// inside it, Servo counts an absolute box plus the area's padding as scrollable overflow,
+// so the thumbs would make the area scroll further than its content.
+
+const SCROLL_AREAS = "#scroller, #chat-list, .code pre, .tool-body, #popover, .modal-body, .list-col, .form-col";
+const THUMB_MIN = 24;   // shortest thumb, px
+const THUMB_INSET = 3;  // gap between the thumb and the area's edges, px
+const THUMB_SIZE = 5;   // thumb thickness, px; keep in step with .sb in app.css
+
+function updateScrollbar(area) {
+  let bars = area._sb;
+  if (!bars) {
+    bars = area._sb = { y: el("div", { class: "sb sb-y" }), x: el("div", { class: "sb sb-x" }) };
+    area.addEventListener("scroll", () => updateScrollbar(area));
+  }
+  const host = area.parentElement;
+  if (!host) return;
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  // The area's padding box, in the host's coordinates.
+  const a = area.getBoundingClientRect();
+  const h = host.getBoundingClientRect();
+  const left = a.left - h.left - host.clientLeft + area.clientLeft;
+  const top = a.top - h.top - host.clientTop + area.clientTop;
+  for (const axis of ["y", "x"]) {
+    const bar = bars[axis];
+    if (bar.parentNode !== host) host.appendChild(bar);
+    const v = axis === "y";
+    const total = v ? area.scrollHeight : area.scrollWidth;
+    const view = v ? area.clientHeight : area.clientWidth;
+    const scrolled = v ? area.scrollTop : area.scrollLeft;
+    if (total - view < 1) { bar.style.display = "none"; continue; }
+    const track = view - 2 * THUMB_INSET;
+    const length = Math.max(THUMB_MIN, (track * view) / total);
+    const along = (v ? top : left) + THUMB_INSET + ((track - length) * scrolled) / (total - view);
+    // Along the far edge, across the other axis.
+    const across = v ? left + area.clientWidth - THUMB_SIZE - 2 : top + area.clientHeight - THUMB_SIZE - 2;
+    const s = bar.style;
+    s.display = "block";
+    if (v) { s.top = along + "px"; s.height = length + "px"; s.left = across + "px"; }
+    else { s.left = along + "px"; s.width = length + "px"; s.top = across + "px"; }
+  }
+}
+
+let scrollbarsQueued = false;
+function updateScrollbars() {
+  if (scrollbarsQueued) return;
+  scrollbarsQueued = true;
+  requestAnimationFrame(() => {
+    scrollbarsQueued = false;
+    $$(SCROLL_AREAS).forEach(updateScrollbar);
+  });
+}
+
+function watchScrollbars() {
+  // Content changes, opened and closed sections, new areas: all recheck. Only class and
+  // `open` attributes are watched, so the thumbs' own style changes do not loop back here.
+  new MutationObserver(updateScrollbars).observe(document.body, {
+    childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class", "open"],
+  });
+  window.addEventListener("resize", updateScrollbars);
+  document.addEventListener("load", updateScrollbars, true); // images changing heights
+  updateScrollbars();
+}
+
 // After a send the new question moves to the top of the view and the answer grows below it,
 // rather than the view chasing the bottom. While the exchange is shorter than the view, a
 // spacer under the transcript leaves room for that.
@@ -943,6 +1012,7 @@ function wire() {
   });
   $("#scroller").addEventListener("scroll", hidePopover);
   window.addEventListener("resize", layoutPin);
+  watchScrollbars();
 }
 
 function setSidebar(open) {
