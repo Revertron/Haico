@@ -294,7 +294,10 @@ input, textarea { font: inherit; color: inherit; }
 .stopped-note { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 
 .actions { display: flex; align-items: center; gap: 2px; margin-top: 8px; height: 30px; }
-.msg.user .actions { opacity: 0; }
+/* The user's Copy/Edit row shows on hover only, so it lies over the gap below the bubble
+   instead of keeping an empty row there. The margin leaves it room. */
+.msg.user { position: relative; margin-bottom: 34px; }
+.msg.user .actions { opacity: 0; position: absolute; top: 100%; right: 0; margin-top: 2px; }
 .msg.user:hover .actions { opacity: 1; }
 .actions button { width: 30px; height: 30px; border-radius: 4px; color: var(--muted); font-size: 16px; }
 .actions button:hover { background: var(--hover); color: var(--text); }
