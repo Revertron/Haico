@@ -35,6 +35,10 @@ base64 = "0.23"
 rfd = { version = "0.15", default-features = false, features = ["tokio"] }
 arboard = { version = "3", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Reads the system's "lines to scroll per wheel notch" setting.
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -32,6 +32,27 @@ const ORIGIN: &str = "http://haico.app/";
 const IPC_PREFIX: &str = "\u{1}haico:";
 /// Pixels per wheel "line", as servoshell uses.
 const LINE_HEIGHT: f32 = 38.0;
+/// Lines per wheel notch when the system does not say; Windows' own default.
+const DEFAULT_WHEEL_LINES: u32 = 3;
+
+/// Lines one wheel notch scrolls, from Windows' mouse settings. Read on every scroll, so a
+/// change there applies at once; "one screen at a time" falls back to the default.
+#[cfg(windows)]
+fn wheel_lines() -> f32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SystemParametersInfoW};
+    // WinUser.h's WHEEL_PAGESCROLL: "scroll one screen", which windows-sys does not export.
+    const WHEEL_PAGESCROLL: u32 = u32::MAX;
+    let mut lines: u32 = 0;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one u32 to the pointer it is given.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    let lines = if ok == 0 || lines == 0 || lines == WHEEL_PAGESCROLL { DEFAULT_WHEEL_LINES } else { lines };
+    lines as f32
+}
+
+#[cfg(not(windows))]
+fn wheel_lines() -> f32 {
+    DEFAULT_WHEEL_LINES as f32
+}
 
 pub enum AppEvent {
     /// Servo has work to do on this thread.
@@ -391,7 +412,10 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => ((x * LINE_HEIGHT) as f64, (y * LINE_HEIGHT) as f64),
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let step = LINE_HEIGHT * wheel_lines();
+                        ((x * step) as f64, (y * step) as f64)
+                    }
                     MouseScrollDelta::PixelDelta(d) => (d.x, d.y),
                 };
                 let delta = WheelDelta { x, y, z: 0.0, mode: WheelMode::DeltaPixel };
