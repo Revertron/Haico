@@ -70,9 +70,11 @@ pub enum Input {
     Attach(Vec<PathBuf>),
 }
 
+/// An image waiting in the composer; it gets a file in the chat's folder when sent.
 struct Attachment {
     name: String,
-    data_url: String,
+    ext: String,
+    bytes: Vec<u8>,
 }
 
 struct Turn {
@@ -296,6 +298,7 @@ impl Controller {
                 chat.context_tokens = None;
                 let chat = chat.clone();
                 self.save(&chat);
+                self.store.prune_images(&chat);
                 self.emit(json!({ "ev": "chat", "chat": self.chat_view(&chat) }));
             }
             UiCmd::ListModels { server } => self.list_models(server),
@@ -369,16 +372,16 @@ impl Controller {
                     self.toast(format!("{name} is larger than {} MB", self.config.max_image_mb));
                 }
                 Ok(bytes) => {
-                    let mime = match ext.as_str() {
-                        "png" => "image/png",
-                        "gif" => "image/gif",
-                        _ => "image/jpeg",
-                    };
-                    let data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+                    // The composer's thumbnail.
+                    let data_url = format!(
+                        "data:{};base64,{}",
+                        crate::store::image_mime(&name),
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
                     let id = self.next_attachment;
                     self.next_attachment += 1;
                     self.emit(json!({ "ev": "attachment", "id": id, "name": name, "url": data_url }));
-                    self.attachments.push((id, Attachment { name, data_url }));
+                    self.attachments.push((id, Attachment { name, ext, bytes }));
                 }
                 Err(e) => self.toast(format!("{name}: {e}")),
             }
@@ -386,19 +389,13 @@ impl Controller {
     }
 
     fn send(&mut self, chat_id: Option<String>, text: String, attachment_ids: Vec<u64>, options: ChatOptions) {
-        let images: Vec<String> = attachment_ids
-            .iter()
-            .filter_map(|id| self.attachments.iter().find(|(i, _)| i == id))
-            .map(|(_, a)| a.data_url.clone())
-            .collect();
-        self.attachments.retain(|(id, a)| {
-            let used = attachment_ids.contains(id);
-            if used {
-                log::debug!("sending {}", a.name);
+        let mut attachments = Vec::new();
+        for id in &attachment_ids {
+            if let Some(pos) = self.attachments.iter().position(|(i, _)| i == id) {
+                attachments.push(self.attachments.remove(pos).1);
             }
-            !used
-        });
-        if text.trim().is_empty() && images.is_empty() {
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
         let id = match chat_id.filter(|id| self.chats.iter().any(|c| &c.id == id)) {
@@ -429,6 +426,13 @@ impl Controller {
                 id
             }
         };
+        let mut images = Vec::new();
+        for a in attachments {
+            match self.store.save_image(&id, &a.bytes, &a.ext) {
+                Ok(file) => images.push(file),
+                Err(e) => self.toast(format!("{}: {e:#}", a.name)),
+            }
+        }
         self.chat(&id).unwrap().messages.push(Message::user(text, images));
         self.start_turn(&id, options);
     }
@@ -447,6 +451,7 @@ impl Controller {
         };
         self.save_config();
 
+        let store = self.store.clone();
         let chat = self.chat(chat_id).unwrap();
         chat.server = server.name.clone();
         chat.model = options.model.clone();
@@ -454,7 +459,7 @@ impl Controller {
         chat.thinking = options.thinking;
         chat.web = options.web;
         chat.updated = now_ms();
-        let body = request_body(chat, expert.as_ref());
+        let body = request_body(chat, expert.as_ref(), &store);
         chat.messages.push(Message::assistant());
         let chat = chat.clone();
         // Most recently used first.
@@ -611,7 +616,7 @@ impl Controller {
             "ev": "msg",
             "chat_id": chat_id,
             "index": index,
-            "msg": message_view(message, streaming),
+            "msg": message_view(chat_id, message, streaming),
             "context_tokens": chat.context_tokens,
         }));
     }
@@ -636,7 +641,7 @@ impl Controller {
         let busy = self.turns.contains_key(&chat.id);
         let count = chat.messages.len();
         let messages: Vec<Value> =
-            chat.messages.iter().enumerate().map(|(i, m)| message_view(m, busy && i + 1 == count)).collect();
+            chat.messages.iter().enumerate().map(|(i, m)| message_view(&chat.id, m, busy && i + 1 == count)).collect();
         json!({
             "id": chat.id,
             "title": chat.title,
@@ -788,7 +793,7 @@ fn fallback_title(text: &str) -> String {
     if words.is_empty() { "New chat".into() } else { words.join(" ") }
 }
 
-fn message_view(m: &Message, streaming: bool) -> Value {
+fn message_view(chat_id: &str, m: &Message, streaming: bool) -> Value {
     // While streaming, an inline <think> preamble shows as reasoning already.
     let (think, answer) = if m.reasoning.is_empty() { markdown::split_think(&m.content) } else { (None, m.content.as_str()) };
     let reasoning = if m.reasoning.is_empty() { think.unwrap_or_default() } else { &m.reasoning };
@@ -804,7 +809,8 @@ fn message_view(m: &Message, streaming: bool) -> Value {
         "reasoning_html": if reasoning.is_empty() { String::new() } else { markdown::to_html(reasoning) },
         "thinking": streaming && answer.trim().is_empty() && !reasoning.is_empty(),
         "streaming": streaming,
-        "images": m.images,
+        // Served from the chat's folder by the shell.
+        "images": m.images.iter().map(|name| format!("/images/{chat_id}/{name}")).collect::<Vec<_>>(),
         "stats": m.stats,
         "error": m.error,
         "stopped": m.stopped,
@@ -819,7 +825,7 @@ fn message_view(m: &Message, streaming: bool) -> Value {
 
 /// The request for the next reply: the expert's system prompt and sampling, then the
 /// history. Failed replies are left out; a reply's reasoning is not sent back.
-fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>) -> Value {
+fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Store) -> Value {
     let mut messages = Vec::new();
     let mut system = expert.map(|e| e.system_prompt.trim().to_string()).unwrap_or_default();
     if chat.web {
@@ -837,7 +843,13 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>) -> Value {
             Role::User if m.images.is_empty() => messages.push(json!({ "role": "user", "content": m.content })),
             Role::User => {
                 let mut parts = vec![json!({ "type": "text", "text": m.content })];
-                parts.extend(m.images.iter().map(|url| json!({ "type": "image_url", "image_url": { "url": url } })));
+                for name in &m.images {
+                    match store.image_data_url(&chat.id, name) {
+                        Ok(url) => parts.push(json!({ "type": "image_url", "image_url": { "url": url } })),
+                        // A missing file is left out rather than failing the whole request.
+                        Err(e) => eprintln!("chat {}: {e:#}", chat.id),
+                    }
+                }
                 messages.push(json!({ "role": "user", "content": parts }));
             }
             Role::Assistant if !m.tool_calls.is_empty() => {

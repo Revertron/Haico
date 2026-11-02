@@ -20,11 +20,11 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::<shell::AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let core = controller::Controller::new(store, proxy.clone(), tx.clone());
+    let core = controller::Controller::new(store.clone(), proxy.clone(), tx.clone());
     let theme = core.theme();
     runtime.spawn(core.run(rx));
 
-    let mut app = shell::App::new(proxy, tx, theme);
+    let mut app = shell::App::new(proxy, tx, store, theme);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

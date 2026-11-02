@@ -1,6 +1,8 @@
-//! Config (`config.toml`) and chats (`chats/<id>.json`) in the app's data directory.
+//! Config (`config.toml`) and chats (`chats/<id>.json`) in the app's data directory. A chat's
+//! images are files in `chats/<id>/`, and its messages name them.
 
 use anyhow::{Context, Result};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -139,7 +141,7 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning: String,
-    /// Images as data: URLs, which is what goes on the wire too.
+    /// Image file names in the chat's own folder (`chats/<id>/`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +211,7 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -250,8 +253,32 @@ impl Store {
                 serde_json::from_str(&text).map_err(|err| eprintln!("{}: {err}", e.path().display())).ok()
             })
             .collect();
+        for chat in &mut chats {
+            self.move_out_images(chat);
+        }
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
         chats
+    }
+
+    /// Chats saved before images had their own files kept them inline as data: URLs; those
+    /// are written out to files and the chat saved again.
+    fn move_out_images(&self, chat: &mut Chat) {
+        let mut changed = false;
+        for message in &mut chat.messages {
+            for image in &mut message.images {
+                let Some((ext, bytes)) = decode_data_url(image) else { continue };
+                match self.save_image(&chat.id, &bytes, ext) {
+                    Ok(name) => {
+                        *image = name;
+                        changed = true;
+                    }
+                    Err(e) => eprintln!("chat {}: {e:#}", chat.id),
+                }
+            }
+        }
+        if changed && let Err(e) = self.save_chat(chat) {
+            eprintln!("chat {}: {e:#}", chat.id);
+        }
     }
 
     pub fn save_chat(&self, chat: &Chat) -> Result<()> {
@@ -259,15 +286,99 @@ impl Store {
     }
 
     pub fn delete_chat(&self, id: &str) -> Result<()> {
+        match std::fs::remove_dir_all(self.images_dir(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context("deleting the chat's images"),
+            _ => {}
+        }
         std::fs::remove_file(self.chat_path(id)).context("deleting chat")
     }
 
-    fn chat_path(&self, id: &str) -> PathBuf {
-        // Ids are made here (hex timestamps), but a crafted one from the page must not
-        // walk out of the directory.
-        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        self.dir.join("chats").join(format!("{safe}.json"))
+    /// Writes an image into the chat's folder and returns the file name it got.
+    pub fn save_image(&self, chat_id: &str, bytes: &[u8], ext: &str) -> Result<String> {
+        let dir = self.images_dir(chat_id);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let base = format!("{:x}", now_ms());
+        for n in 0.. {
+            let name = if n == 0 { format!("{base}.{ext}") } else { format!("{base}-{n}.{ext}") };
+            let path = dir.join(&name);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(bytes).with_context(|| format!("writing {}", path.display()))?;
+                    return Ok(name);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        }
+        unreachable!()
     }
+
+    /// Where a chat's image is, or None for a name that isn't a plain file name.
+    pub fn image_path(&self, chat_id: &str, name: &str) -> Option<PathBuf> {
+        let plain = !name.is_empty()
+            && !name.starts_with('.')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        plain.then(|| self.images_dir(chat_id).join(name))
+    }
+
+    /// An image as a data: URL, which is how it goes to the model.
+    pub fn image_data_url(&self, chat_id: &str, name: &str) -> Result<String> {
+        let path = self.image_path(chat_id, name).context("bad image name")?;
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(format!("data:{};base64,{}", image_mime(name), base64::engine::general_purpose::STANDARD.encode(bytes)))
+    }
+
+    /// Deletes the chat's image files that no message names any more.
+    pub fn prune_images(&self, chat: &Chat) {
+        let dir = self.images_dir(&chat.id);
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let used: std::collections::HashSet<&str> =
+            chat.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().is_some_and(|n| used.contains(n)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Only goes when empty.
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn chat_path(&self, id: &str) -> PathBuf {
+        self.dir.join("chats").join(format!("{}.json", safe_id(id)))
+    }
+
+    fn images_dir(&self, id: &str) -> PathBuf {
+        self.dir.join("chats").join(safe_id(id))
+    }
+}
+
+/// Ids are made here (hex timestamps), but a crafted one from the page must not walk out of
+/// the directory.
+fn safe_id(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// The MIME type for an image file name, by its extension.
+pub fn image_mime(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+/// The extension and bytes of a base64 `data:image/...` URL.
+fn decode_data_url(url: &str) -> Option<(&'static str, Vec<u8>)> {
+    let (head, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let ext = match head {
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "jpg",
+    };
+    Some((ext, base64::engine::general_purpose::STANDARD.decode(data).ok()?))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

@@ -7,6 +7,7 @@
 
 use crate::controller::{Input, UiCmd};
 use crate::keyutils::keyboard_event_from_winit;
+use crate::store::Store;
 use euclid::Scale;
 use servo::{
     ConsoleLogLevel, Cursor, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent,
@@ -83,13 +84,14 @@ const ASSETS: &[Asset] = &[
 pub struct App {
     proxy: EventLoopProxy<AppEvent>,
     core: UnboundedSender<Input>,
+    store: Store,
     theme: String,
     state: Option<Rc<State>>,
 }
 
 impl App {
-    pub fn new(proxy: EventLoopProxy<AppEvent>, core: UnboundedSender<Input>, theme: String) -> App {
-        App { proxy, core, theme, state: None }
+    pub fn new(proxy: EventLoopProxy<AppEvent>, core: UnboundedSender<Input>, store: Store, theme: String) -> App {
+        App { proxy, core, store, theme, state: None }
     }
 }
 
@@ -100,6 +102,8 @@ struct State {
     webview: RefCell<Option<WebView>>,
     proxy: EventLoopProxy<AppEvent>,
     core: UnboundedSender<Input>,
+    /// Where chat images are read from for the page.
+    store: Store,
     modifiers: Cell<ModifiersState>,
     mouse: Cell<DevicePoint>,
     ime_open: Cell<Option<EmbedderControlId>>,
@@ -150,7 +154,16 @@ impl WebViewDelegate for State {
             // URL in a reply, say) is let through to fail on its own.
             return;
         }
-        let Some(asset) = ASSETS.iter().find(|a| a.path == url.path()) else {
+        let found = match url.path().strip_prefix("/images/").and_then(|rest| rest.split_once('/')) {
+            // A chat's image, from its folder.
+            Some((chat_id, name)) => self
+                .store
+                .image_path(chat_id, name)
+                .and_then(|path| std::fs::read(path).ok())
+                .map(|body| (crate::store::image_mime(name), body)),
+            None => ASSETS.iter().find(|a| a.path == url.path()).map(|a| (a.mime, a.body.to_vec())),
+        };
+        let Some((mime, body)) = found else {
             let mut intercepted =
                 load.intercept(WebResourceResponse::new(url).status_code(http::StatusCode::NOT_FOUND));
             intercepted.send_body_data(b"not found".to_vec());
@@ -158,9 +171,9 @@ impl WebViewDelegate for State {
             return;
         };
         let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(asset.mime));
+        headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(mime));
         let mut intercepted = load.intercept(WebResourceResponse::new(url).headers(headers));
-        intercepted.send_body_data(asset.body.to_vec());
+        intercepted.send_body_data(body);
         intercepted.finish();
     }
 
@@ -313,6 +326,7 @@ impl ApplicationHandler<AppEvent> for App {
             webview: RefCell::new(None),
             proxy: self.proxy.clone(),
             core: self.core.clone(),
+            store: self.store.clone(),
             modifiers: Cell::new(ModifiersState::empty()),
             mouse: Cell::new(DevicePoint::zero()),
             ime_open: Cell::new(None),
