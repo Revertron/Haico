@@ -1,4 +1,4 @@
-//! Copies ANGLE's libEGL.dll and libGLESv2.dll next to the executable.
+//! Embeds the app icon and copies ANGLE's libEGL.dll and libGLESv2.dll next to the executable.
 //!
 //! Servo renders through ANGLE on Windows (the `no-wgl` feature): mozangle builds the two DLLs
 //! into its own OUT_DIR and links the exe against libEGL, but nothing puts them where the exe
@@ -18,6 +18,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    embed_icon();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // OUT_DIR is <target>/<profile>/build/<pkg>-<hash>/out.
     let build_dir = out_dir.ancestors().nth(2).unwrap().to_path_buf();
@@ -39,6 +40,16 @@ fn main() {
             println!("cargo:warning=copying {} failed: {}", from.display(), e);
         }
         println!("cargo:rerun-if-changed={}", from.display());
+    }
+}
+
+/// Embeds the app icon (shown by Explorer, the taskbar and shortcuts) into the exe.
+fn embed_icon() {
+    println!("cargo:rerun-if-changed=res/icon.ico");
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("res/icon.ico");
+    if let Err(e) = res.compile() {
+        println!("cargo:warning=embedding the icon failed: {e}");
     }
 }
 
