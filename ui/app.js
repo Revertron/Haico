@@ -381,7 +381,7 @@ function renderTools(calls, key, m) {
     const verb = pending ? look.doing : hasResult ? (t.error ? look.done + " (failed)" : look.done) : look.done + " (not run)";
     const card = el("div", { class: "tool" + (pending ? " pending" : "") + (t.error ? " failed" : "") + (S.openReasoning.has(toolKey) ? " open" : "") });
     const caret = hasResult ? el("span", { class: "caret " + (card.classList.contains("open") ? "i-chevron-down" : "i-chevron-right") }) : null;
-    card.append(
+    card.append(...[
       el("button", {
         class: "tool-head", title: t.label,
         onclick: () => {
@@ -393,7 +393,7 @@ function renderTools(calls, key, m) {
         },
       }, el("span", { class: "i-" + look.icon }), el("span", { class: "tool-verb", text: verb }), el("span", { class: "tool-label", text: t.label }), caret),
       hasResult ? el("div", { class: "tool-body", text: t.result }) : null,
-    );
+    ].filter(Boolean));
     list.appendChild(card);
   });
   return list;
