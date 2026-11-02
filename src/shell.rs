@@ -104,6 +104,8 @@ struct State {
     mouse: Cell<DevicePoint>,
     ime_open: Cell<Option<EmbedderControlId>>,
     forced_theme: Cell<Option<winit::window::Theme>>,
+    /// The window is minimized: the webview is hidden so nothing animates or paints unseen.
+    minimized: Cell<bool>,
 }
 
 impl State {
@@ -315,6 +317,7 @@ impl ApplicationHandler<AppEvent> for App {
             mouse: Cell::new(DevicePoint::zero()),
             ime_open: Cell::new(None),
             forced_theme: Cell::new(None),
+            minimized: Cell::new(false),
         });
         let webview = WebViewBuilder::new(&state.servo, state.rendering_context.clone())
             .url(Url::parse(ORIGIN).unwrap())
@@ -369,7 +372,18 @@ impl ApplicationHandler<AppEvent> for App {
                 webview.paint();
                 servo::RenderingContext::present(&*state.rendering_context);
             }
+            // Minimizing reports a 0x0 size. Passing it on would lay the page out at 1x1, and
+            // an unseen window's presents don't wait for vsync, so animations would run at
+            // Servo's 120 Hz timer instead of the display's rate. Hiding stops both.
+            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {
+                if !state.minimized.replace(true) {
+                    webview.hide();
+                }
+            }
             WindowEvent::Resized(size) => {
+                if state.minimized.replace(false) {
+                    webview.show();
+                }
                 webview.resize(size);
                 state.window.request_redraw();
             }
