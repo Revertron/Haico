@@ -66,8 +66,8 @@ html, body { margin: 0; height: 100%; }
 body {
   background: var(--app);
   color: var(--text);
-  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  font-size: 14px;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 15px;
   line-height: 1.5;
   overflow: hidden;
 }
@@ -182,9 +182,9 @@ input, textarea { font: inherit; color: inherit; }
 #chat-title { font-weight: 500; white-space: nowrap; overflow: hidden; max-width: 60%; }
 
 #scroller { flex: 1; overflow-y: auto; position: relative; }
-#transcript { max-width: 800px; margin: 0 auto; padding: 8px 32px 24px; }
+#transcript { max-width: 864px; margin: 0 auto; padding: 8px 36px 24px; }
 #empty {
-  max-width: 800px; margin: 0 auto; padding: 18vh 32px 0;
+  max-width: 864px; margin: 0 auto; padding: 18vh 36px 0;
   display: flex; flex-direction: column; align-items: center; text-align: center;
 }
 .empty-logo { font-size: 44px; color: var(--accent-text); margin-bottom: 10px; }
