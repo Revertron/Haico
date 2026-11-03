@@ -2,11 +2,17 @@
 //!
 //! The model's text is untrusted: raw HTML in it is shown as text, never parsed, and links
 //! only keep http(s)/mailto targets (the shell opens those in the system browser).
+//!
+//! Formulas (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) come out as `<span class="math">` holding
+//! the TeX as text; the page typesets them with KaTeX.
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use std::borrow::Cow;
 
 pub fn to_html(text: &str) -> String {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
+    let text = &*latex_delimiters(text);
     let mut in_code = false;
     // Servo numbers every <ol> item "0.", so ordered lists carry their numbers as text.
     // One entry per open list: the next number for an ordered one, None for a bullet one.
@@ -56,12 +62,98 @@ pub fn to_html(text: &str) -> String {
             in_code = false;
             Event::Html(CowStr::from("</code></pre></div>"))
         }
+        Event::InlineMath(tex) => Event::Html(CowStr::from(format!("<span class=\"math\">{}</span>", escape(&tex)))),
+        Event::DisplayMath(tex) => {
+            Event::Html(CowStr::from(format!("<span class=\"math display\">{}</span>", escape(tex.trim()))))
+        }
         Event::SoftBreak if !in_code => Event::SoftBreak,
         other => other,
     });
     let mut out = String::with_capacity(text.len() * 3 / 2);
     html::push_html(&mut out, events);
     out
+}
+
+/// Rewrites LaTeX's `\(…\)` and `\[…\]`, which models use as often as dollars, to `$…$` and
+/// `$$…$$`: to Markdown they are only escaped brackets. Code spans and fenced blocks are left
+/// alone, and an opener with no closer yet (a reply still streaming) stays as it is.
+fn latex_delimiters(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\(") && !text.contains("\\[") {
+        return Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    let mut line_start = true;
+    let mut fence: Option<(u8, usize)> = None;
+    while i < b.len() {
+        if line_start {
+            line_start = false;
+            let line_end = text[i..].find('\n').map_or(b.len(), |n| i + n + 1);
+            let line = text[i..line_end].trim();
+            let run = |c: u8| line.bytes().take_while(|&x| x == c).count();
+            let opener = [b'`', b'~'].into_iter().map(|c| (c, run(c))).find(|&(_, n)| n >= 3);
+            let in_fence = match (fence, opener) {
+                (None, Some(open)) => {
+                    fence = Some(open);
+                    true
+                }
+                (Some((c, n)), Some((oc, on))) if c == oc && on >= n && on == line.len() => {
+                    fence = None;
+                    true
+                }
+                (Some(_), _) => true,
+                (None, None) => false,
+            };
+            if in_fence {
+                i = line_end;
+                line_start = true;
+                continue;
+            }
+        }
+        match b[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b'`' => {
+                // A code span ends at the next run of exactly as many backticks.
+                let n = b[i..].iter().take_while(|&&c| c == b'`').count();
+                let mut j = i + n;
+                i += n;
+                while j < b.len() {
+                    let m = b[j..].iter().take_while(|&&c| c == b'`').count();
+                    if m == n {
+                        i = j + m;
+                        break;
+                    }
+                    j += m.max(1);
+                }
+            }
+            b'\\' if i + 1 < b.len() && (b[i + 1] == b'(' || b[i + 1] == b'[') => {
+                let (close, dollars) = if b[i + 1] == b'(' { ("\\)", "$") } else { ("\\]", "$$") };
+                let found = text[i + 2..].find(close).map(|n| i + 2 + n);
+                // A blank line ends a paragraph, and the formula with it.
+                match found.filter(|&end| !text[i + 2..end].contains("\n\n")) {
+                    Some(end) => {
+                        out.push_str(&text[copied..i]);
+                        out.push_str(dollars);
+                        out.push_str(text[i + 2..end].trim());
+                        out.push_str(dollars);
+                        i = end + 2;
+                        copied = i;
+                    }
+                    None => i += 2,
+                }
+            }
+            // `\\` is an escaped backslash, so `\\[` opens nothing.
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    out.push_str(&text[copied.min(b.len())..]);
+    Cow::Owned(out)
 }
 
 pub fn escape(text: &str) -> String {
@@ -123,6 +215,34 @@ mod tests {
         assert!(out.contains("<span class=\"li-n\">3.</span>a"), "{out}");
         assert!(out.contains("<span class=\"li-n\">4.</span>b"), "{out}");
         assert!(out.contains("<ul>\n<li>x</li>") || out.contains("<ul><li>x</li>"), "{out}");
+    }
+
+    #[test]
+    fn dollar_math() {
+        let out = to_html("Euler: $e^{i\\pi} + 1 = 0$.\n\n$$\n\\int_0^1 x\\,dx < \\tfrac12\n$$");
+        assert!(out.contains("<span class=\"math\">e^{i\\pi} + 1 = 0</span>"), "{out}");
+        assert!(out.contains("<span class=\"math display\">\\int_0^1 x\\,dx &lt; \\tfrac12</span>"), "{out}");
+    }
+
+    #[test]
+    fn latex_delimiters_become_math() {
+        let out = to_html("Inline \\( a_1 \\) and\n\\[\nx = \\frac{1}{2}\n\\]");
+        assert!(out.contains("<span class=\"math\">a_1</span>"), "{out}");
+        assert!(out.contains("<span class=\"math display\">x = \\frac{1}{2}</span>"), "{out}");
+    }
+
+    #[test]
+    fn latex_delimiters_skip_code() {
+        let text = "`\\(x\\)` and\n```\n\\[y\\]\n```\n";
+        assert_eq!(latex_delimiters(text), text);
+        assert_eq!(latex_delimiters("a \\\\[b\\]"), "a \\\\[b\\]");
+        assert_eq!(latex_delimiters("open \\[ x"), "open \\[ x");
+    }
+
+    #[test]
+    fn prices_are_not_math() {
+        let out = to_html("It costs $5 and $10.");
+        assert!(!out.contains("class=\"math"), "{out}");
     }
 
     #[test]

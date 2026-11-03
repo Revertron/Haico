@@ -73,12 +73,46 @@ struct Asset {
     body: &'static [u8],
 }
 
+/// One of KaTeX's fonts. Only the woff2 files are bundled; the CSS lists them first.
+macro_rules! katex_font {
+    ($name:literal) => {
+        Asset {
+            path: concat!("/katex/fonts/", $name, ".woff2"),
+            mime: "font/woff2",
+            body: include_bytes!(concat!("../ui/katex/fonts/", $name, ".woff2")),
+        }
+    };
+}
+
 const ASSETS: &[Asset] = &[
     Asset { path: "/", mime: "text/html; charset=utf-8", body: include_bytes!("../ui/index.html") },
     Asset { path: "/app.css", mime: "text/css; charset=utf-8", body: include_bytes!("../ui/app.css") },
     Asset { path: "/icons.css", mime: "text/css; charset=utf-8", body: include_bytes!("../ui/icons.css") },
     Asset { path: "/app.js", mime: "text/javascript; charset=utf-8", body: include_bytes!("../ui/app.js") },
     Asset { path: "/icons.ttf", mime: "font/ttf", body: include_bytes!("../ui/icons.ttf") },
+    // KaTeX draws the formulas in replies; Servo has no MathML.
+    Asset { path: "/katex/katex.min.js", mime: "text/javascript; charset=utf-8", body: include_bytes!("../ui/katex/katex.min.js") },
+    Asset { path: "/katex/katex.min.css", mime: "text/css; charset=utf-8", body: include_bytes!("../ui/katex/katex.min.css") },
+    katex_font!("KaTeX_AMS-Regular"),
+    katex_font!("KaTeX_Caligraphic-Bold"),
+    katex_font!("KaTeX_Caligraphic-Regular"),
+    katex_font!("KaTeX_Fraktur-Bold"),
+    katex_font!("KaTeX_Fraktur-Regular"),
+    katex_font!("KaTeX_Main-Bold"),
+    katex_font!("KaTeX_Main-BoldItalic"),
+    katex_font!("KaTeX_Main-Italic"),
+    katex_font!("KaTeX_Main-Regular"),
+    katex_font!("KaTeX_Math-BoldItalic"),
+    katex_font!("KaTeX_Math-Italic"),
+    katex_font!("KaTeX_SansSerif-Bold"),
+    katex_font!("KaTeX_SansSerif-Italic"),
+    katex_font!("KaTeX_SansSerif-Regular"),
+    katex_font!("KaTeX_Script-Regular"),
+    katex_font!("KaTeX_Size1-Regular"),
+    katex_font!("KaTeX_Size2-Regular"),
+    katex_font!("KaTeX_Size3-Regular"),
+    katex_font!("KaTeX_Size4-Regular"),
+    katex_font!("KaTeX_Typewriter-Regular"),
 ];
 
 pub struct App {

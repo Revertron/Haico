@@ -318,6 +318,51 @@ function renderUser(m, index) {
   return node;
 }
 
+// Formulas arrive as <span class="math"> holding TeX (see markdown.rs). A streaming reply is
+// re-rendered on every token, so typeset ones are kept; the cache starts over when full.
+const MATH_CACHE_LIMIT = 1000;
+const mathCache = new Map();
+
+// KaTeX draws radicals and stretchy accents as inline <svg>, which Servo does not paint, but
+// it does paint SVG images. The images are drawn in the light theme's text color and
+// inverted for the dark one (app.css), since an image cannot see the page's colors.
+function svgToImg(html) {
+  if (!html.includes("<svg")) return html;
+  return html.replace(/<svg([^>]*)>([\s\S]*?)<\/svg>/g, (_, attrs, body) => {
+    const attr = (name) => (attrs.match(new RegExp(`\\b${name}="([^"]*)"`)) || [])[1];
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"${attrs} fill="#1c1e1d">${body}</svg>`;
+    // The wide pieces are cropped by their box; the side they keep is the one they hang from.
+    const aspect = attr("preserveAspectRatio") || "";
+    const anchor = aspect.includes("xMax") ? "right:0" : aspect.includes("xMid") ? "left:50%;transform:translateX(-50%)" : "left:0";
+    const style = [attr("width") && `width:${attr("width")}`, attr("height") && `height:${attr("height")}`, anchor, attr("style")]
+      .filter(Boolean).join(";");
+    return `<img class="katex-svg" alt="" style="${style}" src="data:image/svg+xml,${encodeURIComponent(svg)}">`;
+  });
+}
+
+function md(cls, html) {
+  const node = el("div", { class: cls, html });
+  if (typeof katex === "undefined") return node;
+  for (const span of node.querySelectorAll(".math")) {
+    const tex = span.textContent;
+    const display = span.classList.contains("display");
+    const key = (display ? "D" : "I") + tex;
+    let out = mathCache.get(key);
+    if (out === undefined) {
+      try {
+        out = svgToImg(katex.renderToString(tex, { displayMode: display, throwOnError: false, output: "html" }));
+      } catch (e) {
+        out = null;
+      }
+      if (mathCache.size >= MATH_CACHE_LIMIT) mathCache.clear();
+      mathCache.set(key, out);
+    }
+    // Unparsable TeX stays as the source text.
+    if (out !== null) span.innerHTML = out;
+  }
+  return node;
+}
+
 function renderAssistant(m, index) {
   const node = el("div", { class: "msg assistant", "data-index": index });
   const key = (S.chat ? S.chat.id : "") + ":" + index;
@@ -336,13 +381,13 @@ function renderAssistant(m, index) {
           if (nowOpen) S.openReasoning.add(key); else S.openReasoning.delete(key);
         },
       }, el("span", { class: "i-lightbulb-outline" }), el("span", { text: label })),
-      el("div", { class: "reasoning-body md", html: m.reasoning_html }),
+      md("reasoning-body md", m.reasoning_html),
     );
     const caret = el("span", { class: "caret " + (open ? "i-chevron-down" : "i-chevron-right") });
     box.firstChild.appendChild(caret);
     node.appendChild(box);
   }
-  if (m.text.trim()) node.appendChild(el("div", { class: "content md", html: m.html }));
+  if (m.text.trim()) node.appendChild(md("content md", m.html));
   else if (m.streaming && !m.thinking) node.appendChild(el("div", { class: "typing" }, el("span"), el("span"), el("span")));
   if (m.error) {
     node.appendChild(el("div", { class: "msg-error" }, el("span", { class: "i-alert-circle-outline" }), el("span", { text: m.error })));

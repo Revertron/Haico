@@ -57,6 +57,8 @@
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 16px rgba(0, 0, 0, 0.25);
     --pop-shadow: 0 4px 10px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
   }
+  /* KaTeX's radicals and accents, drawn in the light text color (see svgToImg in app.js). */
+  .katex img.katex-svg { filter: invert(1); }
 }
 
 * { box-sizing: border-box; }
@@ -225,6 +227,11 @@ input, textarea { font: inherit; color: inherit; }
   background: var(--soft); border: 1px solid var(--border);
   border-radius: 3px; padding: 1px 5px;
 }
+/* Formulas: KaTeX sizes them at 1.21em of the text. A wide display one scrolls by itself. */
+.md .katex { font-size: 1.12em; }
+.md .katex-display { margin: 10px 0 14px; padding: 2px 0; overflow-x: auto; overflow-y: hidden; }
+.md .katex-display > .katex { font-size: 1.18em; }
+.katex img.katex-svg { display: block; position: absolute; max-width: none; }
 .md table { border-collapse: collapse; margin: 0 0 14px; font-size: 13.5px; }
 .md th, .md td { border: 1px solid var(--border); padding: 6px 12px; text-align: left; }
 .md th { background: var(--soft); font-weight: 600; }
