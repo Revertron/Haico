@@ -95,6 +95,29 @@ fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The readable text of an HTML error page: the body's text with tags dropped, minus the
+/// `<head>` (whose title is usually just "Error").
+fn html_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<body").unwrap_or(0);
+    let end = lower.rfind("</body>").unwrap_or(html.len()).max(start);
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in html[start..end].chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect()
+}
+
 fn error_message(error: &Value) -> String {
     error.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| error.to_string())
 }
@@ -123,11 +146,18 @@ impl Client {
             return anyhow!("The server rejected the request (401 Unauthorized): check the server's API token in Settings.");
         }
         let body = response.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("error").map(error_message))
-            .unwrap_or_else(|| body.trim().chars().take(500).collect());
-        let message = format!("The server returned {status}: {detail}");
+        let detail = match serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("error").map(error_message)) {
+            Some(detail) => detail,
+            None if body.trim_start().starts_with('<') => html_text(&body),
+            None => body.trim().chars().take(500).collect(),
+        };
+        // An error page that only repeats the status, as LM Studio's does, says nothing more.
+        let reason = status.canonical_reason().unwrap_or_default();
+        let message = if detail.is_empty() || detail.eq_ignore_ascii_case(reason) {
+            format!("The server returned {status} without details (its log may say why)")
+        } else {
+            format!("The server returned {status}: {detail}")
+        };
         if status_is_transient(status.as_u16()) { anyhow::Error::new(Transient(message)) } else { anyhow!(message) }
     }
 
@@ -331,4 +361,16 @@ pub struct ModelInfo {
     pub context_length: Option<u64>,
     pub params: Option<String>,
     pub quant: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_text;
+
+    #[test]
+    fn error_page_text() {
+        let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>Internal Server Error</pre>\n</body>\n</html>\n";
+        assert_eq!(html_text(page), "Internal Server Error");
+        assert_eq!(html_text("<body><pre>Model &quot;x&quot; failed &amp; quit</pre></body>"), "Model \"x\" failed & quit");
+    }
 }

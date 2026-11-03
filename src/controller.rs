@@ -89,6 +89,10 @@ pub struct Controller {
     config: Config,
     chats: Vec<Chat>,
     turns: HashMap<String, Turn>,
+    /// New chats still to be named: the first message and the options it went with. Asked
+    /// only once the reply is done, so the request neither races the model's loading nor
+    /// shares the GPU with the reply and skews its speed.
+    untitled: HashMap<String, (String, ChatOptions)>,
     dirty: HashSet<String>,
     attachments: Vec<(u64, Attachment)>,
     next_attachment: u64,
@@ -106,6 +110,7 @@ impl Controller {
             config,
             chats,
             turns: HashMap::new(),
+            untitled: HashMap::new(),
             dirty: HashSet::new(),
             attachments: Vec::new(),
             next_attachment: 1,
@@ -216,6 +221,7 @@ impl Controller {
                 if let Some(turn) = self.turns.remove(&id) {
                     turn.task.abort();
                 }
+                self.untitled.remove(&id);
                 self.chats.retain(|c| c.id != id);
                 if let Err(e) = self.store.delete_chat(&id) {
                     self.toast(format!("{e:#}"));
@@ -227,6 +233,7 @@ impl Controller {
                 if title.is_empty() {
                     return;
                 }
+                self.untitled.remove(&id);
                 if let Some(chat) = self.chat(&id) {
                     chat.title = title;
                     let chat = chat.clone();
@@ -422,7 +429,7 @@ impl Controller {
                 };
                 let id = chat.id.clone();
                 self.chats.insert(0, chat);
-                self.spawn_title(&id, &text, &options);
+                self.untitled.insert(id.clone(), (text.clone(), options.clone()));
                 id
             }
         };
@@ -551,7 +558,12 @@ impl Controller {
         }
         self.dirty.remove(&chat_id);
         match result {
-            Ok((reply, stats)) => self.finish_reply(&chat_id, reply, stats),
+            Ok((reply, stats)) => {
+                self.finish_reply(&chat_id, reply, stats);
+                if let Some((text, options)) = self.untitled.remove(&chat_id) {
+                    self.spawn_title(&chat_id, &text, &options);
+                }
+            }
             Err(error) => {
                 if let Some(chat) = self.chat(&chat_id) {
                     if let Some(last) = chat.messages.last_mut() {
