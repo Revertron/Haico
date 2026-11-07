@@ -8,7 +8,7 @@ description = "Haico: a lean LLM chat client for OpenAI-compatible servers and L
 # The web engine. `no-wgl` renders through ANGLE (GL ES on Direct3D): Servo's WGL path reads
 # GL_VERSION before its context is current and panics. ANGLE needs libclang 19+ to build.
 # `bundled` bakes in Servo's resources and freetype, so the exe needs no resources folder.
-servo = { version = "0.7", default-features = false, features = ["bundled", "clipboard", "js_jit", "no-wgl"] }
+servo = { version = "0.8.0", default-features = false, features = ["bundled", "clipboard", "js_jit", "no-wgl"] }
 winit = "0.30.13"
 euclid = "0.22"
 url = "2.5"
@@ -32,7 +32,7 @@ toml = "1"
 anyhow = "1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 base64 = "0.23"
-rfd = { version = "0.15", default-features = false, features = ["tokio"] }
+rfd = { version = "0.18.0", default-features = false }
 arboard = { version = "3", default-features = false }
 
 [build-dependencies]

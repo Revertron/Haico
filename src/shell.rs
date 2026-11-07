@@ -331,14 +331,14 @@ impl WebViewDelegate for State {
         };
         let Some((mime, body)) = found else {
             let mut intercepted =
-                load.intercept(WebResourceResponse::new(url).status_code(http::StatusCode::NOT_FOUND));
+                load.intercept(WebResourceResponse::new(url.into_url()).status_code(http::StatusCode::NOT_FOUND));
             intercepted.send_body_data(b"not found".to_vec());
             intercepted.finish();
             return;
         };
         let mut headers = http::HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static(mime));
-        let mut intercepted = load.intercept(WebResourceResponse::new(url).headers(headers));
+        let mut intercepted = load.intercept(WebResourceResponse::new(url.into_url()).headers(headers));
         intercepted.send_body_data(body);
         intercepted.finish();
     }

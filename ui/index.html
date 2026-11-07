@@ -18,7 +18,7 @@
     </div>
     <nav class="nav">
       <button class="nav-item" id="new-chat"><span class="i-square-edit-outline"></span><span class="label">New chat</span><span class="kbd">Ctrl N</span></button>
-      <label class="search"><span class="i-magnify"></span><input id="search" placeholder="Search chats" spellcheck="false"></label>
+      <label class="search"><span class="i-magnify"></span><div class="hinted" data-hint="Search chats"><input id="search" spellcheck="false"></div></label>
     </nav>
     <div id="chat-list"></div>
     <div class="sidebar-foot">
@@ -47,7 +47,7 @@
     <footer id="composer-wrap">
       <div id="composer">
         <div id="attachments"></div>
-        <textarea id="input" rows="1" placeholder="Ask anything…" spellcheck="false"></textarea>
+        <div class="hinted multi" data-hint="Ask anything…"><textarea id="input" rows="1" spellcheck="false"></textarea></div>
         <div class="composer-bar">
           <button class="icon-btn i-paperclip" id="attach" title="Attach images"></button>
           <button class="chip" id="expert-btn" title="Expert: system prompt and sampling"><span class="i-account-cog-outline"></span><span id="expert-label"></span><span class="i-chevron-down caret"></span></button>

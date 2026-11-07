@@ -27,6 +27,20 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+// Servo 0.8 paints no caret in an empty field while its native placeholder is shown, so fields get
+// no placeholder attribute and their hint is drawn by this wrapper (.hinted in app.css).
+function hinted(field, hint) {
+  const wrap = el("div", { class: field.tagName === "TEXTAREA" ? "hinted multi" : "hinted", "data-hint": hint }, field);
+  syncHint(field);
+  return wrap;
+}
+
+// Typing is tracked by a document-wide listener; a value set from code needs this call.
+function syncHint(field) {
+  const wrap = field.parentNode;
+  if (wrap && wrap.classList.contains("hinted")) wrap.classList.toggle("filled", field.value !== "");
+}
+
 const S = {
   config: null,
   chats: [],
@@ -302,7 +316,7 @@ function renderChat() {
   $("#empty").classList.toggle("hidden", !!(chat && chat.messages.length));
   $("#chat-title").textContent = chat ? chat.title : "New chat";
   $("#chat-menu-btn").classList.toggle("hidden", !chat);
-  $("#input").placeholder = chat ? "Continue this conversation…" : "Ask anything…";
+  $("#input").parentNode.setAttribute("data-hint", chat ? "Continue this conversation…" : "Ask anything…");
   if (chat) chat.messages.forEach((m, i) => t.appendChild(renderMessage(m, i)));
   refreshLastActions();
   renderSendButton();
@@ -541,7 +555,7 @@ function scrollToBottom() {
 // inside it, Servo counts an absolute box plus the area's padding as scrollable overflow,
 // so the thumbs would make the area scroll further than its content.
 
-const SCROLL_AREAS = "#scroller, #chat-list, .code pre, .tool-body, #popover, .modal-body, .list-col, .form-col";
+const SCROLL_AREAS = "#scroller, #chat-list, .code pre, .tool-body, #popover, .modal-body, .list-col, .form-col, textarea.input";
 const THUMB_MIN = 24;   // shortest thumb, px
 const THUMB_INSET = 3;  // gap between the thumb and the area's edges, px
 const THUMB_SIZE = 5;   // thumb thickness, px; keep in step with .sb in app.css
@@ -597,6 +611,7 @@ function watchScrollbars() {
     childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class", "open"],
   });
   window.addEventListener("resize", updateScrollbars);
+  document.addEventListener("input", updateScrollbars, true); // typing grows a textarea's content
   document.addEventListener("load", updateScrollbars, true); // images changing heights
   updateScrollbars();
 }
@@ -668,6 +683,7 @@ function submit() {
   });
   S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, effort: S.opts.effort, web: S.opts.web };
   input.value = "";
+  syncHint(input);
   S.attachments = [];
   renderAttachments();
   autosize();
@@ -675,9 +691,15 @@ function submit() {
 }
 
 function autosize() {
-  const input = $("#input");
-  input.style.height = "auto";
-  input.style.height = Math.min(input.scrollHeight, 240) + "px";
+  fitHeight($("#input"), 240);
+}
+
+const PROMPT_MAX_HEIGHT = 300; // tallest the expert's system prompt box grows, px (~12 lines)
+
+// Grows a textarea with its text up to `max` px, borders included; past that it scrolls.
+function fitHeight(n, max) {
+  n.style.height = "auto";
+  n.style.height = Math.min(n.scrollHeight + n.offsetHeight - n.clientHeight, max) + "px";
 }
 
 // ---------------------------------------------------------------------------------------
@@ -739,10 +761,10 @@ function modelMenu(anchor) {
   const server = S.opts.server;
   ensureModels(server);
   let query = "";
-  const search = el("div", { class: "menu-search" }, el("input", {
-    placeholder: "Search models", spellcheck: "false",
+  const search = el("div", { class: "menu-search" }, hinted(el("input", {
+    spellcheck: "false",
     oninput: (ev) => { query = ev.target.value.toLowerCase(); popoverRefresh(); },
-  }));
+  }), "Search models"));
   const pick = (id) => { S.opts.model = id; renderOptions(); };
   const items = () => {
     const entry = S.models[server] || { list: [], loading: true };
@@ -859,10 +881,11 @@ function openSettings(tab = "servers") {
 
   const field = (label, input, hint) => el("label", { class: "field" }, el("span", { text: label }), input, hint ? el("small", { text: hint }) : null);
   const text = (value, oninput, attrs = {}) => {
-    const i = el("input", Object.assign({ class: "input", spellcheck: "false" }, attrs));
+    const { placeholder, ...rest } = attrs;
+    const i = el("input", Object.assign({ class: "input", spellcheck: "false" }, rest));
     i.value = value == null ? "" : String(value);
     i.addEventListener("input", () => oninput(i.value));
-    return i;
+    return placeholder ? hinted(i, placeholder) : i;
   };
   const num = (v, set, float) => text(v, (s) => {
     const t = s.trim();
@@ -930,12 +953,15 @@ function openSettings(tab = "servers") {
     const x = draft.experts[selExpert];
     const form = el("div", { class: "form-col" });
     if (!x) { pane.appendChild(form); return; }
-    const prompt = el("textarea", { class: "input", spellcheck: "false", placeholder: "You are a helpful assistant." });
+    const prompt = el("textarea", { class: "input", spellcheck: "false" });
     prompt.value = x.system_prompt || "";
-    prompt.addEventListener("input", () => { x.system_prompt = prompt.value; });
+    // A fixed-height box showed only the first lines of a long prompt, and with no scrollbars
+    // in Servo nothing hinted at the rest; it grows instead and scrolls with a thumb past that.
+    const fitPrompt = () => fitHeight(prompt, PROMPT_MAX_HEIGHT);
+    prompt.addEventListener("input", () => { x.system_prompt = prompt.value; fitPrompt(); });
     form.append(
       field("Name", text(x.name, (v) => { x.name = v; }, { onchange: () => render() })),
-      field("System prompt", prompt),
+      field("System prompt", hinted(prompt, "You are a helpful assistant.")),
       el("div", { class: "field-row" },
         field("Temperature", num(x.temperature, (v) => { x.temperature = v; }, true)),
         field("Top P", num(x.top_p, (v) => { x.top_p = v; }, true)),
@@ -948,6 +974,7 @@ function openSettings(tab = "servers") {
         }) : null),
     );
     pane.appendChild(form);
+    fitPrompt();
   };
 
   const renderWeb = () => {
@@ -1118,6 +1145,7 @@ function watchUndo() {
 // Wiring
 
 function wire() {
+  document.addEventListener("input", (ev) => syncHint(ev.target), true);
   const input = $("#input");
   input.addEventListener("input", () => { autosize(); renderSendButton(); });
   input.addEventListener("keydown", (ev) => {
