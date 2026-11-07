@@ -12,7 +12,8 @@ use euclid::Scale;
 use servo::{
     ConsoleLogLevel, Cursor, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent,
     InputEvent, LoadStatus, MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, Servo, ServoBuilder, Theme, WebResourceLoad,
+    MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, PrefValue, Preferences, Servo, ServoBuilder, Theme,
+    WebResourceLoad,
     WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
     WindowRenderingContext,
 };
@@ -162,11 +163,7 @@ impl State {
     /// The page's own idea of light or dark: the window's, which follows the system unless
     /// a theme was forced with `set_theme`.
     fn apply_theme(&self, theme: &str) {
-        let forced = match theme {
-            "dark" => Some(winit::window::Theme::Dark),
-            "light" => Some(winit::window::Theme::Light),
-            _ => None,
-        };
+        let forced = forced_theme(theme);
         self.forced_theme.set(forced);
         self.window.set_theme(forced);
         self.notify_theme();
@@ -175,11 +172,14 @@ impl State {
     // On Windows `window.theme()` keeps reporting the system's theme after `set_theme`, so a
     // forced one is remembered here.
     fn notify_theme(&self) {
+        let dark = is_dark(self.forced_theme.get(), &self.window);
+        paint_window_background(&self.window, dark);
+        self.servo.set_preference(
+            "shell_background_color_rgba",
+            PrefValue::Array(background_rgba(dark).into_iter().map(PrefValue::Float).collect()),
+        );
         if let Some(webview) = self.webview() {
-            webview.notify_theme_change(match self.forced_theme.get().or(self.window.theme()) {
-                Some(winit::window::Theme::Dark) => Theme::Dark,
-                _ => Theme::Light,
-            });
+            webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
         }
     }
 
@@ -209,16 +209,72 @@ impl State {
     }
 }
 
+/// The theme a "system", "light" or "dark" setting forces on the window; None follows the system.
+fn forced_theme(theme: &str) -> Option<winit::window::Theme> {
+    match theme {
+        "dark" => Some(winit::window::Theme::Dark),
+        "light" => Some(winit::window::Theme::Light),
+        _ => None,
+    }
+}
+
+fn is_dark(forced: Option<winit::window::Theme>, window: &Window) -> bool {
+    forced.or(window.theme()) == Some(winit::window::Theme::Dark)
+}
+
+/// The page's background, `--app` in app.css, for what is shown before the page draws.
+fn background_rgb(dark: bool) -> [u8; 3] {
+    if dark { [0x16, 0x18, 0x17] } else { [0xf3, 0xf4, 0xf3] }
+}
+
+/// What Servo paints where the page hasn't yet: it clears the window with this and uses it
+/// as the canvas color until the stylesheet loads. Servo's default is white, which flashed
+/// for about half a second on every start in the dark theme.
+fn background_rgba(dark: bool) -> [f64; 4] {
+    let [r, g, b] = background_rgb(dark).map(|c| c as f64 / 255.0);
+    [r, g, b, 1.0]
+}
+
+#[cfg(windows)]
+fn hwnd(window: &Window) -> Option<isize> {
+    use winit::raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Makes Windows erase the window with the page's background. winit registers its window
+/// class with no background brush, so from showing the window until Servo's first frame,
+/// about 80 ms while Servo starts, the window was white even in the dark theme.
+#[cfg(windows)]
+fn paint_window_background(window: &Window, dark: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+    let Some(hwnd) = hwnd(window) else { return };
+    let [r, g, b] = background_rgb(dark).map(u32::from);
+    // SAFETY: the handle is the live window's. The class is winit's and has only this window,
+    // so the brush it held before is ours (or none) and nothing else draws with it.
+    unsafe {
+        // COLORREF is 0x00BBGGRR.
+        let brush = CreateSolidBrush(r | g << 8 | b << 16);
+        let old = SetClassLongPtrW(hwnd as _, GCLP_HBRBACKGROUND, brush as isize);
+        if old != 0 {
+            DeleteObject(old as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn paint_window_background(_: &Window, _: bool) {}
+
 /// Whether the window is (minimized, maximized). winit's own `is_maximized` is updated on
 /// WM_SIZE, which comes after WM_WINDOWPOSCHANGED (`Moved`), so maximizing would be seen as
 /// a move to the maximized spot and saved as the normal one; Windows itself knows earlier.
 #[cfg(windows)]
 fn window_shown_as(window: &Window) -> (bool, bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
-    use winit::raw_window_handle::RawWindowHandle;
-    let Ok(handle) = window.window_handle() else { return (false, window.is_maximized()) };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return (false, window.is_maximized()) };
-    let hwnd = handle.hwnd.get();
+    let Some(hwnd) = hwnd(window) else { return (false, window.is_maximized()) };
     // SAFETY: the handle is the live window's; both calls only read its state.
     unsafe { (IsIconic(hwnd as _) != 0, IsZoomed(hwnd as _) != 0) }
 }
@@ -440,6 +496,12 @@ impl ApplicationHandler<AppEvent> for App {
                 placement.maximized = true;
             }
         }
+        // Themed before it shows, so the title bar and Servo's first frames are dark already.
+        let forced = forced_theme(&self.theme);
+        window.set_theme(forced);
+        let dark = is_dark(forced, &window);
+        paint_window_background(&window, dark);
+        let preferences = Preferences { shell_background_color_rgba: background_rgba(dark), ..Default::default() };
         window.set_visible(true);
         let display = event_loop.display_handle().expect("display handle");
         let handle = window.window_handle().expect("window handle");
@@ -448,7 +510,10 @@ impl ApplicationHandler<AppEvent> for App {
         );
         let _ = servo::RenderingContext::make_current(&*rendering_context);
 
-        let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(self.proxy.clone()))).build();
+        let servo = ServoBuilder::default()
+            .preferences(preferences)
+            .event_loop_waker(Box::new(Waker(self.proxy.clone())))
+            .build();
         let state = Rc::new(State {
             window,
             servo,
