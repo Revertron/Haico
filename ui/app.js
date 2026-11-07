@@ -31,7 +31,7 @@ const S = {
   config: null,
   chats: [],
   chat: null,            // the open chat, as the controller sent it; null for a new one
-  opts: { server: "", model: "", expert: "", thinking: null, web: false },
+  opts: { server: "", model: "", expert: "", effort: null, web: false },
   models: {},            // server name -> { list, error, loading }
   attachments: [],       // { id, name, url }
   filter: "",
@@ -54,7 +54,7 @@ const handlers = {
     S.config = e.config;
     S.chats = e.chats;
     const last = e.config.last || {};
-    S.opts = { server: last.server || "", model: last.model || "", expert: last.expert || "", thinking: null, web: !!last.web };
+    S.opts = { server: last.server || "", model: last.model || "", expert: last.expert || "", effort: last.effort || null, web: !!last.web };
     fixOpts();
     renderChatList();
     newChat();
@@ -78,7 +78,7 @@ const handlers = {
   chat(e) {
     const firstOpen = !S.chat || S.chat.id !== e.chat.id;
     S.chat = e.chat;
-    S.opts = { server: e.chat.server, model: e.chat.model, expert: e.chat.expert, thinking: e.chat.thinking, web: !!e.chat.web };
+    S.opts = { server: e.chat.server, model: e.chat.model, expert: e.chat.expert, effort: e.chat.effort || null, web: !!e.chat.web };
     fixOpts();
     ensureModels(S.opts.server);
     if (firstOpen) S.pin = null;
@@ -159,14 +159,24 @@ function renderOptions() {
   const web = $("#web-btn");
   web.classList.toggle("on", S.opts.web);
   web.title = S.opts.web ? "Web search on: the model can search and read pages" : "Web search off";
-  const thinking = $("#thinking-btn");
-  const levels = info ? info.reasoning : [];
-  thinking.classList.toggle("hidden", !(levels && levels.length > 1));
-  thinking.classList.toggle("on", S.opts.thinking === true);
-  $("#thinking-label").textContent =
-    S.opts.thinking === true ? "Thinking on" : S.opts.thinking === false ? "Thinking off" : "Thinking";
+  // Only LM Studio says which models reason; other servers' models get the switch either way.
+  const server = S.config && S.config.servers.find((s) => s.name === S.opts.server);
+  const silent = server && server.kind === "lmstudio" && info && !(info.reasoning && info.reasoning.length);
+  const effort = $("#effort-btn");
+  effort.classList.toggle("hidden", !!silent);
+  effort.classList.toggle("on", !!S.opts.effort && S.opts.effort !== "none");
+  const level = EFFORTS.find((e) => e.value === S.opts.effort);
+  $("#effort-label").textContent = level ? level.label : "Effort";
   renderContext();
 }
+
+const EFFORTS = [
+  { value: "none", label: "None", sub: "No thinking" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Extra high" },
+];
 
 function renderContext() {
   const info = currentModelInfo();
@@ -274,7 +284,7 @@ function openChat(id) {
 function newChat() {
   S.chat = null;
   const last = (S.config && S.config.last) || {};
-  S.opts = { server: last.server || S.opts.server, model: last.model || S.opts.model, expert: last.expert || S.opts.expert, thinking: null, web: S.opts.web };
+  S.opts = { server: last.server || S.opts.server, model: last.model || S.opts.model, expert: last.expert || S.opts.expert, effort: last.effort || null, web: S.opts.web };
   fixOpts();
   ensureModels(S.opts.server);
   renderChat();
@@ -656,7 +666,7 @@ function submit() {
     attachments: S.attachments.map((a) => a.id),
     options: S.opts,
   });
-  S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, web: S.opts.web };
+  S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, effort: S.opts.effort, web: S.opts.web };
   input.value = "";
   S.attachments = [];
   renderAttachments();
@@ -785,13 +795,13 @@ function serverMenu(anchor) {
   ], { checks: true });
 }
 
-function thinkingMenu(anchor) {
-  const set = (v) => { S.opts.thinking = v; renderOptions(); };
+function effortMenu(anchor) {
+  const set = (v) => { S.opts.effort = v; renderOptions(); };
   showMenu(anchor, [
-    { header: "Reasoning" },
-    { label: "Model default", checked: S.opts.thinking === null, onclick: () => set(null) },
-    { label: "On", checked: S.opts.thinking === true, onclick: () => set(true) },
-    { label: "Off", checked: S.opts.thinking === false, onclick: () => set(false) },
+    { header: "Reasoning effort" },
+    { label: "Model default", sub: "Nothing is sent", checked: !S.opts.effort, onclick: () => set(null) },
+    { sep: true },
+    ...EFFORTS.map((e) => ({ label: e.label, sub: e.sub, checked: S.opts.effort === e.value, onclick: () => set(e.value) })),
   ], { checks: true, alignRight: true });
 }
 
@@ -1130,7 +1140,7 @@ function wire() {
   $("#expert-btn").addEventListener("click", (ev) => { ev.stopPropagation(); expertMenu(ev.currentTarget); });
   $("#server-btn").addEventListener("click", (ev) => { ev.stopPropagation(); serverMenu(ev.currentTarget); });
   $("#web-btn").addEventListener("click", () => { S.opts.web = !S.opts.web; renderOptions(); });
-  $("#thinking-btn").addEventListener("click", (ev) => { ev.stopPropagation(); thinkingMenu(ev.currentTarget); });
+  $("#effort-btn").addEventListener("click", (ev) => { ev.stopPropagation(); effortMenu(ev.currentTarget); });
   $("#chat-menu-btn").addEventListener("click", (ev) => { ev.stopPropagation(); if (S.chat) chatMenu(ev.currentTarget, S.chat.id); });
   $("#collapse").addEventListener("click", () => setSidebar(false));
   $("#expand").addEventListener("click", () => setSidebar(true));

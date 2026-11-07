@@ -45,6 +45,8 @@ pub struct Last {
     pub server: String,
     pub model: String,
     pub expert: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub web: bool,
 }
 
@@ -210,8 +212,13 @@ pub struct Chat {
     pub server: String,
     pub model: String,
     pub expert: String,
-    /// Some(true/false) when the user chose; None leaves it to the model.
-    #[serde(default)]
+    /// The reasoning effort ("none", "low", "medium", "high", "xhigh"); None leaves it to the
+    /// model and sends nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The on/off switch chats were saved with before the effort replaced it; read once and
+    /// turned into an effort by `load_chats`.
+    #[serde(default, skip_serializing)]
     pub thinking: Option<bool>,
     /// Whether the web tools are offered.
     #[serde(default)]
@@ -282,6 +289,10 @@ impl Store {
             })
             .collect();
         for chat in &mut chats {
+            if let Some(on) = chat.thinking.take() {
+                // "medium" is what the on switch used to send as `reasoning_effort`.
+                chat.effort.get_or_insert_with(|| if on { "medium" } else { "none" }.to_string());
+            }
             self.move_out_images(chat);
         }
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));

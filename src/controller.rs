@@ -50,7 +50,8 @@ pub struct ChatOptions {
     pub server: String,
     pub model: String,
     pub expert: String,
-    pub thinking: Option<bool>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub web: bool,
 }
@@ -422,7 +423,8 @@ impl Controller {
                     server: options.server.clone(),
                     model: options.model.clone(),
                     expert: options.expert.clone(),
-                    thinking: options.thinking,
+                    effort: options.effort.clone(),
+                    thinking: None,
                     web: options.web,
                     messages: Vec::new(),
                     context_tokens: None,
@@ -454,6 +456,7 @@ impl Controller {
             server: server.name.clone(),
             model: options.model.clone(),
             expert: expert.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+            effort: options.effort.clone(),
             web: options.web,
         };
         self.save_config();
@@ -463,7 +466,7 @@ impl Controller {
         chat.server = server.name.clone();
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-        chat.thinking = options.thinking;
+        chat.effort = options.effort.clone();
         chat.web = options.web;
         chat.updated = now_ms();
         let body = request_body(chat, expert.as_ref(), &store);
@@ -660,7 +663,7 @@ impl Controller {
             "server": chat.server,
             "model": chat.model,
             "expert": chat.expert,
-            "thinking": chat.thinking,
+            "effort": chat.effort,
             "web": chat.web,
             "context_tokens": chat.context_tokens,
             "busy": busy,
@@ -694,7 +697,7 @@ impl Controller {
             "temperature": 0.3,
             "stream": false,
         });
-        set_thinking(&mut body, false);
+        set_effort(&mut body, "none");
         if !options.model.is_empty() {
             body["model"] = json!(options.model);
         }
@@ -891,16 +894,23 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Stor
             body["max_tokens"] = json!(n);
         }
     }
-    if let Some(on) = chat.thinking {
-        set_thinking(&mut body, on);
+    if let Some(effort) = chat.effort.as_deref().filter(|e| !e.is_empty()) {
+        set_effort(&mut body, effort);
     }
     body
 }
 
-/// LM Studio's OpenAI endpoint takes OpenAI's levels for `reasoning_effort` ("on"/"off" are
-/// refused there) and maps "none" to thinking off; llama.cpp's templates read
-/// `enable_thinking` instead. Both are sent so the switch works on either.
-fn set_thinking(body: &mut Value, on: bool) {
-    body["reasoning_effort"] = json!(if on { "medium" } else { "none" });
-    body["chat_template_kwargs"] = json!({ "enable_thinking": on });
+/// The effort goes out twice, because servers read different fields for it. LM Studio's
+/// OpenAI endpoint takes `reasoning_effort` in OpenAI's levels ("none" is off; "on"/"off" are
+/// refused with a 400), but checks the level against the model's metadata and may swap it
+/// before the template sees it. llama.cpp hands `reasoning_effort` to a template that may
+/// ignore it, and its templates obey `chat_template_kwargs` instead: `enable_thinking` for
+/// off, `reasoning_effort` for a level.
+fn set_effort(body: &mut Value, effort: &str) {
+    body["reasoning_effort"] = json!(effort);
+    body["chat_template_kwargs"] = if effort == "none" {
+        json!({ "enable_thinking": false })
+    } else {
+        json!({ "reasoning_effort": effort })
+    };
 }
