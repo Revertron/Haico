@@ -7,7 +7,7 @@
 
 use crate::controller::{Input, UiCmd};
 use crate::keyutils::keyboard_event_from_winit;
-use crate::store::Store;
+use crate::store::{Placement, Store};
 use euclid::Scale;
 use servo::{
     ConsoleLogLevel, Cursor, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent,
@@ -35,6 +35,12 @@ const IPC_PREFIX: &str = "\u{1}haico:";
 const LINE_HEIGHT: f32 = 38.0;
 /// Lines per wheel notch when the system does not say; Windows' own default.
 const DEFAULT_WHEEL_LINES: u32 = 3;
+/// How much of a saved window's title bar must fall on some monitor, in physical pixels, for
+/// the window to open there. Less, and it opens at the system's default spot instead.
+const MIN_VISIBLE_TITLE: i32 = 100;
+/// Physical pixels below a window's outer top edge that are surely title bar: Windows 10/11
+/// count an invisible resize border of about 7 px into the outer rectangle.
+const TITLE_PROBE: i32 = 16;
 
 /// Lines one wheel notch scrolls, from Windows' mouse settings. Read on every scroll, so a
 /// change there applies at once; "one screen at a time" falls back to the default.
@@ -144,6 +150,8 @@ struct State {
     forced_theme: Cell<Option<winit::window::Theme>>,
     /// The window is minimized: the webview is hidden so nothing animates or paints unseen.
     minimized: Cell<bool>,
+    /// Where the window is, to save on closing.
+    placement: Cell<Option<Placement>>,
 }
 
 impl State {
@@ -174,6 +182,74 @@ impl State {
             });
         }
     }
+
+    /// Notes where the window is after a move or resize. A minimized window's spot is never
+    /// kept, and a maximized one keeps the spot it had before, which is where it restores to.
+    fn remember_placement(&self) {
+        let (minimized, maximized) = window_shown_as(&self.window);
+        if minimized {
+            return;
+        }
+        if maximized {
+            if let Some(mut placement) = self.placement.get() {
+                placement.maximized = true;
+                self.placement.set(Some(placement));
+            }
+        } else if let Some(placement) = normal_placement(&self.window) {
+            self.placement.set(Some(placement));
+        }
+    }
+
+    fn save_placement(&self) {
+        if let Some(placement) = self.placement.get()
+            && let Err(e) = self.store.save_placement(&placement)
+        {
+            eprintln!("saving the window's placement: {e:#}");
+        }
+    }
+}
+
+/// Whether the window is (minimized, maximized). winit's own `is_maximized` is updated on
+/// WM_SIZE, which comes after WM_WINDOWPOSCHANGED (`Moved`), so maximizing would be seen as
+/// a move to the maximized spot and saved as the normal one; Windows itself knows earlier.
+#[cfg(windows)]
+fn window_shown_as(window: &Window) -> (bool, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    use winit::raw_window_handle::RawWindowHandle;
+    let Ok(handle) = window.window_handle() else { return (false, window.is_maximized()) };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return (false, window.is_maximized()) };
+    let hwnd = handle.hwnd.get();
+    // SAFETY: the handle is the live window's; both calls only read its state.
+    unsafe { (IsIconic(hwnd as _) != 0, IsZoomed(hwnd as _) != 0) }
+}
+
+#[cfg(not(windows))]
+fn window_shown_as(window: &Window) -> (bool, bool) {
+    (window.is_minimized() == Some(true), window.is_maximized())
+}
+
+/// The window's spot as it is now, taken as its normal (not maximized) one.
+fn normal_placement(window: &Window) -> Option<Placement> {
+    let size = window.inner_size();
+    let position = window.outer_position().ok()?;
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    let size = size.to_logical::<f64>(window.scale_factor());
+    Some(Placement { x: position.x, y: position.y, width: size.width, height: size.height, maximized: false })
+}
+
+/// Whether a monitor shows enough of the saved window's title bar to drag it by: a monitor
+/// unplugged since, or rearranged, would otherwise open the window out of reach.
+fn title_on_screen(event_loop: &ActiveEventLoop, placement: &Placement) -> bool {
+    event_loop.available_monitors().any(|monitor| {
+        let (origin, size) = (monitor.position(), monitor.size());
+        let width = (placement.width * monitor.scale_factor()) as i32;
+        let left = placement.x.max(origin.x);
+        let right = (placement.x + width).min(origin.x + size.width as i32);
+        let probe = placement.y + TITLE_PROBE;
+        right - left >= MIN_VISIBLE_TITLE && probe >= origin.y && probe < origin.y + size.height as i32
+    })
 }
 
 impl WebViewDelegate for State {
@@ -339,12 +415,32 @@ impl ApplicationHandler<AppEvent> for App {
         if self.state.is_some() {
             return;
         }
+        // Hidden until it is in place, so it doesn't flash at the default spot first.
         let attributes = Window::default_attributes()
             .with_title("Haico")
             .with_window_icon(window_icon())
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(1180.0, 780.0))
             .with_min_inner_size(LogicalSize::new(640.0, 420.0));
         let window = event_loop.create_window(attributes).expect("creating the window");
+        let saved = self.store.load_placement();
+        if let Some(placement) = &saved {
+            if title_on_screen(event_loop, placement) {
+                window.set_outer_position(PhysicalPosition::new(placement.x, placement.y));
+            }
+            // Set after the move: a logical size is converted at the scale of the monitor the
+            // window is on, and it is created on the primary one.
+            let _ = window.request_inner_size(LogicalSize::new(placement.width, placement.height));
+        }
+        // Taken before maximizing, so restoring the window brings it back to this spot.
+        let mut placement = normal_placement(&window);
+        if saved.is_some_and(|p| p.maximized) {
+            window.set_maximized(true);
+            if let Some(placement) = &mut placement {
+                placement.maximized = true;
+            }
+        }
+        window.set_visible(true);
         let display = event_loop.display_handle().expect("display handle");
         let handle = window.window_handle().expect("window handle");
         let rendering_context = Rc::new(
@@ -366,6 +462,7 @@ impl ApplicationHandler<AppEvent> for App {
             ime_open: Cell::new(None),
             forced_theme: Cell::new(None),
             minimized: Cell::new(false),
+            placement: Cell::new(placement),
         });
         let webview = WebViewBuilder::new(&state.servo, state.rendering_context.clone())
             .url(Url::parse(ORIGIN).unwrap())
@@ -415,7 +512,11 @@ impl ApplicationHandler<AppEvent> for App {
         state.servo.spin_event_loop();
         let Some(webview) = state.webview() else { return };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                state.save_placement();
+                event_loop.exit();
+            }
+            WindowEvent::Moved(_) => state.remember_placement(),
             WindowEvent::RedrawRequested => {
                 webview.paint();
                 servo::RenderingContext::present(&*state.rendering_context);
@@ -434,6 +535,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 webview.resize(size);
                 state.window.request_redraw();
+                state.remember_placement();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 webview.set_hidpi_scale_factor(Scale::new(scale_factor as f32));

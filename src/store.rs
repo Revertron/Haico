@@ -114,6 +114,21 @@ impl Config {
     }
 }
 
+/// Where the window was when it was last closed: its spot when neither maximized nor
+/// minimized, and whether it was maximized. Kept in its own `window.toml` because the shell
+/// writes it, while `config.toml` belongs to the controller.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Placement {
+    /// The outer top-left corner, in physical pixels on the virtual screen.
+    pub x: i32,
+    pub y: i32,
+    /// The inner size in logical pixels, so the page keeps its layout on a monitor with
+    /// another scale.
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -240,6 +255,19 @@ impl Store {
 
     pub fn save_config(&self, config: &Config) -> Result<()> {
         write_atomic(&self.dir.join("config.toml"), toml::to_string_pretty(config)?.as_bytes())
+    }
+
+    pub fn load_placement(&self) -> Option<Placement> {
+        let path = self.dir.join("window.toml");
+        let text = std::fs::read_to_string(&path).ok()?;
+        let placement: Placement =
+            toml::from_str(&text).map_err(|e| eprintln!("{}: {e}; using the default spot", path.display())).ok()?;
+        let sane = |v: f64| v.is_finite() && v > 0.0;
+        (sane(placement.width) && sane(placement.height)).then_some(placement)
+    }
+
+    pub fn save_placement(&self, placement: &Placement) -> Result<()> {
+        write_atomic(&self.dir.join("window.toml"), toml::to_string_pretty(placement)?.as_bytes())
     }
 
     pub fn load_chats(&self) -> Vec<Chat> {
