@@ -1021,6 +1021,90 @@ function toast(text) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Undo / redo
+
+// Servo keeps no edit history for text fields (Ctrl+Z did nothing), so the page records one:
+// the state before each edit, with a run of typing or deleting merged into one step.
+const UNDO_LIMIT = 100;   // steps kept per field
+const UNDO_MERGE_MS = 1000; // a pause this long ends a typing run
+const TEXT_TYPES = new Set(["text", "search", "url", "email", "tel", "password", "number"]);
+const undoHistories = new WeakMap();
+let undoRestoring = false;
+
+function isTextField(n) {
+  return !!n && (n.tagName === "TEXTAREA" || (n.tagName === "INPUT" && TEXT_TYPES.has(n.type)));
+}
+
+function fieldSnap(n) {
+  return { value: n.value, start: n.selectionStart, end: n.selectionEnd };
+}
+
+function fieldHistory(n) {
+  let h = undoHistories.get(n);
+  // A value that differs from the last one seen was set by the app (e.g. the composer cleared
+  // after sending); undoing across it would resurrect unrelated text, so start afresh like browsers.
+  if (!h || h.cur.value !== n.value) {
+    h = { undo: [], redo: [], cur: fieldSnap(n), kind: "", at: 0, caret: -1, pasting: false };
+    undoHistories.set(n, h);
+  }
+  return h;
+}
+
+function undoStep(n, h, redo) {
+  const from = redo ? h.redo : h.undo;
+  const to = redo ? h.undo : h.redo;
+  const snap = from.pop();
+  if (!snap) return;
+  to.push(fieldSnap(n));
+  h.cur = snap;
+  h.kind = "";
+  n.value = snap.value;
+  n.setSelectionRange(snap.start, snap.end);
+  // Let the field's own listeners (autosize, chat filter, settings) see the change.
+  undoRestoring = true;
+  try { n.dispatchEvent(new Event("input", { bubbles: true })); } finally { undoRestoring = false; }
+}
+
+function watchUndo() {
+  document.addEventListener("keydown", (ev) => {
+    const n = ev.target;
+    if (!isTextField(n)) return;
+    const h = fieldHistory(n);
+    // The selection right before this key's edit is where undo should put the caret back.
+    h.cur.start = n.selectionStart;
+    h.cur.end = n.selectionEnd;
+    if (!ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    const k = ev.key.toLowerCase();
+    if (k === "z" || k === "y") {
+      ev.preventDefault();
+      undoStep(n, h, k === "y" || ev.shiftKey);
+    } else if (k === "v" || k === "x") {
+      h.pasting = true;
+    }
+  }, true);
+  document.addEventListener("input", (ev) => {
+    const n = ev.target;
+    if (undoRestoring || !isTextField(n)) return;
+    const h = undoHistories.get(n);
+    if (!h) { fieldHistory(n); return; } // edited without a keydown first: no earlier state known
+    const kind = h.pasting ? "paste" : n.value.length > h.cur.value.length ? "insert" : "delete";
+    const now = Date.now();
+    const continues = kind !== "paste" && kind === h.kind && now - h.at < UNDO_MERGE_MS
+      && h.cur.start === h.cur.end && h.cur.start === h.caret;
+    if (!continues) {
+      h.undo.push(h.cur);
+      if (h.undo.length > UNDO_LIMIT) h.undo.shift();
+    }
+    h.redo = [];
+    h.cur = fieldSnap(n);
+    h.caret = n.selectionEnd;
+    h.kind = kind;
+    h.at = now;
+    h.pasting = false;
+  }, true);
+}
+
+// ---------------------------------------------------------------------------------------
 // Wiring
 
 function wire() {
@@ -1076,6 +1160,7 @@ function wire() {
   $("#scroller").addEventListener("scroll", hidePopover);
   window.addEventListener("resize", layoutPin);
   watchScrollbars();
+  watchUndo();
 }
 
 function setSidebar(open) {

@@ -580,13 +580,105 @@ fn keyboard_modifiers_from_winit_modifiers(mods: ModifiersState) -> Modifiers {
 }
 
 pub fn keyboard_event_from_winit(key_event: &KeyEvent, state: ModifiersState) -> KeyboardEvent {
+    let code = Code::from_winit_key_event(key_event);
+    let (key, modifiers) = shortcut_key(
+        Key::from_winit_key_event(key_event),
+        code,
+        keyboard_modifiers_from_winit_modifiers(state),
+    );
     KeyboardEvent::new_without_event(
         KeyState::from_winit_key_event(key_event),
-        Key::from_winit_key_event(key_event),
-        Code::from_winit_key_event(key_event),
+        key,
+        code,
         Location::from_winit_key_event(key_event),
-        keyboard_modifiers_from_winit_modifiers(state),
+        modifiers,
         false,
         false,
     )
+}
+
+// Not from servoshell. Servo's editing shortcuts match only the logical key character, so in a
+// non-Latin layout Ctrl+C arrives as Cyrillic "с" and copy/paste/select-all (and the page's own
+// Ctrl+N etc.) did nothing; it also has no Windows Ctrl+Insert / Shift+Insert / Shift+Delete.
+// Like browsers, fall back to the US-layout key of the physical button for Ctrl shortcuts.
+fn shortcut_key(key: Key, code: Code, modifiers: Modifiers) -> (Key, Modifiers) {
+    let ctrl_v = |c: &str| (Key::Character(c.into()), Modifiers::CONTROL);
+    if code == Code::Insert && modifiers == Modifiers::CONTROL {
+        return ctrl_v("c");
+    }
+    if code == Code::Insert && modifiers == Modifiers::SHIFT {
+        return ctrl_v("v");
+    }
+    if code == Code::Delete && modifiers == Modifiers::SHIFT {
+        return ctrl_v("x");
+    }
+    // Ctrl+Alt is AltGr on Windows, which types real characters (e.g. Polish "ą"); leave it alone.
+    if !modifiers.contains(Modifiers::CONTROL) || modifiers.contains(Modifiers::ALT) {
+        return (key, modifiers);
+    }
+    let Key::Character(text) = &key else { return (key, modifiers) };
+    // Latin layouts (including Dvorak, where "c" sits on another button) already give the right key.
+    if text.is_ascii() {
+        return (key, modifiers);
+    }
+    let name = code.to_string();
+    let us = if let Some(letter) = name.strip_prefix("Key") {
+        if modifiers.contains(Modifiers::SHIFT) { letter.to_string() } else { letter.to_ascii_lowercase() }
+    } else if let Some(digit) = name.strip_prefix("Digit") {
+        digit.to_string()
+    } else {
+        let punct = match code {
+            Code::Backquote => "`",
+            Code::Minus => "-",
+            Code::Equal => "=",
+            Code::BracketLeft => "[",
+            Code::BracketRight => "]",
+            Code::Backslash => "\\",
+            Code::Semicolon => ";",
+            Code::Quote => "'",
+            Code::Comma => ",",
+            Code::Period => ".",
+            Code::Slash => "/",
+            _ => return (key, modifiers),
+        };
+        punct.to_string()
+    };
+    (Key::Character(us.into()), modifiers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(key: &str, code: Code, modifiers: Modifiers) -> (Key, Modifiers) {
+        shortcut_key(Key::Character(key.into()), code, modifiers)
+    }
+
+    #[test]
+    fn non_latin_ctrl_falls_back_to_us_key() {
+        let ctrl = Modifiers::CONTROL;
+        assert_eq!(map("с", Code::KeyC, ctrl), (Key::Character("c".into()), ctrl));
+        assert_eq!(map("м", Code::KeyV, ctrl), (Key::Character("v".into()), ctrl));
+        assert_eq!(map("б", Code::Comma, ctrl), (Key::Character(",".into()), ctrl));
+        let shifted = ctrl | Modifiers::SHIFT;
+        assert_eq!(map("Т", Code::KeyN, shifted), (Key::Character("N".into()), shifted));
+    }
+
+    #[test]
+    fn latin_typing_and_altgr_are_untouched() {
+        // Dvorak: "c" sits on the physical I button.
+        assert_eq!(map("c", Code::KeyI, Modifiers::CONTROL), (Key::Character("c".into()), Modifiers::CONTROL));
+        assert_eq!(map("с", Code::KeyC, Modifiers::empty()), (Key::Character("с".into()), Modifiers::empty()));
+        let altgr = Modifiers::CONTROL | Modifiers::ALT;
+        assert_eq!(map("ą", Code::KeyA, altgr), (Key::Character("ą".into()), altgr));
+    }
+
+    #[test]
+    fn windows_clipboard_keys() {
+        let named = |code, modifiers| shortcut_key(Key::Named(NamedKey::Insert), code, modifiers);
+        assert_eq!(named(Code::Insert, Modifiers::CONTROL), (Key::Character("c".into()), Modifiers::CONTROL));
+        assert_eq!(named(Code::Insert, Modifiers::SHIFT), (Key::Character("v".into()), Modifiers::CONTROL));
+        assert_eq!(named(Code::Delete, Modifiers::SHIFT), (Key::Character("x".into()), Modifiers::CONTROL));
+        assert_eq!(named(Code::Insert, Modifiers::empty()), (Key::Named(NamedKey::Insert), Modifiers::empty()));
+    }
 }
