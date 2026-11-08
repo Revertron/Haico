@@ -484,20 +484,14 @@ impl Controller {
         let id = chat_id.to_string();
         let model = options.model.clone();
         let web = options.web.then(|| (self.web.clone(), self.config.search.clone()));
-        let max_rounds = self.config.max_tool_rounds.max(1);
         let task = tokio::spawn(async move {
             let mut body = body;
-            let mut round = 1;
+            // Rounds are not capped: a last round offered no tools let models that still wanted to
+            // research write their tool calls as plain text, which ended the reply as its answer.
+            if web.is_some() {
+                body["tools"] = tools::definitions();
+            }
             loop {
-                // The last round is offered no tools, so the model has to answer with what it has.
-                match &web {
-                    Some(_) if round < max_rounds => body["tools"] = tools::definitions(),
-                    _ => {
-                        if let Some(map) = body.as_object_mut() {
-                            map.remove("tools");
-                        }
-                    }
-                }
                 let result = stream_round(&client, body.clone(), &tx, &id, &model).await;
                 let (reply, stats) = match result {
                     Ok(done) => done,
@@ -521,7 +515,6 @@ impl Controller {
                     let _ = tx.send(Input::ToolResult { chat_id: id.clone(), index, text: out.text, error: out.error });
                 }
                 let _ = tx.send(Input::NextRound { chat_id: id.clone() });
-                round += 1;
             }
         });
         self.turns.insert(

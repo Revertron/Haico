@@ -989,9 +989,6 @@ function openSettings(tab = "servers") {
     } else {
       form.appendChild(el("small", { class: "menu-note", text: "No key needed, but DuckDuckGo sometimes answers automated searches with a CAPTCHA." }));
     }
-    form.appendChild(field("Most model requests per reply",
-      num(draft.max_tool_rounds, (v) => { draft.max_tool_rounds = v || 10; }, false),
-      "How often one reply may go back to the model with tool results. The last request offers no tools, so the model has to answer."));
     pane.appendChild(form);
   };
 

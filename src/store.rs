@@ -73,9 +73,6 @@ pub struct Config {
     pub theme: String,
     /// Largest image file that can be attached, in megabytes.
     pub max_image_mb: u64,
-    /// Most model requests one reply may make while it uses tools; the last one is offered no
-    /// tools, so it has to answer.
-    pub max_tool_rounds: u32,
     pub search: Search,
     pub last: Last,
     pub servers: Vec<Server>,
@@ -87,7 +84,6 @@ impl Default for Config {
         Config {
             theme: "system".into(),
             max_image_mb: 20,
-            max_tool_rounds: 10,
             search: Search::default(),
             last: Last::default(),
             servers: vec![Server {
