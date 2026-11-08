@@ -47,7 +47,15 @@ pub struct Last {
     pub expert: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    pub web: bool,
+    pub tools: Vec<String>,
+    /// The single web switch saved before `tools`; read once and turned into tools by `load_config`.
+    #[serde(skip_serializing)]
+    pub web: Option<bool>,
+}
+
+/// The tools the old single web switch offered, before web_fetch existed.
+pub fn legacy_web_tools(web: Option<bool>) -> Option<Vec<String>> {
+    web.filter(|on| *on).map(|_| vec!["web_search".to_string(), "web_get".to_string()])
 }
 
 /// Where web_search goes.
@@ -216,9 +224,12 @@ pub struct Chat {
     /// turned into an effort by `load_chats`.
     #[serde(default, skip_serializing)]
     pub thinking: Option<bool>,
-    /// Whether the web tools are offered.
-    #[serde(default)]
-    pub web: bool,
+    /// The web tools offered, by name (`web_search`, `web_get`, `web_fetch`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// The single web switch saved before `tools`; read once and turned into tools by `load_chats`.
+    #[serde(default, skip_serializing)]
+    pub web: Option<bool>,
     pub messages: Vec<Message>,
     /// Tokens the last exchange occupied, for the context meter.
     #[serde(default)]
@@ -247,13 +258,17 @@ impl Store {
 
     pub fn load_config(&self) -> Config {
         let path = self.dir.join("config.toml");
-        match std::fs::read_to_string(&path) {
+        let mut config: Config = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 eprintln!("{}: {e}; using defaults", path.display());
                 Config::default()
             }),
             Err(_) => Config::default(),
+        };
+        if let Some(tools) = legacy_web_tools(config.last.web.take()) {
+            config.last.tools = tools;
         }
+        config
     }
 
     pub fn save_config(&self, config: &Config) -> Result<()> {
@@ -288,6 +303,9 @@ impl Store {
             if let Some(on) = chat.thinking.take() {
                 // "medium" is what the on switch used to send as `reasoning_effort`.
                 chat.effort.get_or_insert_with(|| if on { "medium" } else { "none" }.to_string());
+            }
+            if let Some(tools) = legacy_web_tools(chat.web.take()) {
+                chat.tools = tools;
             }
             self.move_out_images(chat);
         }

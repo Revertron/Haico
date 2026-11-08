@@ -26,6 +26,7 @@
 .i-server-outline::before { content: "\e018"; }
 .i-square-edit-outline::before { content: "\e019"; }
 .i-stop::before { content: "\e01a"; }
-.i-theme-light-dark::before { content: "\e01b"; }
-.i-trash-can-outline::before { content: "\e01c"; }
-.i-web::before { content: "\e01d"; }
+.i-text-box-search-outline::before { content: "\e01b"; }
+.i-theme-light-dark::before { content: "\e01c"; }
+.i-trash-can-outline::before { content: "\e01d"; }
+.i-web::before { content: "\e01e"; }

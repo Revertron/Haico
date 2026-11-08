@@ -52,8 +52,9 @@ pub struct ChatOptions {
     pub expert: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The web tools to offer, by name.
     #[serde(default)]
-    pub web: bool,
+    pub tools: Vec<String>,
 }
 
 pub enum Input {
@@ -425,7 +426,8 @@ impl Controller {
                     expert: options.expert.clone(),
                     effort: options.effort.clone(),
                     thinking: None,
-                    web: options.web,
+                    tools: options.tools.clone(),
+                    web: None,
                     messages: Vec::new(),
                     context_tokens: None,
                 };
@@ -457,7 +459,8 @@ impl Controller {
             model: options.model.clone(),
             expert: expert.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             effort: options.effort.clone(),
-            web: options.web,
+            tools: options.tools.clone(),
+            web: None,
         };
         self.save_config();
 
@@ -467,7 +470,7 @@ impl Controller {
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
         chat.effort = options.effort.clone();
-        chat.web = options.web;
+        chat.tools = options.tools.clone();
         chat.updated = now_ms();
         let body = request_body(chat, expert.as_ref(), &store);
         chat.messages.push(Message::assistant());
@@ -483,13 +486,24 @@ impl Controller {
         let tx = self.tx.clone();
         let id = chat_id.to_string();
         let model = options.model.clone();
-        let web = options.web.then(|| (self.web.clone(), self.config.search.clone()));
+        let enabled: Vec<String> = tools::ALL.iter().filter(|n| options.tools.iter().any(|t| t == *n)).map(|n| n.to_string()).collect();
+        let web = (!enabled.is_empty()).then(|| {
+            // web_fetch extracts with the same model and effort the reply uses.
+            let mut base = json!({});
+            for key in ["model", "reasoning_effort", "chat_template_kwargs"] {
+                if let Some(v) = body.get(key) {
+                    base[key] = v.clone();
+                }
+            }
+            let setup = tools::Setup { enabled, search: self.config.search.clone(), client: client.clone(), base };
+            (self.web.clone(), setup)
+        });
         let task = tokio::spawn(async move {
             let mut body = body;
             // Rounds are not capped: a last round offered no tools let models that still wanted to
             // research write their tool calls as plain text, which ended the reply as its answer.
-            if web.is_some() {
-                body["tools"] = tools::definitions();
+            if let Some((_, setup)) = &web {
+                body["tools"] = tools::definitions(&setup.enabled);
             }
             loop {
                 let result = stream_round(&client, body.clone(), &tx, &id, &model).await;
@@ -500,7 +514,7 @@ impl Controller {
                         return;
                     }
                 };
-                let Some((tools, search)) = web.as_ref().filter(|_| !reply.tool_calls.is_empty()) else {
+                let Some((tools, setup)) = web.as_ref().filter(|_| !reply.tool_calls.is_empty()) else {
                     let _ = tx.send(Input::Done { chat_id: id, result: Ok((reply, stats)) });
                     return;
                 };
@@ -508,7 +522,7 @@ impl Controller {
                 body["messages"].as_array_mut().expect("messages").push(assistant_json(&reply.content, &calls));
                 let _ = tx.send(Input::Round { chat_id: id.clone(), reply, stats });
                 for (index, call) in calls.iter().enumerate() {
-                    let out = tools.call(search, &call.name, &call.arguments).await;
+                    let out = tools.call(setup, &call.name, &call.arguments).await;
                     body["messages"].as_array_mut().expect("messages").push(json!({
                         "role": "tool", "tool_call_id": call.id, "content": out.text,
                     }));
@@ -657,7 +671,7 @@ impl Controller {
             "model": chat.model,
             "expert": chat.expert,
             "effort": chat.effort,
-            "web": chat.web,
+            "tools": chat.tools,
             "context_tokens": chat.context_tokens,
             "busy": busy,
             "messages": messages,
@@ -836,9 +850,23 @@ fn message_view(chat_id: &str, m: &Message, streaming: bool) -> Value {
 fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Store) -> Value {
     let mut messages = Vec::new();
     let mut system = expert.map(|e| e.system_prompt.trim().to_string()).unwrap_or_default();
-    if chat.web {
+    let on = |name: &str| chat.tools.iter().any(|t| t == name);
+    let abilities: Vec<&str> = [
+        (on("web_search"), "search the web with web_search"),
+        (on("web_get"), "read a page with web_get"),
+        (on("web_fetch"), "have web_fetch extract a specific fact from a page"),
+    ]
+    .into_iter()
+    .filter_map(|(on, text)| on.then_some(text))
+    .collect();
+    if !abilities.is_empty() {
+        let abilities = match abilities.as_slice() {
+            [one] => one.to_string(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            [] => unreachable!(),
+        };
         let note = format!(
-            "Today is {}. You can search the web with web_search and read a page with web_get; use them for anything recent or that you are unsure of, and cite the URLs you used.",
+            "Today is {}. You can {abilities}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
             today()
         );
         system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };

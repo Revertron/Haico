@@ -1,6 +1,6 @@
 [package]
 name = "haico_agent"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by Servo."
 

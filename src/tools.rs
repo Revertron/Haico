@@ -1,6 +1,8 @@
-//! The web tools offered to the model when the globe is on: `web_search` and `web_get`, from
-//! haico's `tools/web.rs`.
+//! The web tools the model can be offered, each switched on per chat: `web_search`, `web_get`
+//! and `web_fetch`, from haico's `tools/web.rs`.
 
+use crate::llm::Client;
+use crate::markdown;
 use crate::readable;
 use crate::store::Search;
 use reqwest::header::HeaderValue;
@@ -22,14 +24,28 @@ pub const MAX_PAGE_BYTES: usize = 65536;
 const DEFAULT_RESULTS: usize = 10;
 const TINYFISH_URL: &str = "https://api.search.tinyfish.ai";
 
-/// The tool definitions, in the OpenAI `tools` format.
-pub fn definitions() -> Value {
-    json!([
-        {
+/// Every tool, in the order they are offered and listed.
+pub const ALL: [&str; 3] = ["web_search", "web_get", "web_fetch"];
+
+/// The definitions of the enabled tools, in the OpenAI `tools` format. Each description only
+/// points at tools that are on: a model told to "read it with web_get" calls web_get whether
+/// it was offered or not.
+pub fn definitions(enabled: &[String]) -> Value {
+    let on = |name: &str| enabled.iter().any(|n| n == name);
+    let (get, fetch) = (on("web_get"), on("web_fetch"));
+    let mut list = Vec::new();
+    if on("web_search") {
+        let next = match (get, fetch) {
+            (true, true) => " If the snippets answer the question, you are done; otherwise read the most promising result with web_get, or have web_fetch pull a specific fact out of it.",
+            (true, false) => " If the snippets answer the question, you are done; otherwise read the most promising result with web_get.",
+            (false, true) => " If the snippets answer the question, you are done; otherwise have web_fetch pull what you need out of the most promising result.",
+            (false, false) => "",
+        };
+        list.push(json!({
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web by keywords. Returns titles, URLs and snippets. If the snippets answer the question, you are done; otherwise read the most promising result with web_get.",
+                "description": format!("Search the web by keywords. Returns titles, URLs and snippets.{next}"),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -39,12 +55,15 @@ pub fn definitions() -> Value {
                     "required": ["query"]
                 }
             }
-        },
-        {
+        }));
+    }
+    if get {
+        let alt = if fetch { " Use web_fetch instead when the page is likely very big and you need only a specific fact from it." } else { "" };
+        list.push(json!({
             "type": "function",
             "function": {
                 "name": "web_get",
-                "description": "Fetch a web page by its exact URL and return its readable text (navigation, ads and other page chrome removed).",
+                "description": format!("Fetch a web page by its exact URL and return its readable text (navigation, ads and other page chrome removed).{alt}"),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -53,8 +72,37 @@ pub fn definitions() -> Value {
                     "required": ["url"]
                 }
             }
-        }
-    ])
+        }));
+    }
+    if fetch {
+        let alt = if get { " Use web_get instead when you want the full text yourself." } else { "" };
+        list.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": format!("Fetch a web page by its exact URL, convert it to readable text, and have an assistant extract just what your prompt asks for. Use it when the page is likely very big and you need only a specific fact: it saves context, but takes longer.{alt}"),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "The URL to fetch" },
+                        "prompt": { "type": "string", "description": "What information to extract from the page" }
+                    },
+                    "required": ["url", "prompt"]
+                }
+            }
+        }));
+    }
+    Value::Array(list)
+}
+
+/// What one turn's tool calls go by: the tools it offered, the search backend, and the
+/// chat's own server and model, which web_fetch extracts with.
+pub struct Setup {
+    pub enabled: Vec<String>,
+    pub search: Search,
+    pub client: Client,
+    /// The request fields the extraction shares with the chat's replies (model, effort).
+    pub base: Value,
 }
 
 /// What a tool call came to: text for the model, and whether it is a failure.
@@ -91,53 +139,75 @@ impl WebTools {
         WebTools { client: browser_client() }
     }
 
-    pub async fn call(&self, search: &Search, name: &str, arguments: &str) -> Output {
+    pub async fn call(&self, setup: &Setup, name: &str, arguments: &str) -> Output {
+        // History can show calls to a tool switched off since, and models copy them.
+        if !setup.enabled.iter().any(|n| n == name) {
+            return Output::err(format!("There is no tool named `{name}`."));
+        }
         let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
             Ok(v) => v,
             Err(e) => return Output::err(format!("The arguments are not valid JSON: {e}")),
         };
+        let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
         match name {
             "web_search" => {
                 let Some(query) = args["query"].as_str().filter(|q| !q.trim().is_empty()) else {
                     return Output::err("web_search needs a `query`.".into());
                 };
                 let max = args["max_results"].as_u64().map(|n| n.clamp(1, 50) as usize).unwrap_or(DEFAULT_RESULTS);
-                self.search(search, query, max).await
+                self.search(&setup.search, query, max).await
             }
             "web_get" => {
-                let Some(url) = args["url"].as_str().filter(|u| !u.trim().is_empty()) else {
+                let Some(url) = url else {
                     return Output::err("web_get needs a `url`.".into());
                 };
-                self.get(url.trim()).await
+                match self.page_text(url).await {
+                    Ok((final_url, text)) => Output::ok(format!("URL: {final_url}\n\n=== Page Content ===\n\n{text}")),
+                    Err(out) => out,
+                }
+            }
+            "web_fetch" => {
+                let Some(url) = url else {
+                    return Output::err("web_fetch needs a `url`.".into());
+                };
+                let Some(prompt) = args["prompt"].as_str().filter(|p| !p.trim().is_empty()) else {
+                    return Output::err("web_fetch needs a `prompt` saying what to extract.".into());
+                };
+                match self.page_text(url).await {
+                    Ok((final_url, text)) => extract(setup, &final_url, &text, prompt).await,
+                    Err(out) => out,
+                }
             }
             other => Output::err(format!("There is no tool named `{other}`.")),
         }
     }
 
-    async fn get(&self, url: &str) -> Output {
+    /// A page's readable text and the URL it was finally read from; or, when there is no page
+    /// to read, the answer the model gets instead.
+    async fn page_text(&self, url: &str) -> Result<(String, String), Output> {
         let parsed = match url::Url::parse(url) {
             Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
-            Ok(_) => return Output::err(format!("Only http and https URLs can be fetched: {url}")),
-            Err(e) => return Output::err(format!("Invalid URL {url}: {e}")),
+            Ok(_) => return Err(Output::err(format!("Only http and https URLs can be fetched: {url}"))),
+            Err(e) => return Err(Output::err(format!("Invalid URL {url}: {e}"))),
         };
         let response = match self.client.get(parsed.clone()).send().await {
             Ok(r) => r,
-            Err(e) => return Output::err(format!("Failed to fetch {url}: {e}")),
+            Err(e) => return Err(Output::err(format!("Failed to fetch {url}: {e}"))),
         };
         let final_url = response.url().to_string();
         // A redirect to another host is reported rather than followed silently: the model asked
         // for one site and should know it is reading another.
         if response.url().host_str() != parsed.host_str() {
-            return Output::ok(format!(
+            return Err(Output::ok(format!(
                 "The URL redirected to a different host: {final_url}\nRequest that URL if you want to read it."
-            ));
+            )));
         }
         if let Some(reason) = blocked_reason(response.status(), response.headers()) {
-            return Output::err(format!("Failed to fetch {final_url}: {reason}"));
+            return Err(Output::err(format!("Failed to fetch {final_url}: {reason}")));
         }
         let html = match response.text().await {
             Ok(t) => t,
-            Err(e) => return Output::err(format!("Failed to read {final_url}: {e}")),
+            Err(e) => return Err(Output::err(format!("Failed to read {final_url}: {e}"))),
         };
         // Readability and html2text are CPU work; keep it off the async workers.
         let page_url = final_url.clone();
@@ -149,7 +219,7 @@ impl WebTools {
         } else {
             text
         };
-        Output::ok(format!("URL: {final_url}\n\n=== Page Content ===\n\n{text}"))
+        Ok((final_url, text))
     }
 
     async fn search(&self, search: &Search, query: &str, max: usize) -> Output {
@@ -284,6 +354,31 @@ fn format_results(query: &str, results: &[SearchResult]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("Search results for '{query}' ({} results):\n\n{body}", results.len())
+}
+
+/// web_fetch's second half: the chat's own model reads the page and answers the prompt, so
+/// only the answer lands in the conversation's context.
+async fn extract(setup: &Setup, final_url: &str, text: &str, prompt: &str) -> Output {
+    let mut body = setup.base.clone();
+    body["messages"] = json!([
+        {
+            "role": "system",
+            "content": "You are a helpful assistant that extracts specific information from web page content. Be concise and focus only on answering the user's query based on the provided content.",
+        },
+        { "role": "user", "content": format!("Web page URL: {final_url}\n\nContent:\n{text}\n\n---\n\nTask: {prompt}") },
+    ]);
+    body["stream"] = json!(false);
+    match setup.client.complete(body).await {
+        Ok(answer) => {
+            let (_, answer) = markdown::split_think(&answer);
+            let answer = answer.trim();
+            if answer.is_empty() {
+                return Output::err(format!("The model extracted nothing from {final_url}."));
+            }
+            Output::ok(format!("URL: {final_url}\n\n=== Extracted Information ===\n\n{answer}"))
+        }
+        Err(e) => Output::err(format!("Failed to extract information from {final_url}: {e:#}")),
+    }
 }
 
 fn parse_duckduckgo(html: &str, max: usize) -> Vec<SearchResult> {
@@ -532,5 +627,20 @@ mod tests {
     fn labels_show_the_query_or_url() {
         assert_eq!(label("web_search", r#"{"query":"rust"}"#), "rust");
         assert_eq!(label("web_get", r#"{"url":"https://a.b/"}"#), "https://a.b/");
+        assert_eq!(label("web_fetch", r#"{"url":"https://a.b/","prompt":"x"}"#), "https://a.b/");
+    }
+
+    #[test]
+    fn offers_only_enabled_tools_and_mentions_only_them() {
+        let names = |defs: &Value| -> Vec<String> {
+            defs.as_array().unwrap().iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect()
+        };
+        let search_fetch = definitions(&["web_search".into(), "web_fetch".into()]);
+        assert_eq!(names(&search_fetch), ["web_search", "web_fetch"]);
+        assert!(!search_fetch.to_string().contains("web_get"));
+        let get_only = definitions(&["web_get".into()]);
+        assert_eq!(names(&get_only), ["web_get"]);
+        assert!(!get_only.to_string().contains("web_fetch"));
+        assert_eq!(names(&definitions(&[])), Vec::<String>::new());
     }
 }

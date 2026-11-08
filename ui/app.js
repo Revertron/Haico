@@ -45,7 +45,7 @@ const S = {
   config: null,
   chats: [],
   chat: null,            // the open chat, as the controller sent it; null for a new one
-  opts: { server: "", model: "", expert: "", effort: null, web: false },
+  opts: { server: "", model: "", expert: "", effort: null, tools: [] },
   models: {},            // server name -> { list, error, loading }
   attachments: [],       // { id, name, url }
   filter: "",
@@ -68,7 +68,7 @@ const handlers = {
     S.config = e.config;
     S.chats = e.chats;
     const last = e.config.last || {};
-    S.opts = { server: last.server || "", model: last.model || "", expert: last.expert || "", effort: last.effort || null, web: !!last.web };
+    S.opts = { server: last.server || "", model: last.model || "", expert: last.expert || "", effort: last.effort || null, tools: [...(last.tools || [])] };
     fixOpts();
     renderChatList();
     newChat();
@@ -92,7 +92,7 @@ const handlers = {
   chat(e) {
     const firstOpen = !S.chat || S.chat.id !== e.chat.id;
     S.chat = e.chat;
-    S.opts = { server: e.chat.server, model: e.chat.model, expert: e.chat.expert, effort: e.chat.effort || null, web: !!e.chat.web };
+    S.opts = { server: e.chat.server, model: e.chat.model, expert: e.chat.expert, effort: e.chat.effort || null, tools: [...(e.chat.tools || [])] };
     fixOpts();
     ensureModels(S.opts.server);
     if (firstOpen) S.pin = null;
@@ -171,8 +171,9 @@ function renderOptions() {
   }
   $("#model-info").textContent = bits.join(" · ");
   const web = $("#web-btn");
-  web.classList.toggle("on", S.opts.web);
-  web.title = S.opts.web ? "Web search on: the model can search and read pages" : "Web search off";
+  const on = WEB_TOOLS.filter((t) => S.opts.tools.includes(t.name));
+  web.classList.toggle("on", on.length > 0);
+  web.title = on.length ? "Web tools: " + on.map((t) => t.label).join(", ") : "Web tools off";
   // Only LM Studio says which models reason; other servers' models get the switch either way.
   const server = S.config && S.config.servers.find((s) => s.name === S.opts.server);
   const silent = server && server.kind === "lmstudio" && info && !(info.reasoning && info.reasoning.length);
@@ -298,7 +299,7 @@ function openChat(id) {
 function newChat() {
   S.chat = null;
   const last = (S.config && S.config.last) || {};
-  S.opts = { server: last.server || S.opts.server, model: last.model || S.opts.model, expert: last.expert || S.opts.expert, effort: last.effort || null, web: S.opts.web };
+  S.opts = { server: last.server || S.opts.server, model: last.model || S.opts.model, expert: last.expert || S.opts.expert, effort: last.effort || null, tools: S.opts.tools };
   fixOpts();
   ensureModels(S.opts.server);
   renderChat();
@@ -437,7 +438,15 @@ function renderAssistant(m, index) {
 const TOOL_LOOK = {
   web_search: { icon: "magnify", doing: "Searching", done: "Searched" },
   web_get: { icon: "file-document-outline", doing: "Reading", done: "Read" },
+  web_fetch: { icon: "text-box-search-outline", doing: "Extracting from", done: "Extracted from" },
 };
+
+// The tools the web menu switches, in the order Rust offers them (tools::ALL).
+const WEB_TOOLS = [
+  { name: "web_search", label: "Search", sub: "Find pages by keywords" },
+  { name: "web_get", label: "Read page", sub: "Get a page's whole text" },
+  { name: "web_fetch", label: "Extract from page", sub: "The model pulls out just what it asked for" },
+];
 
 function renderTools(calls, key, m) {
   const busy = !!(S.chat && S.chat.busy);
@@ -681,7 +690,7 @@ function submit() {
     attachments: S.attachments.map((a) => a.id),
     options: S.opts,
   });
-  S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, effort: S.opts.effort, web: S.opts.web };
+  S.config.last = { server: S.opts.server, model: S.opts.model, expert: S.opts.expert, effort: S.opts.effort, tools: [...S.opts.tools] };
   input.value = "";
   syncHint(input);
   S.attachments = [];
@@ -720,6 +729,7 @@ function hidePopover() {
 }
 
 // items: { label, sub, icon, checked, danger, badge, onclick } | { sep } | { header } | { note, error }
+// An item with `toggle` (true/false) shows a switch, and clicking it keeps the menu open.
 function showMenu(anchor, items, opts = {}) {
   hidePopover();
   const p = $("#popover");
@@ -731,14 +741,21 @@ function showMenu(anchor, items, opts = {}) {
       if (it.sep) { p.appendChild(el("div", { class: "menu-sep" })); continue; }
       if (it.header) { p.appendChild(el("div", { class: "menu-label", text: it.header })); continue; }
       if (it.note) { p.appendChild(el("div", { class: "menu-note" + (it.error ? " error" : ""), text: it.note })); continue; }
+      const toggle = it.toggle !== undefined;
       p.appendChild(el("button", {
         class: "menu-item" + (it.danger ? " danger" : ""),
-        onclick: (ev) => { ev.stopPropagation(); hidePopover(); if (it.onclick) it.onclick(); },
+        onclick: (ev) => {
+          ev.stopPropagation();
+          if (toggle) { if (it.onclick) it.onclick(); build(); return; }
+          hidePopover();
+          if (it.onclick) it.onclick();
+        },
       },
         it.icon ? el("span", { class: "mi-icon i-" + it.icon }) : null,
         el("span", { class: "mi-text" }, it.label, ...(it.badges || []).map((b) => el("span", { class: "badge" + (b.grey ? " grey" : ""), text: b.text })),
           it.sub ? el("span", { class: "mi-sub", text: it.sub }) : null),
-        opts.checks ? el("span", { class: "mi-check" + (it.checked ? " i-check" : "") }) : null,
+        toggle ? el("span", { class: "switch" + (it.toggle ? " on" : "") }) : null,
+        opts.checks && !toggle ? el("span", { class: "mi-check" + (it.checked ? " i-check" : "") }) : null,
       ));
     }
   };
@@ -825,6 +842,22 @@ function effortMenu(anchor) {
     { sep: true },
     ...EFFORTS.map((e) => ({ label: e.label, sub: e.sub, checked: S.opts.effort === e.value, onclick: () => set(e.value) })),
   ], { checks: true, alignRight: true });
+}
+
+function toolsMenu(anchor) {
+  const flip = (name) => {
+    const on = S.opts.tools.includes(name);
+    S.opts.tools = on ? S.opts.tools.filter((t) => t !== name) : [...S.opts.tools, name];
+    renderOptions();
+  };
+  showMenu(anchor, () => [
+    { header: "Web tools" },
+    ...WEB_TOOLS.map((t) => ({
+      label: t.label, sub: t.sub, icon: TOOL_LOOK[t.name].icon, toggle: S.opts.tools.includes(t.name), onclick: () => flip(t.name),
+    })),
+    { sep: true },
+    { label: "Search settings…", icon: "cog-outline", onclick: () => openSettings("web") },
+  ]);
 }
 
 function themeMenu(anchor) {
@@ -1164,7 +1197,7 @@ function wire() {
   $("#model-btn").addEventListener("click", (ev) => { ev.stopPropagation(); modelMenu(ev.currentTarget); });
   $("#expert-btn").addEventListener("click", (ev) => { ev.stopPropagation(); expertMenu(ev.currentTarget); });
   $("#server-btn").addEventListener("click", (ev) => { ev.stopPropagation(); serverMenu(ev.currentTarget); });
-  $("#web-btn").addEventListener("click", () => { S.opts.web = !S.opts.web; renderOptions(); });
+  $("#web-btn").addEventListener("click", (ev) => { ev.stopPropagation(); toolsMenu(ev.currentTarget); });
   $("#effort-btn").addEventListener("click", (ev) => { ev.stopPropagation(); effortMenu(ev.currentTarget); });
   $("#chat-menu-btn").addEventListener("click", (ev) => { ev.stopPropagation(); if (S.chat) chatMenu(ev.currentTarget, S.chat.id); });
   $("#collapse").addEventListener("click", () => setSidebar(false));

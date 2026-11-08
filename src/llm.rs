@@ -284,6 +284,11 @@ impl Client {
             return Err(Self::status_error(response).await);
         }
         let parsed: Value = response.json().await.context("Unreadable reply")?;
+        // Some servers report a failure such as a context overflow as an error object with a
+        // success status; read as a reply, it would be an empty answer that says nothing.
+        if let Some(error) = parsed.get("error").filter(|e| !e.is_null()) {
+            bail!("The server reported an error: {}", error_message(error));
+        }
         Ok(parsed["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
     }
 

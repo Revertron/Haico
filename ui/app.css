@@ -408,6 +408,16 @@ button.status-item:hover { background: var(--hover); color: var(--text); }
 .menu-item .mi-sub { display: block; font-size: 12px; color: var(--muted); }
 .menu-item .mi-check { font-size: 16px; color: var(--accent-text); width: 16px; flex: none; }
 .menu-item.danger, .menu-item.danger .mi-icon { color: var(--danger); }
+.switch {
+  position: relative; flex: none; width: 30px; height: 17px; border-radius: 999px;
+  background: var(--border-strong); transition: background 0.15s;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%;
+  background: #fff; transition: left 0.15s;
+}
+.switch.on { background: var(--accent); }
+.switch.on::after { left: 15px; }
 .menu-sep { height: 1px; background: var(--border); margin: 5px 4px; }
 .badge {
   display: inline-block; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 2.5px;
