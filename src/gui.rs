@@ -387,6 +387,7 @@ async fn converse(
             Some(Command::Send(input)) => {
                 let echoed = input.clone();
                 show(&handle, move |ui| user(ui, &echoed));
+                agent.typed_next = Some(input.clone());
                 input
             }
             Some(other) => {

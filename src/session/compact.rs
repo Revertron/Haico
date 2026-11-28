@@ -436,7 +436,7 @@ const MAX_TASK_BYTES: usize = 20_000;
 
 /// The first thing the user said, as it was said: from inside an earlier compaction's message
 /// when there was one.
-fn original_task(messages: &[Value]) -> Option<String> {
+pub(crate) fn original_task(messages: &[Value]) -> Option<String> {
     let first = messages[history_start(messages)..].iter().find(|m| m["role"] == "user")?;
     let text = message_text(first);
     let task = match text.strip_prefix(TASK_HEADER) {
@@ -451,6 +451,14 @@ fn original_task(messages: &[Value]) -> Option<String> {
     };
     let task = task.trim();
     (!task.is_empty()).then(|| crate::util::truncate_middle(task, MAX_TASK_BYTES))
+}
+
+/// Whether `message` is the one a compaction put in place of the history it replaced.
+pub(crate) fn is_notes(message: &Value) -> bool {
+    let text = message_text(message);
+    text.starts_with(TASK_HEADER)
+        || text.starts_with(FACTS_HEADER.trim_start())
+        || text.starts_with(NOTES_HEADER.trim_start())
 }
 
 /// Whether the compactor wrote notes, not more transcript: the two headings the work cannot do

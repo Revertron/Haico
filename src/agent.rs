@@ -53,9 +53,10 @@ use crate::repetition::Repeating;
 use crate::scratch::Scratch;
 use crate::skills;
 use crate::session::{
-    apply_reasoning, compact_history, estimate_tokens, load_session,
-    reasoning_needs_a_request, reasoning_text, save_session, session_file_path,
-    set_system_message, ReasoningOutcome, ReasoningStats,
+    apply_reasoning, compact_history, conversation_files, estimate_tokens, history_start,
+    load_session, new_conversation_path, new_conversation_path_in, newest_conversation,
+    prompts_after, prompts_for, reasoning_needs_a_request, reasoning_text, save_session,
+    set_system_message, Prompt, ReasoningOutcome, ReasoningStats,
 };
 use crate::tools::{mcp_tools_to_openai_format, parse_tool_arguments, repair_leaked_arguments, MyMcpServer, ReadParams};
 use crate::turn::*;
@@ -147,6 +148,14 @@ pub(crate) struct Agent {
     /// rewriting the system message is affordable.
     pub(crate) library_index: Option<String>,
     pub(crate) session_path: Option<PathBuf>,
+    /// What the user typed for each of their messages in the history, saved beside it so a
+    /// resumed conversation still knows (see `session::Prompt`).
+    pub(crate) prompts: Vec<Prompt>,
+    /// What a person typed for the turn about to run, set by the frontend: the line read at
+    /// the prompt, which is not always the turn's input (a skill goes as its instructions),
+    /// or the task of a `-p` run. `None` for a turn nobody typed (a timer firing, a hook, a
+    /// follow-up), which is then not shown as a prompt on resume. Taken by `run_turn`.
+    pub(crate) typed_next: Option<String>,
     /// Approvals for this session only, never persisted, so resuming never
     /// silently carries over permission to run something.
     pub(crate) permissions: PermissionManager,
@@ -269,7 +278,9 @@ impl Agent {
             // that list only grows and the next addition would leak again. A test that
             // wants persistence sets the field, and `session.rs` covers saving and
             // loading against an explicit temp path.
-            session_path: if cfg!(test) { None } else { session_file_path() },
+            session_path: if cfg!(test) { None } else { new_conversation_path() },
+            prompts: Vec::new(),
+            typed_next: None,
             permissions: PermissionManager::new(),
             review_cache: ReviewCache::new(),
             mode: Mode::Normal,
@@ -296,25 +307,40 @@ impl Agent {
     /// Whether a saved conversation exists for this directory — the hint that
     /// `--resume` would find something.
     pub(crate) fn has_saved_session(&self) -> bool {
-        self.session_path.as_deref().is_some_and(|p| p.exists())
+        self.session_path.is_some() && !conversation_files().is_empty()
     }
 
-    /// Restore the saved conversation for this directory, returning what was
-    /// restored so the caller can report it.
+    /// Restore the newest saved conversation for this directory, returning what
+    /// was restored so the caller can report it.
+    pub(crate) fn resume(&mut self) -> Result<Resumed> {
+        // Without a session path nothing is saved, so there is nothing to continue either.
+        if self.session_path.is_none() {
+            return Err(anyhow!("no home directory"));
+        }
+        let newest = newest_conversation().ok_or_else(|| anyhow!("no saved session for this directory"))?;
+        self.resume_from(&newest)
+    }
+
+    /// Restore the conversation saved in `path`, and keep saving to it when it is one
+    /// of this directory's conversation files. The legacy single file is read but never
+    /// written back: the conversation carries on in the file this run started.
     ///
     /// Only the messages and the plan come back — never the stored system
     /// prompt, whose date, branch and git status would otherwise be whatever
     /// they were when the session was saved.
-    pub(crate) fn resume(&mut self) -> Result<Resumed> {
-        let path = self.session_path.as_deref().ok_or_else(|| anyhow!("no home directory"))?;
+    pub(crate) fn resume_from(&mut self, path: &Path) -> Result<Resumed> {
         let session = load_session(path)?;
         let restored = Resumed {
             messages: session.messages.len(),
             saved_at: session.saved_at.clone(),
             model: session.model.clone(),
         };
+        self.prompts = session.prompts.unwrap_or_else(|| prompts_for(&session.messages));
         self.messages.extend(session.messages);
         *self.server.todos.lock().unwrap() = session.todos;
+        if self.session_path.as_deref().is_some_and(|current| current.parent() == path.parent()) {
+            self.session_path = Some(path.to_path_buf());
+        }
         Ok(restored)
     }
 
@@ -358,7 +384,14 @@ impl Agent {
         self.recompose_system_prompt();
 
         self.messages.clear();
+        self.prompts.clear();
         self.seed_system_message();
+        // A new conversation, in a file beside the old one, which stays as it was. Beside it
+        // rather than wherever the process's directory says: a test's agent saves to a path of
+        // its own, and must keep to it.
+        if let Some(dir) = self.session_path.as_deref().and_then(Path::parent) {
+            self.session_path = Some(new_conversation_path_in(dir, chrono::Local::now()));
+        }
         // Of the history just cleared; see `compact`.
         self.measured = None;
         self.review_cache.clear();
@@ -430,7 +463,7 @@ impl Agent {
         // Where a session is saved is keyed by directory, so leaving this pointing at
         // the old one would file the rest of this conversation under the project the
         // user has just left. Nulled in a test binary for `Agent::new`'s reason.
-        self.session_path = if cfg!(test) { None } else { session_file_path() };
+        self.session_path = if cfg!(test) { None } else { new_conversation_path() };
 
         // Consent was given about a project, not about a machine: "yes, run `cargo test`"
         // was an answer about this code, and carrying it into somewhere else would run a
@@ -728,11 +761,13 @@ impl Agent {
     /// `transcript_path` is the saved session, which is written at the end of each turn: a
     /// hook reading it mid-turn sees the conversation as it stood before this turn began.
     pub(crate) fn hook_input(&self, mode: Mode, event: Event, fields: Value) -> Value {
+        // A conversation's file is named by the second it was started, so its folder, which is
+        // named for the project, goes in front to keep two projects' ids apart.
         let session_id = self
             .session_path
             .as_deref()
-            .and_then(Path::file_stem)
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .and_then(|path| Some((path.parent()?.file_name()?, path.file_stem()?)))
+            .map(|(dir, stem)| format!("{}-{}", dir.to_string_lossy(), stem.to_string_lossy()))
             .unwrap_or_default();
         let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
         let mut input = json!({
@@ -1630,6 +1665,8 @@ pub(crate) async fn run_turn(
     // the permission prompts they answered and every round of the loop below — not just
     // the time the model spent generating.
     let turn_started = std::time::Instant::now();
+    // Taken first, so a turn a hook blocks does not leave it for the next one.
+    let typed = agent.typed_next.take();
 
     // Servers that finished loading since the last turn join here, and only here.
     agent.refresh_mcp_tools();
@@ -1667,6 +1704,9 @@ pub(crate) async fn run_turn(
 
     // Add user message, with any `@path` in it already read into it.
     let content = attach_mentions(agent, input, tx).await;
+    if let Some(text) = typed {
+        agent.prompts.push(Prompt { at: agent.messages.len() - history_start(&agent.messages), text });
+    }
     agent.messages.push(json!({
         "role": "user",
         "content": content
@@ -1879,7 +1919,7 @@ pub(crate) async fn run_turn(
     // history is the frontend's and is saved by the pump.
     if let Some(path) = &agent.session_path {
         let todos = agent.plan();
-        if let Err(e) = save_session(path, &agent.messages, &agent.client.model, &todos) {
+        if let Err(e) = save_session(path, &agent.messages, &agent.client.model, &todos, &agent.prompts) {
             let _ = tx.send(Notice::SessionNotSaved(format!("{:#}", e)).into());
         }
     }
@@ -1963,6 +2003,7 @@ impl Agent {
     /// ran outside the pump, so Esc could not stop it.
     pub(crate) async fn compact(&mut self, tx: &EventSink, link: &TurnLink) -> Option<anyhow::Result<String>> {
         let (context_tokens, before, overhead) = (self.context_tokens, self.context_used(), self.tools_estimate());
+        let old_len = self.messages.len() - history_start(&self.messages);
         let compacted = interruptible(
             tx,
             link,
@@ -1974,6 +2015,9 @@ impl Agent {
         // freed nothing to go with it.
         if let Some(Ok(_)) = &compacted {
             self.review_cache.clear();
+            // Kept for the messages that survived; the rest went into the summary.
+            let prompts = std::mem::take(&mut self.prompts);
+            self.prompts = prompts_after(prompts, old_len, &self.messages[history_start(&self.messages)..]);
             // The server's count is of the history that just went. Left in place, it was
             // trusted whenever the notes estimated at least as large as the history it was
             // taken on, so the check after an auto-compaction read the old count, said the
@@ -2650,6 +2694,7 @@ async fn after_round(agent: &mut Agent, tx: &EventSink, link: &TurnLink, guard: 
     for text in link.take_queued() {
         let _ = tx.send(Notice::QueuedSent(text.clone()).into());
         let content = attach_mentions(agent, &text, tx).await;
+        agent.prompts.push(Prompt { at: agent.messages.len() - history_start(&agent.messages), text });
         agent.messages.push(json!({"role": "user", "content": content}));
     }
     // Timers that came due while this round ran join at the same boundary and for the same
@@ -3227,6 +3272,58 @@ mod scratch_tests {
 
     fn system_message(agent: &Agent) -> String {
         agent.messages[0]["content"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn clearing_starts_a_new_file_beside_the_old_one() {
+        let dir = crate::testutil::TempDir::new("clear-new-file");
+        let old = dir.path().join("proj").join("old.json");
+        let mut agent = Agent::new(test_config("http://127.0.0.1:1"), "m".to_string(), dir.path());
+        agent.session_path = Some(old.clone());
+        let _ = agent.clear();
+        let new = agent.session_path.clone().unwrap();
+        assert_eq!(new.parent(), old.parent());
+        assert_ne!(new, old);
+    }
+
+    #[test]
+    fn resuming_a_conversation_file_keeps_saving_to_it() {
+        let dir = crate::testutil::TempDir::new("resume-same-folder");
+        let earlier = dir.path().join("proj").join("earlier.json");
+        let mut agent = Agent::new(test_config("http://127.0.0.1:1"), "m".to_string(), dir.path());
+        agent.messages.push(json!({ "role": "user", "content": "earlier" }));
+        save_session(&earlier, &agent.messages, "m", &[], &[]).unwrap();
+
+        agent.messages.truncate(1);
+        agent.session_path = Some(dir.path().join("proj").join("now.json"));
+        agent.resume_from(&earlier).unwrap();
+        assert_eq!(agent.session_path.as_deref(), Some(earlier.as_path()));
+    }
+
+    // The legacy file is a conversation to read from, not one to write to: resuming it keeps
+    // saving into the conversation file this run started.
+    #[test]
+    fn resuming_the_legacy_file_keeps_saving_to_the_current_conversation() {
+        let dir = crate::testutil::TempDir::new("resume-legacy");
+        let legacy = dir.path().join("legacy.json");
+        let now = dir.path().join("conversations").join("now.json");
+        let mut agent = Agent::new(test_config("http://127.0.0.1:1"), "m".to_string(), dir.path());
+        agent.messages.push(json!({ "role": "user", "content": "earlier" }));
+        save_session(&legacy, &agent.messages, "m", &[], &[]).unwrap();
+
+        agent.messages.truncate(1);
+        agent.session_path = Some(now.clone());
+        let resumed = agent.resume_from(&legacy).unwrap();
+        assert_eq!(resumed.messages, 1);
+        assert_eq!(agent.session_path.as_deref(), Some(now.as_path()));
+    }
+
+    #[test]
+    fn a_hook_session_id_names_the_project_as_well_as_the_conversation() {
+        let mut agent = Agent::new(test_config("http://127.0.0.1:1"), "m".to_string(), Path::new("."));
+        agent.session_path = Some(PathBuf::from("/s/proj-1/20260101-000000.json"));
+        let input = agent.hook_input(Mode::Normal, Event::Stop, json!({}));
+        assert_eq!(input["session_id"], "proj-1-20260101-000000");
     }
 
     // A `-p` run has nobody to answer or review, so the model is neither offered `ask_user`
@@ -4155,6 +4252,52 @@ mod turn_tests {
             !note.contains(&display_path(&absolute_path(&sibling))),
             "the note names a file that was never attached: {note}"
         );
+    }
+
+    /// Each user message is remembered as it was typed, by its place in the history, so a
+    /// resumed conversation can show the prompt rather than the attachments it grew into.
+    #[tokio::test]
+    async fn a_turn_remembers_what_was_typed_for_its_message() {
+        let _capture = out::capture_guard();
+        const ANSWER: &str = r#"{"choices":[{"message":{"role":"assistant","content":"seen"}}]}"#;
+        let (mut agent, _) = run_one(&[ANSWER, ANSWER], "a timer fired").await;
+        // Nobody said they typed it, so it is not a prompt.
+        assert!(agent.prompts.is_empty());
+
+        agent.typed_next = Some("/review".to_string());
+        let link = TurnLink::new(agent.mode);
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        run_turn(&mut agent, "# Skill: review", false, &tx, &link).await;
+        assert_eq!(agent.prompts, vec![Prompt { at: 2, text: "/review".to_string() }]);
+        let start = history_start(&agent.messages);
+        assert_eq!(agent.messages[start + 2]["content"], "# Skill: review");
+    }
+
+    /// A message queued while the turn works joins it after the tool replies, and is
+    /// remembered as typed at its own place in the history.
+    #[tokio::test]
+    async fn a_message_queued_mid_turn_is_remembered_as_typed() {
+        let _capture = out::capture_guard();
+        let (url, _) = serve_sequence(&[
+            r#"{"choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"c1","type":"function","function":{"name":"get_date","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#,
+        ])
+        .await;
+        let cwd = env::current_dir().unwrap();
+        let mut agent = Agent::new(test_config(&url), "m".to_string(), &cwd);
+        let link = TurnLink::new(Mode::Normal);
+        link.queue("and this too".to_string());
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        agent.typed_next = Some("go".to_string());
+        run_turn(&mut agent, "go", false, &tx, &link).await;
+
+        let start = history_start(&agent.messages);
+        let texts: Vec<String> = agent.prompts.iter().map(|p| p.text.clone()).collect();
+        assert_eq!(texts, ["go", "and this too"]);
+        for prompt in &agent.prompts {
+            assert_eq!(message_text(&agent.messages[start + prompt.at]), prompt.text);
+        }
     }
 
     /// A reply with no tool calls ends the turn on the answer, and the user's

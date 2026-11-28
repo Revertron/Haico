@@ -31,12 +31,68 @@ pub(crate) struct SavedSession {
     pub(crate) messages: Vec<Value>,
     #[serde(default)]
     pub(crate) todos: Vec<TodoItem>,
+    // What the user typed for each of their messages, which is not always what the message
+    // holds: a skill goes in as its instructions and an `@file` as the file. Kept beside the
+    // history, which goes to the server as it is. `None` in a conversation saved before it
+    // was kept, whose prompts are then read back from the history (`prompts_for`); after that
+    // a user message with no prompt is one haico wrote in the user's voice.
+    #[serde(default)]
+    pub(crate) prompts: Option<Vec<Prompt>>,
+}
+
+// One typed message: `at` is its index in the saved history (the system prompt not counted).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Prompt {
+    pub(crate) at: usize,
+    pub(crate) text: String,
+}
+
+// What was typed for a message saved before haico kept that. A skill can be read back from
+// the heading its instructions start with; anything else is taken as it was sent, which for
+// a message with an `@file` in it includes the file.
+fn typed_from(text: &str) -> String {
+    let Some(name) = text.strip_prefix(crate::skills::HEADING).and_then(|rest| rest.lines().next()) else {
+        return text.to_string();
+    };
+    let args = text.lines().find_map(|line| line.strip_prefix(crate::skills::INVOKED_WITH));
+    match args {
+        Some(args) => format!("/{} {}", name.trim(), args.trim()),
+        None => format!("/{}", name.trim()),
+    }
+}
+
+// The prompts of a conversation saved before they were kept: every user message but the
+// notes of a compaction, read back as well as `typed_from` can.
+pub(crate) fn prompts_for(history: &[Value]) -> Vec<Prompt> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user" && !is_notes(m))
+        .map(|(at, m)| Prompt { at, text: typed_from(&message_text(m)) })
+        .collect()
+}
+
+// The prompts again after compaction, which leaves the history as one message of notes and,
+// after it, the recent rounds as they were: an unchanged suffix of the history before, which
+// was `old_len` long. A prompt in that suffix moves up by what the history shrank; one before
+// it went into the notes. With no rounds kept, the one message after the notes is the
+// assistant's, so no prompt lands on it.
+pub(crate) fn prompts_after(prompts: Vec<Prompt>, old_len: usize, history: &[Value]) -> Vec<Prompt> {
+    prompts
+        .into_iter()
+        .filter_map(|p| {
+            let at = (p.at + history.len()).checked_sub(old_len).filter(|&at| at > 0)?;
+            history.get(at).filter(|m| m["role"] == "user")?;
+            Some(Prompt { at, text: p.text })
+        })
+        .collect()
 }
 
 
 pub(crate) const SESSION_FORMAT_VERSION: u32 = 1;
 
-// Where this directory's session is kept.
+// Where this directory's session is kept. Since each conversation has a file of its own,
+// this is the one from before, still read, and its name without `.json` is their folder.
 //
 // Keyed by working directory, so each project resumes its own conversation. The directory
 // name is included for legibility when poking around, and a hash of the full path
@@ -103,6 +159,103 @@ fn adopt_legacy_session(cwd: &std::path::Path, path: &std::path::Path) {
     }
 }
 
+// One file per conversation, in a folder named like the directory's session file without
+// its extension. The session file from before stays where it is, and is read as one more
+// conversation.
+//
+// Named by the second it was started; a second one in the same second gets -2, -3, ...
+pub(crate) fn new_conversation_path_in(dir: &std::path::Path, now: chrono::DateTime<chrono::Local>) -> PathBuf {
+    let stamp = now.format("%Y%m%d-%H%M%S");
+    let mut path = dir.join(format!("{stamp}.json"));
+    let mut n = 1;
+    while path.exists() {
+        n += 1;
+        path = dir.join(format!("{stamp}-{n}.json"));
+    }
+    path
+}
+
+pub(crate) fn new_conversation_path() -> Option<PathBuf> {
+    Some(new_conversation_path_in(&session_file_path()?.with_extension(""), chrono::Local::now()))
+}
+
+// One saved conversation as the `/resume` list shows it. The first prompt is the task a
+// compaction kept, once the prompts before it went into the notes.
+pub(crate) struct Conversation {
+    pub(crate) path: PathBuf,
+    pub(crate) saved_at: String,
+    pub(crate) prompt_count: usize,
+    pub(crate) first_prompt: String,
+}
+
+// The conversations in the folder beside `legacy`, and `legacy` itself if it is there; none
+// are read.
+fn conversation_files_in(legacy: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(legacy.with_extension(""))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    if legacy.exists() {
+        paths.push(legacy.to_path_buf());
+    }
+    paths
+}
+
+pub(crate) fn conversation_files() -> Vec<PathBuf> {
+    session_file_path().map(|legacy| conversation_files_in(&legacy)).unwrap_or_default()
+}
+
+// Every readable conversation of `conversation_files_in`, newest first by the file's time as
+// `newest_conversation` goes, and how many could not be loaded (damaged, or from a newer
+// format). Each one is read whole, so this is for the `/resume` list only.
+fn list_conversations_in(legacy: &std::path::Path) -> (Vec<Conversation>, usize) {
+    let paths = conversation_files_in(legacy);
+    let count = paths.len();
+    let mut loaded: Vec<(PathBuf, SavedSession)> =
+        paths.into_iter().filter_map(|path| Some((path.clone(), load_session(&path).ok()?))).collect();
+    let unreadable = count - loaded.len();
+    // Resumed, the legacy file's conversation went on in a file of its own that starts with the
+    // same history, and only that one is listed.
+    if let Some(at) = loaded.iter().position(|(path, _)| path == legacy) {
+        let old = &loaded[at].1.messages;
+        if loaded.iter().any(|(path, s)| path != legacy && s.messages.starts_with(old)) {
+            loaded.remove(at);
+        }
+    }
+    let modified = |path: &std::path::Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    loaded.sort_by_key(|(path, _)| std::cmp::Reverse(modified(path)));
+    let conversations = loaded
+        .into_iter()
+        .map(|(path, s)| {
+            // For a conversation saved before they were kept, read back as well as they can be.
+            let prompts = s.prompts.unwrap_or_else(|| prompts_for(&s.messages));
+            // A compacted one is titled by its task, and its notes count for the prompts they
+            // stand in for.
+            let compacted = s.messages.first().is_some_and(is_notes);
+            let first_prompt = if compacted {
+                original_task(&s.messages).map(|task| typed_from(&task)).unwrap_or_default()
+            } else {
+                prompts.first().map(|p| p.text.clone()).unwrap_or_default()
+            };
+            let prompt_count = prompts.len() + usize::from(compacted);
+            Conversation { path, saved_at: s.saved_at, prompt_count, first_prompt }
+        })
+        .collect();
+    (conversations, unreadable)
+}
+
+pub(crate) fn list_conversations() -> (Vec<Conversation>, usize) {
+    session_file_path().map(|legacy| list_conversations_in(&legacy)).unwrap_or_default()
+}
+
+// The conversation saved last, by the file's own time rather than by reading every one.
+pub(crate) fn newest_conversation() -> Option<PathBuf> {
+    conversation_files().into_iter().max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
 // Where the conversation proper starts. The system message is optional — a model can be
 // configured without haico's prompt, and in a project with no instruction file that leaves
 // none at all — so index 0 cannot be assumed to be it.
@@ -137,7 +290,7 @@ pub(crate) fn set_system_message(messages: &mut Vec<Value>, content: Option<&str
 // whole or not at all. The error is returned rather than dropped, so a session that is
 // not being saved is something the user hears about before they need it.
 
-pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &str, todos: &[TodoItem]) -> Result<()> {
+pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &str, todos: &[TodoItem], prompts: &[Prompt]) -> Result<()> {
     // Skip the system prompt: it is rebuilt on load.
     let Some(rest) = messages.get(history_start(messages)..) else { return Ok(()) };
 
@@ -150,6 +303,7 @@ pub(crate) fn save_session(path: &std::path::Path, messages: &[Value], model: &s
         saved_at: chrono::Local::now().to_rfc3339(),
         messages: rest.to_vec(),
         todos: todos.to_vec(),
+        prompts: Some(prompts.iter().filter(|p| p.at < rest.len()).cloned().collect()),
     };
 
     let json = serde_json::to_string(&session).context("could not serialize the session")?;
@@ -848,7 +1002,7 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
             status: "pending".to_string(),
         }];
 
-        save_session(&path, &messages, "some-model", &todos).unwrap();
+        save_session(&path, &messages, "some-model", &todos, &[]).unwrap();
         let restored = load_session(&path).unwrap();
 
         // The system prompt is rebuilt on load, so the saved one must not come back — it
@@ -897,6 +1051,71 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         let _ = std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn typed_prompts_are_saved_beside_the_history_and_optional_on_load() {
+        use crate::session::{load_session, save_session, Prompt};
+        let dir = crate::testutil::TempDir::new("session-prompts");
+        let path = dir.join("conversation.json");
+        let messages = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "# Skill: review\n..."}),
+        ];
+        let prompts = vec![
+            Prompt { at: 0, text: "/review".to_string() },
+            // Past the end of the history (a turn undone, say): not saved.
+            Prompt { at: 5, text: "gone".to_string() },
+        ];
+        save_session(&path, &messages, "m", &[], &prompts).unwrap();
+        assert_eq!(load_session(&path).unwrap().prompts, Some(vec![Prompt { at: 0, text: "/review".to_string() }]));
+
+        // A session written before prompts were kept loads with none.
+        let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("prompts");
+        std::fs::write(&path, raw.to_string()).unwrap();
+        assert_eq!(load_session(&path).unwrap().prompts, None);
+    }
+
+    #[test]
+    fn prompts_follow_their_messages_through_a_compaction() {
+        use crate::session::{prompts_after, Prompt};
+        let user = |text: &str| json!({"role": "user", "content": text});
+        let assistant = json!({"role": "assistant", "content": "ok"});
+        let prompts = || vec![
+            Prompt { at: 0, text: "first".to_string() },
+            Prompt { at: 2, text: "second".to_string() },
+            Prompt { at: 4, text: "third".to_string() },
+            Prompt { at: 6, text: "past the end".to_string() },
+        ];
+        // Six messages before; the last three kept after the notes, so "third" moved from 4 to 2
+        // and the other two went into the notes.
+        let history = vec![user("notes"), assistant.clone(), user("third"), assistant.clone()];
+        assert_eq!(prompts_after(prompts(), 6, &history), vec![Prompt { at: 2, text: "third".to_string() }]);
+        // No rounds kept: the notes and the assistant's reply to them, which no prompt lands on.
+        assert!(prompts_after(prompts(), 6, &[user("notes"), assistant.clone()]).is_empty());
+        assert!(prompts_after(prompts(), 5, &[user("notes"), assistant]).is_empty());
+    }
+
+    #[test]
+    fn the_prompts_of_an_old_conversation_are_read_back_from_its_history() {
+        use crate::session::{prompts_for, Prompt};
+        use crate::skills::{HEADING, INVOKED_WITH};
+        let history = vec![
+            json!({"role": "user", "content": format!("{}review\n\n{}src/main.rs\n\n---\n\nbody", HEADING, INVOKED_WITH)}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url"}]}),
+            json!({"role": "user", "content": format!("{}init\n\nbody", HEADING)}),
+            json!({"role": "user", "content": "Notes from the conversation so far:\n\nGoal: x"}),
+        ];
+        assert_eq!(
+            prompts_for(&history),
+            vec![
+                Prompt { at: 0, text: "/review src/main.rs".to_string() },
+                Prompt { at: 2, text: "look\n[an image]".to_string() },
+                Prompt { at: 3, text: "/init".to_string() },
+            ]
+        );
+    }
 
     #[test]
     fn session_paths_are_per_directory() {
@@ -966,6 +1185,121 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         let _ = std::fs::remove_file(&current);
     }
 
+    // Saves `messages` as a session written before the prompts were kept, so its prompts are
+    // read back from the history, with the file's time `age` seconds ago, so the order is not
+    // up to the clock.
+    fn saved_as_before_prompts(path: &std::path::Path, messages: &[Value], age: u64) {
+        save_session(path, messages, "m", &[], &[]).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("prompts");
+        std::fs::write(path, v.to_string()).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+    }
+
+    fn typed(text: &str) -> Value {
+        json!({"role": "user", "content": text})
+    }
+
+    #[test]
+    fn conversations_list_newest_first_and_include_the_legacy_file() {
+        let tmp = TempDir::new("conversations-list");
+        let dir = tmp.subdir("legacy");
+        let legacy = tmp.join("legacy.json");
+        saved_as_before_prompts(&legacy, &[typed("old")], 400);
+        saved_as_before_prompts(&dir.join("a.json"), &[typed("a")], 300);
+        saved_as_before_prompts(&dir.join("b.json"), &[typed("b\n  two")], 100);
+        saved_as_before_prompts(&dir.join("c.json"), &[typed("c")], 200);
+
+        let (conversations, unreadable) = list_conversations_in(&legacy);
+        let titles: Vec<&str> = conversations.iter().map(|c| c.first_prompt.as_str()).collect();
+        assert_eq!(titles, ["b\n  two", "c", "a", "old"]);
+        assert_eq!(conversations[3].path, legacy);
+        assert_eq!(unreadable, 0);
+    }
+
+    #[test]
+    fn the_legacy_file_is_not_listed_beside_the_conversation_it_went_on_in() {
+        let tmp = TempDir::new("conversations-continued");
+        let dir = tmp.subdir("legacy");
+        let legacy = tmp.join("legacy.json");
+        saved_as_before_prompts(&legacy, &[typed("old")], 200);
+        saved_as_before_prompts(&dir.join("a.json"), &[typed("old"), json!({"role": "assistant", "content": "ok"})], 100);
+        let (conversations, _) = list_conversations_in(&legacy);
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].path, dir.join("a.json"));
+    }
+
+    #[test]
+    fn a_conversation_titled_by_its_text_parts_when_images_were_pasted() {
+        let tmp = TempDir::new("conversations-parts");
+        let dir = tmp.subdir("conversations");
+        let parts = json!([
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "data:x"}},
+            {"type": "text", "text": "here"},
+        ]);
+        let message = json!({"role": "user", "content": parts});
+        let path = dir.join("a.json");
+        saved_as_before_prompts(&path, std::slice::from_ref(&message), 0);
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!(conversations[0].first_prompt, "look\n[an image]\nhere");
+
+        // A conversation that kept its prompts is titled by what was typed, and counts only those.
+        let prompts = [Prompt { at: 0, text: "look at @shot.png".to_string() }];
+        save_session(&path, &[message, json!({"role": "assistant", "content": "ok"})], "m", &[], &prompts).unwrap();
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!((conversations[0].first_prompt.as_str(), conversations[0].prompt_count), ("look at @shot.png", 1));
+    }
+
+    #[test]
+    fn a_compacted_conversation_is_titled_by_its_task() {
+        let tmp = TempDir::new("conversations-compacted");
+        let dir = tmp.subdir("conversations");
+        let notes = typed("The task, as it was given:\n\nfix the build\n\nNotes from the conversation so far:\n\nGoal: x");
+        saved_as_before_prompts(&dir.join("a.json"), &[notes, json!({"role": "assistant", "content": "ok"})], 0);
+        let (conversations, _) = list_conversations_in(&tmp.join("conversations.json"));
+        assert_eq!((conversations[0].first_prompt.as_str(), conversations[0].prompt_count), ("fix the build", 1));
+    }
+
+    #[test]
+    fn unreadable_conversations_are_counted_and_not_listed() {
+        let tmp = TempDir::new("conversations-bad");
+        let dir = tmp.subdir("conversations");
+        std::fs::write(dir.join("bad.json"), "not json").unwrap();
+        std::fs::write(
+            dir.join("v2.json"),
+            r#"{"version":2,"cwd":"","model":"m","saved_at":"2026-01-01T00:00:00+00:00","messages":[]}"#,
+        )
+        .unwrap();
+        let (conversations, unreadable) = list_conversations_in(&tmp.join("conversations.json"));
+        assert!(conversations.is_empty());
+        assert_eq!(unreadable, 2);
+    }
+
+    #[test]
+    fn conversation_files_are_the_folder_s_json_files_and_the_legacy_file() {
+        let tmp = TempDir::new("conversation-files");
+        let dir = tmp.subdir("proj");
+        let legacy = tmp.join("proj.json");
+        std::fs::write(dir.join("a.json"), "{}").unwrap();
+        std::fs::write(dir.join("a.json.tmp"), "").unwrap();
+        assert_eq!(conversation_files_in(&legacy), [dir.join("a.json")]);
+        std::fs::write(&legacy, "{}").unwrap();
+        assert_eq!(conversation_files_in(&legacy), [dir.join("a.json"), legacy]);
+    }
+
+    #[test]
+    fn two_conversations_in_one_second_get_different_names() {
+        let tmp = TempDir::new("conversations-names");
+        let t = chrono::Local::now();
+        let first = new_conversation_path_in(tmp.path(), t);
+        std::fs::write(&first, "{}").unwrap();
+        let second = new_conversation_path_in(tmp.path(), t);
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with("-2.json"));
+    }
+
     #[test]
     fn a_session_that_cannot_be_written_says_so() {
         use crate::session::save_session;
@@ -974,7 +1308,7 @@ Wait — \"prints the public key in hex\". So keygen         prints pubkey hex. 
         let dir = scratch("unsaveable", "").parent().unwrap().join("unsaveable-session.json");
         std::fs::create_dir_all(&dir).unwrap();
         let messages = vec![json!({"role": "user", "content": "hi"})];
-        assert!(save_session(&dir, &messages, "m", &[]).is_err());
+        assert!(save_session(&dir, &messages, "m", &[], &[]).is_err());
         // …and leaves no temporary behind.
         let leftovers = std::fs::read_dir(dir.parent().unwrap())
             .unwrap()

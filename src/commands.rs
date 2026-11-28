@@ -94,7 +94,7 @@ pub(crate) const BUILT_IN: &[BuiltIn] = &[
     built_in("context", &[], Args::None, "", "Show how much context the conversation is using", &[]),
     built_in("reasoning", &[], Args::Optional, "[what]", "Keep, compress or drop the model's chain of thought", &[]),
     built_in("compact", &[], Args::None, "", "Replace the history with a summary, freeing context", &[]),
-    built_in("resume", &[], Args::None, "", "Load this directory's saved conversation", &[
+    built_in("resume", &[], Args::None, "", "Pick one of this directory's saved conversations", &[
         "The conversation in progress is dropped.",
     ]),
     built_in("clear", &["new", "reset"], Args::None, "", "Start over, keeping the system prompt", &[]),

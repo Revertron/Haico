@@ -188,19 +188,25 @@ pub(crate) fn expand_command(roots: &[PathBuf], input: &str) -> Option<String> {
 /// The skill as the model receives it, whether it asked for it or the user typed it.
 pub(crate) fn invocation(skill: &Skill, body: &str, args: Option<&str>) -> String {
     let mut out = format!(
-        "# Skill: {}\n\nDirectory: {}\nPaths in these instructions are relative to that \
+        "{}{}\n\nDirectory: {}\nPaths in these instructions are relative to that \
          directory: read its files with `read` using the full path, and run its scripts with \
          `run_command`.\n",
+        HEADING,
         skill.name,
         crate::util::display_path(&skill.dir)
     );
     if let Some(args) = args {
-        out.push_str(&format!("\nThe user invoked this skill with: {}\n", args));
+        out.push_str(&format!("\n{}{}\n", INVOKED_WITH, args));
     }
     out.push_str("\n---\n\n");
     out.push_str(body);
     out
 }
+
+// How a skill's instructions start, and the line with what it was invoked with: a saved
+// conversation reads both back to show what was typed (`session::typed_from`).
+pub(crate) const HEADING: &str = "# Skill: ";
+pub(crate) const INVOKED_WITH: &str = "The user invoked this skill with: ";
 
 /// Split `---`-fenced frontmatter from the body. No frontmatter is an empty one.
 pub(crate) fn split_frontmatter(text: &str) -> (&str, &str) {

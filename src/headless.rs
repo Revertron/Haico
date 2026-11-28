@@ -90,9 +90,9 @@ pub(crate) async fn run(config: Config, task: String) -> Result<i32> {
     {
         outln!("{}", crate::present::window_learned(configured, actual));
     }
-    // Saved only when continuing one. The session file is per directory, and a fresh
-    // run saving would replace whatever conversation the user left here at the prompt —
-    // on every run, for a task on a schedule. `--resume` is the opt-in: it says this
+    // Saved only when continuing one. A fresh run saving would add a conversation to the
+    // ones the user left here at the prompt — on every run, for a task on a schedule, until
+    // they are buried. `--resume` is the opt-in: it says this
     // directory's conversation is the one being worked on, so it is kept up to date.
     if !resume {
         agent.session_path = None;
@@ -126,6 +126,8 @@ pub(crate) async fn run(config: Config, task: String) -> Result<i32> {
     // is the same paragraph on every run, and the log is read for what was asked.
     let mut echoed = crate::input::echo(crate::input::PROMPT, task.trim());
     let mut follow_ups = 0;
+    // The task as the echo shows it, which is how a resumed conversation shows it too.
+    agent.typed_next = Some(task.trim().to_string());
     let code = loop {
         outln!("{}", echoed);
         let ended = drive(&mut agent, &input).await;
