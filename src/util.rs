@@ -200,6 +200,24 @@ pub(crate) fn display_path(path: &std::path::Path) -> String {
         .unwrap_or(shown)
 }
 
+// What a directory holds: each name with whether it is a directory, the directories first.
+// `None` when it cannot be read.
+pub(crate) fn directory_entries(dir: &std::path::Path) -> Option<Vec<(bool, String)>> {
+    let mut entries: Vec<(bool, String)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| {
+            // The entry's own type, without a stat per entry; a link is followed to see whether
+            // it is a directory.
+            let is_dir =
+                entry.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()));
+            (is_dir, entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    entries.sort_by_key(|(is_dir, name)| (!is_dir, name.to_lowercase()));
+    Some(entries)
+}
+
 // Decide what a tool call needs before it runs.
 //
 // The keys are what makes "allow all" mean something narrower than "this tool, forever":

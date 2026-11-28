@@ -2,6 +2,7 @@
 //! suggestions above it.
 
 use super::*;
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 pub(crate) struct Editor {
@@ -29,6 +30,19 @@ pub(crate) struct Editor {
     // dialogs' editors, whose answers never reach the model as a message, so a picture
     // pasted into one would be a file nothing ever reads.
     image_dir: Option<PathBuf>,
+    // Where an `@` finds paths, and the directory it listed last with what was in it.
+    dir: Option<PathBuf>,
+    listing: RefCell<Option<Listing>>,
+}
+
+// A directory an `@` listed, as it was typed, and the entries in it.
+type Listing = (String, Vec<(bool, String)>);
+
+// One row of the list: a command or a skill, or a path after an `@`.
+#[derive(Clone)]
+enum Pick {
+    Command(Suggestion),
+    Path(String),
 }
 
 // How many suggestions show at once. The list scrolls to keep the picked one in view.
@@ -56,6 +70,8 @@ impl Editor {
             picked: 0,
             dismissed: None,
             image_dir: None,
+            dir: None,
+            listing: RefCell::new(None),
         }
     }
 
@@ -72,33 +88,128 @@ impl Editor {
         self.picked = 0;
     }
 
-    // What follows the `/`, while the entry is still nothing but the start of a command.
-    // Not while walking the history: there Up and Down belong to the history, and an old
+    // Where an `@` finds paths: the workspace directory, set before every prompt like the
+    // image directory, since `/cd` moves it and a file made meanwhile should show up. `None`
+    // for the dialogs' editors, whose replies name no files.
+    pub(crate) fn set_dir(&mut self, dir: Option<PathBuf>) {
+        self.dir = dir;
+        self.listing.replace(None);
+    }
+
+    // The word the caret is at the end of: where it starts in the line (in characters) and
+    // what has been typed of it. An entry that is nothing but the start of a command is that
+    // word wherever the caret is in it. Only in an entry of one line, and not while walking
+    // the history: there Up and Down belong to the lines or the history, and an old
     // `/compact` coming round must not trap them in a list.
-    fn query(&self) -> Option<&str> {
-        if self.commands.is_empty() || self.lines.len() != 1 || self.browsing.is_some() {
-            return None;
-        }
-        let rest = self.lines[0].strip_prefix('/')?;
-        if rest.chars().any(char::is_whitespace) {
+    fn token(&self) -> Option<(usize, String)> {
+        if self.lines.len() != 1 || self.browsing.is_some() {
             return None;
         }
         if self.dismissed.as_deref() == Some(self.lines[0].as_str()) {
             return None;
         }
-        Some(rest)
+        // Mid-word there is nothing to complete: the rest of the word is already typed.
+        let column = if self.is_command() { self.line_length() } else { self.column };
+        if self.lines[0].chars().nth(column).is_some_and(|ch| !ch.is_whitespace()) {
+            return None;
+        }
+        let before: Vec<char> = self.lines[0].chars().take(column).collect();
+        let start = before.iter().rposition(|ch| ch.is_whitespace()).map_or(0, |at| at + 1);
+        if start == before.len() {
+            return None;
+        }
+        Some((start, before[start..].iter().collect()))
     }
 
-    fn suggestions(&self) -> Vec<Suggestion> {
-        match self.query() {
-            Some(query) => commands::suggest(&self.commands, query),
-            None => Vec::new(),
+    // Whether the entry is still nothing but the start of a command.
+    fn is_command(&self) -> bool {
+        let line = &self.lines[0];
+        self.lines.len() == 1 && line.starts_with('/') && !line.chars().any(char::is_whitespace)
+    }
+
+    // What the list offers for the word at the caret, with where the word starts and what it
+    // is. A `/` at the start is a command while the entry is nothing else. Past the start it
+    // can only be a skill, and only in a message: a command takes none. There a name has to
+    // start with what was typed after the `/`, so that `/opt` or a bare `/` in a sentence is
+    // left alone. An `@` is a path.
+    fn picks(&self) -> (usize, String, Vec<Pick>) {
+        let Some((start, token)) = self.token() else { return (0, String::new(), Vec::new()) };
+        let picks = if let Some(query) = token.strip_prefix('/') {
+            if self.is_command() {
+                commands::suggest(&self.commands, query).into_iter().map(Pick::Command).collect()
+            } else if start > 0 && !query.is_empty() && !self.lines[0].trim_start().starts_with('/') {
+                commands::suggest(&self.commands, query)
+                    .into_iter()
+                    .filter(|s| {
+                        let name = &self.commands[s.index].name;
+                        name.starts_with(query) && commands::built_in_named(name).is_none()
+                    })
+                    .map(Pick::Command)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else if let Some(typed) = token.strip_prefix('@') {
+            self.paths(typed).into_iter().map(Pick::Path).collect()
+        } else {
+            Vec::new()
+        };
+        (start, token, picks)
+    }
+
+    // The names in `typed`'s directory that start with what follows its last separator, as
+    // `typed` would spell them: directories first, each with a `/` after it. Dot files wait
+    // until the name starts with a dot. The directory is read once, not on every key and
+    // every redraw, and read again when `typed` moves to another.
+    fn paths(&self, typed: &str) -> Vec<String> {
+        let Some(base) = &self.dir else { return Vec::new() };
+        let (dir, prefix) = typed.split_at(typed.rfind(std::path::is_separator).map_or(0, |at| at + 1));
+        let mut listing = self.listing.borrow_mut();
+        if !listing.as_ref().is_some_and(|(listed, _)| listed == dir) {
+            let place = match dir {
+                "" => base.clone(),
+                dir => base.join(crate::workspace::expand_home(dir)),
+            };
+            *listing = Some((dir.to_string(), crate::util::directory_entries(&place).unwrap_or_default()));
         }
+        let Some((_, entries)) = listing.as_ref() else { return Vec::new() };
+        let lower = prefix.to_lowercase();
+        entries
+            .iter()
+            .filter(|(_, name)| {
+                name.to_lowercase().starts_with(&lower) && (prefix.starts_with('.') || !name.starts_with('.'))
+            })
+            .map(|(is_dir, name)| format!("{}{}{}", dir, name, if *is_dir { "/" } else { "" }))
+            .collect()
+    }
+
+    // Swap the word before the caret for `with`, leaving the caret after it. The space `with`
+    // ends in is left off when one follows already.
+    fn replace_token(&mut self, start: usize, with: &str) {
+        let line: Vec<char> = self.lines[0].chars().collect();
+        let followed = line.get(self.column).is_some_and(|ch| ch.is_whitespace());
+        let with = if followed { with.trim_end() } else { with };
+        let before: String = line[..start].iter().collect();
+        let after: String = line[self.column..].iter().collect();
+        self.lines[0] = format!("{}{}{}", before, with, after);
+        self.column = start + with.chars().count();
+    }
+
+    // Put a picked path in place of what was typed. A file ends the word; a directory does
+    // not, so the list goes on into it.
+    fn fill_path(&mut self, path: &str, start: usize) {
+        let space = if path.ends_with('/') { "" } else { " " };
+        self.replace_token(start, &format!("@{}{}", path, space));
     }
 
     // Put a picked command in the box, with a space after it when it takes arguments, so
-    // the next thing typed is the argument.
-    fn fill(&mut self, command: &Command) {
+    // the next thing typed is the argument. A skill picked past the start of the entry takes
+    // the place of what was typed of it, and always gets the space: the sentence goes on.
+    fn fill(&mut self, command: &Command, start: usize) {
+        if start > 0 {
+            self.replace_token(start, &format!("/{} ", command.name));
+            return;
+        }
         let space = if command.args == Args::None { "" } else { " " };
         self.lines = vec![format!("/{}{}", command.name, space)];
         self.row = 0;
@@ -107,24 +218,37 @@ impl Editor {
 
     // The keys the list takes while it is open. `None` lets the key through to the editor.
     fn suggestion_key(&mut self, key: &KeyEvent) -> Option<Option<Input>> {
-        let suggestions = self.suggestions();
-        if suggestions.is_empty() {
+        let (start, token, picks) = self.picks();
+        if picks.is_empty() {
             return None;
         }
-        let count = suggestions.len();
+        let count = picks.len();
         let picked = self.picked.min(count - 1);
-        let command = self.commands[suggestions[picked].index].clone();
+        let pick = picks[picked].clone();
         let modified = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Up => self.picked = (picked + count - 1) % count,
             KeyCode::Down => self.picked = (picked + 1) % count,
-            KeyCode::Tab => self.fill(&command),
+            KeyCode::Tab => match pick {
+                Pick::Command(suggestion) => {
+                    let command = self.commands[suggestion.index].clone();
+                    self.fill(&command, start);
+                }
+                Pick::Path(path) => self.fill_path(&path, start),
+            },
             KeyCode::Esc => self.dismissed = Some(self.lines[0].clone()),
             // A command that cannot run bare goes into the box to be finished; any other
-            // runs, as though its whole name had been typed.
+            // runs, as though its whole name had been typed. A skill past the start of the
+            // entry is filled in, and the entry sent once it is typed in full. A path is only
+            // completed by Tab: Enter sends the entry as it stands.
             KeyCode::Enter if !modified => {
-                if command.args == Args::Required {
-                    self.fill(&command);
+                let Pick::Command(suggestion) = pick else { return None };
+                let command = self.commands[suggestion.index].clone();
+                if start > 0 && token == format!("/{}", command.name) {
+                    return None;
+                }
+                if command.args == Args::Required || start > 0 {
+                    self.fill(&command, start);
                 } else {
                     let text = format!("/{}", command.name);
                     self.remember(&text);
@@ -139,32 +263,47 @@ impl Editor {
 
     // The list, one row per suggestion, topmost first. Empty while it is closed.
     pub(crate) fn suggestion_rows(&self, width: usize) -> Vec<String> {
-        let suggestions = self.suggestions();
+        let (_, _, picks) = self.picks();
         let room = width.saturating_sub(1);
-        if suggestions.is_empty() || room == 0 {
+        if picks.is_empty() || room == 0 {
             return Vec::new();
         }
-        let picked = self.picked.min(suggestions.len() - 1);
+        let picked = self.picked.min(picks.len() - 1);
         let first = (picked + 1).saturating_sub(SUGGESTION_ROWS);
 
         // Wide enough for every name in the list, not only the ones in view, so the
         // descriptions do not shift sideways as it scrolls.
-        let column = suggestions
+        let column = picks
             .iter()
-            .map(|suggestion| self.commands[suggestion.index].name.chars().count() + 1)
+            .filter_map(|pick| match pick {
+                Pick::Command(suggestion) => Some(self.commands[suggestion.index].name.chars().count() + 1),
+                Pick::Path(_) => None,
+            })
             .max()
             .unwrap_or(0)
             .min(SUGGESTION_NAME_COLUMNS);
 
-        suggestions
+        picks
             .iter()
             .enumerate()
             .skip(first)
             .take(SUGGESTION_ROWS)
-            .map(|(position, suggestion)| {
-                let command = &self.commands[suggestion.index];
+            .map(|(position, pick)| {
                 let is_picked = position == picked;
                 let marker = if is_picked { SUGGESTION_MARKER } else { "  " };
+                // A path has no description and nothing to highlight.
+                let suggestion = match pick {
+                    Pick::Command(suggestion) => suggestion,
+                    Pick::Path(path) => {
+                        let path = fit(&format!("@{}", path), room.saturating_sub(marker.chars().count()));
+                        return if is_picked {
+                            format!("{}{}{}{}", SetForegroundColor(SUGGESTION_PICKED), marker, path, ResetColor)
+                        } else {
+                            format!("{}{}", marker, path)
+                        };
+                    }
+                };
+                let command = &self.commands[suggestion.index];
                 let name = fit(&format!("/{}", command.name), column);
                 let pad = column.saturating_sub(name.chars().count());
                 let about_room = room.saturating_sub(marker.chars().count() + column + 2);

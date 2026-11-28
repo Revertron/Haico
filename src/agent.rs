@@ -884,6 +884,24 @@ async fn attach_mentions(agent: &mut Agent, input: &str, tx: &EventSink) -> Valu
     for mention in mentions {
         let shown = display_path(&mention.path);
 
+        // A directory is listed, not opened: its names go to the model so it knows what is
+        // there, and the workspace is left as it was — a mention widens it to one file at
+        // most, and `@~/.ssh` must not hand over the keys inside. `/add` is for opening one.
+        if mention.path.is_dir() {
+            let Some((listing, entries)) = directory_listing(&mention.path) else {
+                let reason = "the directory could not be read".to_string();
+                let _ = tx.send(Notice::FileNotAttached { path: shown, reason }.into());
+                continue;
+            };
+            let outside = !agent.workspace.may_read(&mention.path);
+            let _ = tx.send(Notice::DirectoryListed { path: shown.clone(), entries, outside }.into());
+            blocks.push_str(&format!(
+                "Listing of {}, referenced as {} in the message below:\n{}\n\n",
+                shown, mention.written, listing
+            ));
+            continue;
+        }
+
         // Sniffed from the bytes, so a JPEG that someone renamed to .png is
         // still sent as a JPEG. See `mention::image_type`.
         if crate::mention::image_type_of(&mention.path).is_some() {
@@ -980,6 +998,31 @@ async fn attach_mentions(agent: &mut Agent, input: &str, tx: &EventSink) -> Valu
     let mut parts = images;
     parts.push(json!({"type": "text", "text": text}));
     json!(parts)
+}
+
+// A directory's entries, one per line, directories first and marked with a slash, and how
+// many there are. Capped, since a mention of `node_modules` would otherwise send thousands
+// of names nobody asked for. `None` when it cannot be read.
+fn directory_listing(dir: &Path) -> Option<(String, usize)> {
+    const MAX_ENTRIES: usize = 200;
+    let entries = crate::util::directory_entries(dir)?;
+    let mut lines: Vec<String> = entries
+        .iter()
+        .take(MAX_ENTRIES)
+        .map(|(is_dir, name)| {
+            // Control characters replaced: a name with a newline in it would add a line to the
+            // message that is not an entry.
+            let name: String = name.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+            if *is_dir { format!("{}/", name) } else { name }
+        })
+        .collect();
+    if entries.len() > MAX_ENTRIES {
+        lines.push(format!("… and {} more", entries.len() - MAX_ENTRIES));
+    }
+    if lines.is_empty() {
+        lines.push("(empty)".to_string());
+    }
+    Some((lines.join("\n"), entries.len()))
 }
 
 /// Say something to the model in the user's voice, from haico rather than from
@@ -2649,7 +2692,9 @@ async fn after_round(agent: &mut Agent, tx: &EventSink, link: &TurnLink, guard: 
     // the other would be the harder thing to explain.
     for text in link.take_queued() {
         let _ = tx.send(Notice::QueuedSent(text.clone()).into());
-        let content = attach_mentions(agent, &text, tx).await;
+        // Its skills as well, as at the prompt (`repl::with_inline_skills`).
+        let sent = skills::expand_inline(&skills::roots_for_cwd(), &text).unwrap_or_else(|| text.clone());
+        let content = attach_mentions(agent, &sent, tx).await;
         agent.messages.push(json!({"role": "user", "content": content}));
     }
     // Timers that came due while this round ran join at the same boundary and for the same
@@ -4117,6 +4162,30 @@ mod turn_tests {
         assert!(text.contains("why is this button grey?"));
         assert!(text.contains("[an image]"), "the image left no mark: {text}");
         assert!(!text.contains("AAAA"), "the base64 reached the summarizer: {text}");
+    }
+
+    /// A mentioned directory goes to the model as its listing, and stays out of reach:
+    /// naming it is not consent to read what is in it.
+    #[tokio::test]
+    async fn a_mentioned_directory_is_listed_and_not_opened() {
+        let _capture = out::capture_guard();
+        const ANSWER: &str = r#"{"choices":[{"message":{"role":"assistant","content":"seen"}}]}"#;
+
+        let dir = testutil::TempDir::new("mention-directory");
+        std::fs::write(dir.join("inside.txt"), "secret").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+
+        let (agent, _) = run_one(&[ANSWER], &format!("look at @{}", dir.path().display())).await;
+
+        let sent = agent
+            .messages
+            .iter()
+            .find(|m| m["role"] == "user")
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default();
+        assert!(sent.contains("sub/") && sent.contains("inside.txt"), "no listing in: {sent}");
+        assert!(!sent.contains("secret"), "the directory's files were read: {sent}");
+        assert!(!agent.workspace.may_read(&dir.join("inside.txt")), "the mention opened the directory");
     }
 
     /// A mentioned file outside every root comes into reach, and only that file

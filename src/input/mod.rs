@@ -979,6 +979,136 @@ mod tests {
         assert_eq!(editor.history(), ["/compact".to_string()]);
     }
 
+    fn with_dir(dir: &std::path::Path) -> Editor {
+        let mut editor = with_commands(Vec::new());
+        editor.set_dir(Some(dir.to_path_buf()));
+        editor
+    }
+
+    // The paths the list offers once `typed` is in the box, without the marker.
+    fn offered(dir: &std::path::Path, typed: &str) -> Vec<String> {
+        let mut editor = with_dir(dir);
+        type_text(&mut editor, typed);
+        listed(&editor)
+            .iter()
+            .map(|row| row.chars().skip(2).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    fn project() -> crate::testutil::TempDir {
+        let dir = crate::testutil::TempDir::new("complete-path");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src").join("main.rs"), "").unwrap();
+        fs::write(dir.join("Readme.md"), "").unwrap();
+        fs::write(dir.join(".hidden"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_at_sign_offers_the_paths_its_text_leads_to() {
+        let dir = project();
+        let base = dir.path();
+        assert_eq!(offered(base, "see @"), ["@src/", "@Readme.md"]);
+        assert_eq!(offered(base, "see @r"), ["@Readme.md"]);
+        assert_eq!(offered(base, "see @."), ["@.hidden"]);
+        assert_eq!(offered(base, "see @src/"), ["@src/main.rs"]);
+        assert_eq!(offered(&base.join("src"), "see @../R"), ["@../Readme.md"]);
+        assert!(offered(base, "see @nope/such/").is_empty());
+        // A backslash separates only where it is a separator.
+        #[cfg(windows)]
+        assert_eq!(offered(base, "see @src\\m"), ["@src\\main.rs"]);
+        // The dialogs' editors are given no directory, and offer no paths.
+        let mut dialog = with_commands(Vec::new());
+        type_text(&mut dialog, "see @");
+        assert!(listed(&dialog).is_empty());
+    }
+
+    #[test]
+    fn tab_walks_into_a_directory_and_enter_sends_the_path_as_typed() {
+        let dir = project();
+        let mut editor = with_dir(dir.path());
+        type_text(&mut editor, "see @sr");
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, ["see @src/".to_string()]);
+        assert_eq!(listed(&editor).len(), 1);
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("see @src/"));
+
+        type_text(&mut editor, "see @readme");
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("see @readme"));
+    }
+
+    #[test]
+    fn an_entry_of_several_lines_opens_no_list() {
+        let dir = project();
+        let mut editor = with_dir(dir.path());
+        type_text(&mut editor, "first");
+        editor.key(press(KeyCode::Enter, KeyModifiers::SHIFT));
+        type_text(&mut editor, "see @sr");
+        assert!(listed(&editor).is_empty());
+        editor.key(press(KeyCode::Up, KeyModifiers::NONE));
+        type_text(&mut editor, "!");
+        assert_eq!(editor.lines, ["first!".to_string(), "see @sr".to_string()]);
+    }
+
+    fn with_review_skill() -> Editor {
+        let mut editor = Editor::new(Vec::new());
+        let mut commands = commands::available(&[]);
+        commands.push(Command { name: "review".into(), aliases: &[], args: Args::Optional, about: "x".into() });
+        editor.set_commands(commands);
+        editor
+    }
+
+    #[test]
+    fn a_slash_mid_line_offers_skills_only_and_enter_fills_it() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "fix it /re");
+        let rows = listed(&editor);
+        assert!(rows.iter().any(|r| r.contains("/review")), "{:?}", rows);
+        assert!(!rows.iter().any(|r| r.contains("/reset") || r.contains("/clear")), "{:?}", rows);
+        assert_eq!(submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE))), None);
+        assert_eq!(editor.lines, vec!["fix it /review ".to_string()]);
+    }
+
+    #[test]
+    fn enter_on_a_skill_typed_in_full_mid_line_sends_the_entry() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "please /review");
+        assert!(!listed(&editor).is_empty());
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("please /review"));
+    }
+
+    #[test]
+    fn a_slash_that_cannot_start_a_skill_leaves_enter_alone() {
+        for typed in ["/cd /", "see /", "/add /vie", "files under /vie", "/review fix /rev", " /cd /rev"] {
+            let mut editor = with_review_skill();
+            type_text(&mut editor, typed);
+            let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+            assert_eq!(sent.as_deref(), Some(typed));
+        }
+    }
+
+    #[test]
+    fn a_slash_mid_line_keeps_cyrillic_before_it() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "проверь /rev");
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, vec!["проверь /review ".to_string()]);
+    }
+
+    #[test]
+    fn a_skill_filled_in_before_more_text_gets_no_second_space() {
+        let mut editor = with_review_skill();
+        type_text(&mut editor, "fix /re it");
+        for _ in 0..3 {
+            editor.key(press(KeyCode::Left, KeyModifiers::NONE));
+        }
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, vec!["fix /review it".to_string()]);
+    }
+
     #[test]
     fn a_command_that_needs_an_argument_is_put_in_the_box_instead() {
         let mut editor = with_commands(Vec::new());
@@ -990,6 +1120,19 @@ mod tests {
         type_text(&mut editor, "src");
         let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
         assert_eq!(sent.as_deref(), Some("/add src"));
+    }
+
+    #[test]
+    fn a_command_with_more_typed_after_it_is_sent_as_typed() {
+        let mut editor = with_commands(Vec::new());
+        type_text(&mut editor, "/clear hello");
+        editor.key(press(KeyCode::Home, KeyModifiers::NONE));
+        for _ in 0..6 {
+            editor.key(press(KeyCode::Right, KeyModifiers::NONE));
+        }
+        assert!(listed(&editor).is_empty());
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("/clear hello"));
     }
 
     #[test]
@@ -1011,6 +1154,23 @@ mod tests {
         // /resume takes nothing after it, so it goes in without a space.
         editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(editor.lines, ["/resume".to_string()]);
+    }
+
+    #[test]
+    fn the_list_stays_open_with_the_caret_inside_the_command() {
+        let mut editor = with_commands(Vec::new());
+        type_text(&mut editor, "/compa");
+        editor.key(press(KeyCode::Left, KeyModifiers::NONE));
+        editor.key(press(KeyCode::Left, KeyModifiers::NONE));
+        assert!(listed(&editor)[0].starts_with("› /compact"), "{:?}", listed(&editor));
+        let sent = submitted(editor.key(press(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent.as_deref(), Some("/compact"));
+
+        type_text(&mut editor, "/compa");
+        editor.key(press(KeyCode::Home, KeyModifiers::NONE));
+        editor.key(press(KeyCode::Right, KeyModifiers::NONE));
+        editor.key(press(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(editor.lines, ["/compact".to_string()]);
     }
 
     #[test]

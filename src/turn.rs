@@ -331,6 +331,10 @@ pub(crate) enum Notice {
     /// …and one that could not be read, so the message carries the name alone.
     /// Worth saying: silence here looks exactly like a file that was attached.
     FileNotAttached { path: String, reason: String },
+    /// A directory the message named with `@`: its listing went to the model, and the
+    /// workspace was left as it was. `outside` marks one beyond the workspace, whose names
+    /// went all the same.
+    DirectoryListed { path: String, entries: usize, outside: bool },
     /// Text typed while the model was working, now joining the conversation.
     QueuedSent(String),
     /// Timers the model set came due and their prompts were sent to it — mid-turn at a

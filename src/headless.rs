@@ -185,9 +185,12 @@ fn print_mcp_notices(agent: &Agent) {
 
 /// The task as the model first sees it. A task that names a skill (`/release 1.2`)
 /// expands into that skill's instructions, exactly as typing it at the prompt does,
-/// so a scheduled run can be a one-word command.
+/// so a scheduled run can be a one-word command. One named later in the task is added to
+/// it, as at the prompt too.
 fn first_message(cwd: &Path, task: &str) -> String {
-    let task = skills::expand_command(&skills::roots(cwd), task.trim())
+    let roots = skills::roots(cwd);
+    let task = skills::expand_command(&roots, task.trim())
+        .or_else(|| skills::expand_inline(&roots, task.trim()))
         .unwrap_or_else(|| task.trim().to_string());
     format!("{}\n\n({})", task, UNATTENDED_NOTE)
 }

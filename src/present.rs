@@ -463,6 +463,13 @@ impl Presenter {
             Notice::FileNotAttached { path, reason } => {
                 outln!("  ⊘ {} was not attached: {}", path, reason)
             }
+            Notice::DirectoryListed { path, entries, outside } => outln!(
+                "  ⊕ {} ({} entr{}){}",
+                path,
+                entries,
+                if entries == 1 { "y" } else { "ies" },
+                if outside { " — outside the workspace" } else { "" }
+            ),
             // Two lines, because both halves are news: what happened to the
             // conversation, and what the server said that prompted it. The
             // second is folded — it is a server error, wanted only if the
@@ -881,6 +888,15 @@ mod presenter_tests {
             presenter.show(event);
         }
         out::take_capture()
+    }
+
+    #[test]
+    fn a_listed_directory_is_counted_in_entries() {
+        let listed = |entries, outside| {
+            shown(vec![AgentEvent::Notice(Notice::DirectoryListed { path: "src".into(), entries, outside })])
+        };
+        assert_eq!(listed(12, false), "  ⊕ src (12 entries)\n");
+        assert_eq!(listed(1, true), "  ⊕ src (1 entry) — outside the workspace\n");
     }
 
     #[test]

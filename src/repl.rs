@@ -674,6 +674,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
     io.editor.set_commands(commands::for_cwd());
     // Before the first prompt too: a session-start hook's turn can be typed into.
     io.editor.set_image_dir(agent.workspace.scratch().map(Path::to_path_buf));
+    io.editor.set_dir(Some(cwd.clone()));
 
     if let Next::Run(job) = session_start_job(&agent, if resume_requested { "resume" } else { "startup" }) {
         drive(&mut agent, &mut io, job).await;
@@ -713,6 +714,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
                     let waiting_for_update = notice.is_none();
                     let mcp_news = agent.server.mcp.changed();
                     io.editor.set_image_dir(agent.workspace.scratch().map(Path::to_path_buf));
+                    io.editor.set_dir(Some(cwd.clone()));
                     let news = async move {
                         tokio::select! {
                             _ = mcp_news => {}
@@ -904,16 +906,31 @@ fn command_for(name: &str) -> Option<Cmd> {
     })
 }
 
+/// The path `/add` or `/cd` was given, without the `@` it has when it was picked from the
+/// path suggestions: no directory is really called `@../dir/`. One that names no directory
+/// without it is passed on as typed.
+fn path_argument(rest: &str) -> &str {
+    match rest.strip_prefix('@') {
+        Some(path) if absolute_path(&crate::workspace::expand_home(path)).is_dir() => path,
+        _ => rest,
+    }
+}
+
 /// Whether `/name` reads as an attempt at a command rather than the start of a path:
 /// `/etc/hosts` and `/.config` are not, `/hepl` is.
 fn is_command_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
+/// The message, with the instructions of any skill named mid-line appended.
+fn with_inline_skills(input: &str) -> String {
+    skills::expand_inline(&skills::roots_for_cwd(), input).unwrap_or_else(|| input.to_string())
+}
+
 /// One line typed at the prompt: a built-in, a skill, or a message for the model.
 async fn slash_command(agent: &mut Agent, io: &mut TerminalIo, cwd: &mut PathBuf, input: &str) -> Next {
     let Some(command) = input.strip_prefix('/') else {
-        return Next::Run(Job::turn(input));
+        return Next::Run(Job::turn(with_inline_skills(input)));
     };
     let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
     let rest = rest.trim();
@@ -945,9 +962,9 @@ async fn slash_command(agent: &mut Agent, io: &mut TerminalIo, cwd: &mut PathBuf
         Cmd::Auto => show_mode(agent, Some(Mode::Auto)),
         Cmd::Normal => show_mode(agent, Some(Mode::Normal)),
         Cmd::Mode => show_mode(agent, None),
-        Cmd::Add => add_to_workspace(agent, rest),
+        Cmd::Add => add_to_workspace(agent, path_argument(rest)),
         Cmd::Workspace => show_workspace(agent),
-        Cmd::Cd => change_directory(agent, io, cwd, rest).await,
+        Cmd::Cd => change_directory(agent, io, cwd, path_argument(rest)).await,
         Cmd::Init => return init(agent, cwd),
         Cmd::Tools => list_tools(agent),
         Cmd::Mcp => mcp_command(agent, io, cwd, rest).await,
@@ -1017,8 +1034,11 @@ fn print_repl_help() {
     outln!();
     outln!("In a message:  write @path to send the file with it — relative or absolute,");
     outln!("               and a file outside the workspace comes into reach with it.");
+    outln!("               @dir sends the directory's listing; Tab completes the path.");
     outln!("               A PNG, JPEG, GIF or WEBP goes as a picture, for a model that");
     outln!("               can see one; a model that cannot will say so.");
+    outln!("               /skill later in a message adds that skill's instructions,");
+    outln!("               unless the message starts with a /command.");
     outln!("At the prompt: up/down for history, Shift+Enter for another line,");
     outln!("               Ctrl+V or Shift+Insert to paste, Alt+V to paste a picture");
     outln!("               (it stands in the line as [Image-0001] until it is sent),");
@@ -1779,6 +1799,15 @@ mod tests {
         assert!(!is_command_name("etc/hosts"));
         assert!(!is_command_name(".config"));
         assert!(!is_command_name("C:\\temp"));
+    }
+
+    #[test]
+    fn a_path_argument_loses_the_at_sign_only_when_the_directory_exists() {
+        let dir = crate::testutil::TempDir::new("at-argument");
+        let shown = dir.path().display().to_string();
+        assert_eq!(path_argument(&format!("@{}", shown)), shown);
+        assert_eq!(path_argument(&shown), shown);
+        assert_eq!(path_argument("@nothing-here"), "@nothing-here");
     }
 
     #[test]

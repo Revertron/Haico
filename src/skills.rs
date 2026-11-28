@@ -185,6 +185,34 @@ pub(crate) fn expand_command(roots: &[PathBuf], input: &str) -> Option<String> {
     Some(invocation(&skill, &body, if args.is_empty() { None } else { Some(args) }))
 }
 
+/// A message that names skills after its first word (`look at this /review`): the message as
+/// typed, then each named skill's instructions once. `None` when no word is a skill's exact
+/// name, and for an entry that starts with `/`: a command takes no skills, and a skill there
+/// is `expand_command`'s.
+pub(crate) fn expand_inline(roots: &[PathBuf], input: &str) -> Option<String> {
+    if input.starts_with('/') || !input.split_whitespace().skip(1).any(|word| word.starts_with('/')) {
+        return None;
+    }
+    let skills = discover(roots);
+    let mut named: Vec<&Skill> = Vec::new();
+    for word in input.split_whitespace().skip(1) {
+        let Some(name) = word.strip_prefix('/') else { continue };
+        if crate::commands::built_in_named(name).is_some() {
+            continue;
+        }
+        let Some(skill) = skills.iter().find(|s| s.name == name) else { continue };
+        if !named.iter().any(|s| s.name == skill.name) {
+            named.push(skill);
+        }
+    }
+    // One that cannot be read is left out, not the others with it.
+    let bodies: Vec<String> = named.iter().filter_map(|skill| Some(invocation(skill, &body(skill)?, None))).collect();
+    if bodies.is_empty() {
+        return None;
+    }
+    Some(format!("{}\n\n{}", input, bodies.join("\n\n")))
+}
+
 /// The skill as the model receives it, whether it asked for it or the user typed it.
 pub(crate) fn invocation(skill: &Skill, body: &str, args: Option<&str>) -> String {
     let mut out = format!(
@@ -369,5 +397,19 @@ mod tests {
         // Exact names only, and nothing that is not a command.
         assert!(expand_command(&roots, "/rev").is_none());
         assert!(expand_command(&roots, "review").is_none());
+    }
+
+    #[test]
+    fn a_skill_named_mid_message_is_appended_once() {
+        let dir = TempDir::new("skills-inline");
+        write_skill(dir.path(), "review", "---\ndescription: d\n---\nCheck the diff.");
+        let roots = [dir.path().to_path_buf()];
+
+        let expanded = expand_inline(&roots, "look at this /review and /review again").unwrap();
+        assert!(expanded.starts_with("look at this /review and /review again\n\n"), "{}", expanded);
+        assert_eq!(expanded.matches("# Skill: review").count(), 1, "{}", expanded);
+        assert!(expand_inline(&roots, "see src/review and /rev").is_none());
+        assert!(expand_inline(&roots, "/review at the start").is_none());
+        assert!(expand_inline(&roots, "/cd somewhere /review").is_none());
     }
 }

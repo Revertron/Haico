@@ -1007,6 +1007,14 @@ fn describe(notice: Notice) -> (String, Tone) {
         Notice::FileNotAttached { path, reason } => {
             (format!("could not attach {path}: {reason}"), Tone::Warning)
         }
+        Notice::DirectoryListed { path, entries, outside } => {
+            let line = format!("listed {path} ({entries} {})", if entries == 1 { "entry" } else { "entries" });
+            if outside {
+                (format!("{line} — outside the workspace"), Tone::Warning)
+            } else {
+                (line, Tone::Muted)
+            }
+        }
         Notice::ImagesStripped(detail) => (
             format!(
                 "the request was refused with an image in it — images removed and sent \
@@ -2497,6 +2505,8 @@ mod tests {
             Notice::ImageAttached { path: "p".into(), bytes: 2048, outside: false },
             Notice::ImageAttached { path: "p".into(), bytes: 2048, outside: true },
             Notice::FileNotAttached { path: "p".into(), reason: "r".into() },
+            Notice::DirectoryListed { path: "d".into(), entries: 12, outside: false },
+            Notice::DirectoryListed { path: "d".into(), entries: 1, outside: true },
             Notice::ImagesStripped("400 bad request".into()),
             Notice::QueuedSent("q".into()),
             Notice::TimersFired(vec![crate::timers::Fired {

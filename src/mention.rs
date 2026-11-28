@@ -11,10 +11,11 @@
 //! are `agent::attach_mentions`, which is where the tool server and the
 //! workspace are.
 //!
-//! **A mention is only a mention if it names a file that exists.** Everything
-//! else — an email address, a Rust attribute someone pasted, a bare `@` — is
-//! left in the text untouched. That is the whole defense against false
-//! positives, and it is why resolution happens here rather than after parsing:
+//! **A mention is only a mention if it names a file or directory that
+//! exists.** Everything else — an email address, a Rust attribute someone
+//! pasted, a bare `@` — is left in the text untouched. That is the whole
+//! defense against false positives, and it is why resolution happens here
+//! rather than after parsing:
 //! deciding where the token ends needs the filesystem too (see `TRAILING`).
 
 use crate::util::absolute_path;
@@ -175,14 +176,19 @@ pub(crate) fn find(text: &str) -> Vec<Mention> {
     found
 }
 
-/// The longest prefix of `token` that names an existing file, with the text that
-/// prefix was written as.
+/// The longest prefix of `token` that names an existing file or directory,
+/// with the text that prefix was written as.
 fn resolve(token: &str) -> Option<(String, PathBuf)> {
     let mut candidate = token;
     loop {
         if !candidate.is_empty() {
             let resolved = absolute_path(&expand_home(candidate));
-            if resolved.is_file() {
+            // A regular file or a directory, not merely something that exists: `@/dev/zero`, a
+            // FIFO or Windows' `nul` would be read without end. Not `.`, `..`, `~` or a root
+            // on their own, which a sentence says in passing far more often than it asks
+            // for a listing.
+            let bare = matches!(candidate.trim_end_matches(['/', '\\']), "" | "." | ".." | "~");
+            if resolved.is_file() || (resolved.is_dir() && !bare && resolved.parent().is_some()) {
                 return Some((candidate.to_string(), resolved));
             }
         }
@@ -252,12 +258,12 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_is_not_a_file() {
-        // Only files are attached, so a directory mention is left as text and the
-        // model can list it itself if it wants to.
+    fn a_directory_is_mentioned_too() {
+        // Its listing is attached, not its contents: see `agent::attach_mentions`.
         let dir = TempDir::new("mention-dir");
         let text = format!("look in @{}", dir.path().display());
-        assert!(find(&text).is_empty());
+        assert_eq!(find(&text).len(), 1);
+        assert!(find("a remark @. @.. @~ @/ in passing").is_empty());
     }
 
     #[test]
