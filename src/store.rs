@@ -120,16 +120,16 @@ impl Config {
     }
 }
 
-/// Where the window was when it was last closed: its spot when neither maximized nor
-/// minimized, and whether it was maximized. Kept in its own `window.toml` because the shell
-/// writes it, while `config.toml` belongs to the controller.
+/// Where the window was when it was last closed: its spot when not maximized, and whether it
+/// was maximized. Kept in its own `window.toml` because the view writes it, while
+/// `config.toml` belongs to the controller.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Placement {
-    /// The outer top-left corner, in physical pixels on the virtual screen.
+    /// The top-left corner on the virtual screen, in GPUI's logical pixels. The Servo build
+    /// saved physical pixels; a spot read from it that lands off every screen is replaced.
     pub x: i32,
     pub y: i32,
-    /// The inner size in logical pixels, so the page keeps its layout on a monitor with
-    /// another scale.
+    /// The size in logical pixels, so the layout holds on a monitor with another scale.
     pub width: f64,
     pub height: f64,
     pub maximized: bool,

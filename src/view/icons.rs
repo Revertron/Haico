@@ -1,0 +1,72 @@
+//! Haico's icons: Material Design Icons (outline variants) from ui/icons, embedded and drawn
+//! as SVGs tinted with the text color. gpui-kit's own icons are served alongside them.
+
+use gpui_kit::component::IconNamed;
+use gpui_kit::{AssetSource, SharedString};
+use std::borrow::Cow;
+
+macro_rules! mdi {
+    ($($variant:ident => $file:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Mdi { $($variant),* }
+
+        impl IconNamed for Mdi {
+            fn path(self) -> SharedString {
+                match self { $(Mdi::$variant => concat!("mdi/", $file, ".svg")),* }.into()
+            }
+        }
+
+        fn embedded(path: &str) -> Option<&'static [u8]> {
+            match path {
+                $(concat!("mdi/", $file, ".svg") => Some(include_bytes!(concat!("../../ui/icons/", $file, ".svg"))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+mdi! {
+    AccountCog => "account-cog-outline",
+    Alert => "alert-circle-outline",
+    ArrowUp => "arrow-up",
+    Chat => "chat-outline",
+    ChevronDown => "chevron-down",
+    ChevronRight => "chevron-right",
+    Close => "close",
+    Cog => "cog-outline",
+    Copy => "content-copy",
+    Creation => "creation-outline",
+    DockLeft => "dock-left",
+    Dots => "dots-horizontal",
+    Export => "export-variant",
+    FileDocument => "file-document-outline",
+    Lightbulb => "lightbulb-outline",
+    Magnify => "magnify",
+    Paperclip => "paperclip",
+    Pencil => "pencil-outline",
+    Plus => "plus",
+    Refresh => "refresh",
+    Server => "server-outline",
+    SquareEdit => "square-edit-outline",
+    Stop => "stop",
+    TextBoxSearch => "text-box-search-outline",
+    ThemeLightDark => "theme-light-dark",
+    Trash => "trash-can-outline",
+    Web => "web",
+}
+
+/// Haico's icons first, then gpui-kit's (its widgets draw Lucide icons).
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        match embedded(path) {
+            Some(bytes) => Ok(Some(Cow::Borrowed(bytes))),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}

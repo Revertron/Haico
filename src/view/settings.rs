@@ -1,0 +1,554 @@
+//! The settings dialog. It edits a copy of the config; nothing reaches the controller until
+//! Save.
+
+use super::{HaicoView, Mdi, Palette, icon, palette};
+use crate::controller::ChatOptions;
+use crate::store::{Config, Expert, Server, ServerKind};
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _, h_flex,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Servers,
+    Experts,
+    Web,
+    General,
+}
+
+const TABS: [(Tab, &str, Mdi); 4] = [
+    (Tab::Servers, "Servers", Mdi::Server),
+    (Tab::Experts, "Experts", Mdi::AccountCog),
+    (Tab::Web, "Web", Mdi::Web),
+    (Tab::General, "General", Mdi::Cog),
+];
+
+/// The largest image to attach when the field is left empty or unreadable, in MB.
+const DEFAULT_IMAGE_MB: u64 = 20;
+
+enum Probe {
+    Idle,
+    Testing,
+    Done(Result<usize, String>),
+}
+
+/// The text fields of the dialog. They are made once; picking another server or expert loads
+/// its values into them.
+struct Fields {
+    server_name: Entity<InputState>,
+    server_url: Entity<InputState>,
+    server_token: Entity<InputState>,
+    expert_name: Entity<InputState>,
+    expert_prompt: Entity<TextareaState>,
+    temperature: Entity<InputState>,
+    top_p: Entity<InputState>,
+    max_tokens: Entity<InputState>,
+    searxng_url: Entity<InputState>,
+    tinyfish_key: Entity<InputState>,
+    image_mb: Entity<InputState>,
+}
+
+pub struct Settings {
+    draft: Config,
+    tab: Tab,
+    server: usize,
+    expert: usize,
+    probe: Probe,
+    fields: Fields,
+    app: WeakEntity<HaicoView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Settings {
+    pub fn new(
+        config: Config,
+        opts: &ChatOptions,
+        tab: Tab,
+        app: WeakEntity<HaicoView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let fields = Fields {
+            server_name: input("", window, cx),
+            server_url: input("http://localhost:1234", window, cx),
+            server_token: cx.new(|cx| InputState::new(window, cx).placeholder("None").masked(true)),
+            expert_name: input("", window, cx),
+            expert_prompt: cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder("You are a helpful assistant.").auto_grow(6, 12)
+            }),
+            temperature: input("Server default", window, cx),
+            top_p: input("Server default", window, cx),
+            max_tokens: input("Server default", window, cx),
+            searxng_url: input("https://searx.example.org", window, cx),
+            tinyfish_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
+        };
+
+        // Each field writes into the draft as it is typed in.
+        let mut subscriptions = Vec::new();
+        let mut watch = |state: &Entity<InputState>, write: fn(&mut Settings, String)| {
+            subscriptions.push(cx.subscribe(state, move |this: &mut Settings, state, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    let value = state.read(cx).value().to_string();
+                    write(this, value);
+                    cx.notify();
+                }
+            }));
+        };
+        watch(&fields.server_name, |s, v| s.with_server(|x| x.name = v));
+        watch(&fields.server_url, |s, v| s.with_server(|x| x.url = v));
+        watch(&fields.server_token, |s, v| s.with_server(|x| x.token = v));
+        watch(&fields.expert_name, |s, v| s.with_expert(|x| x.name = v));
+        watch(&fields.temperature, |s, v| s.with_expert(|x| x.temperature = v.trim().parse().ok()));
+        watch(&fields.top_p, |s, v| s.with_expert(|x| x.top_p = v.trim().parse().ok()));
+        watch(&fields.max_tokens, |s, v| s.with_expert(|x| x.max_tokens = v.trim().parse().ok()));
+        watch(&fields.searxng_url, |s, v| s.draft.search.searxng_url = v);
+        watch(&fields.tinyfish_key, |s, v| s.draft.search.tinyfish_key = v);
+        watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
+        subscriptions.push(cx.subscribe(&fields.expert_prompt, |this: &mut Settings, state, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                let value = state.read(cx).value().to_string();
+                this.with_expert(|x| x.system_prompt = value);
+            }
+        }));
+
+        let server = config.servers.iter().position(|s| s.name == opts.server).unwrap_or(0);
+        let expert = config.experts.iter().position(|x| x.name == opts.expert).unwrap_or(0);
+        let mut settings = Settings {
+            draft: config,
+            tab,
+            server,
+            expert,
+            probe: Probe::Idle,
+            fields,
+            app,
+            _subscriptions: subscriptions,
+        };
+        settings.load_fields(window, cx);
+        settings
+    }
+
+    fn with_server(&mut self, edit: impl FnOnce(&mut Server)) {
+        if let Some(server) = self.draft.servers.get_mut(self.server) {
+            edit(server);
+        }
+    }
+
+    fn with_expert(&mut self, edit: impl FnOnce(&mut Expert)) {
+        if let Some(expert) = self.draft.experts.get_mut(self.expert) {
+            edit(expert);
+        }
+    }
+
+    /// Puts the selected server's and expert's values, and the rest, into the fields.
+    fn load_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = &self.fields;
+        let server = self.draft.servers.get(self.server).cloned();
+        let expert = self.draft.experts.get(self.expert).cloned();
+        let set = |state: &Entity<InputState>, value: String, window: &mut Window, cx: &mut Context<Self>| {
+            state.update(cx, |s, cx| s.set_value(value, window, cx));
+        };
+        let number = |n: Option<String>| n.unwrap_or_default();
+        set(&f.server_name, server.as_ref().map(|s| s.name.clone()).unwrap_or_default(), window, cx);
+        set(&f.server_url, server.as_ref().map(|s| s.url.clone()).unwrap_or_default(), window, cx);
+        set(&f.server_token, server.as_ref().map(|s| s.token.clone()).unwrap_or_default(), window, cx);
+        set(&f.expert_name, expert.as_ref().map(|x| x.name.clone()).unwrap_or_default(), window, cx);
+        let prompt = expert.as_ref().map(|x| x.system_prompt.clone()).unwrap_or_default();
+        f.expert_prompt.update(cx, |s, cx| s.set_value(prompt, window, cx));
+        set(&f.temperature, number(expert.as_ref().and_then(|x| x.temperature).map(|n| n.to_string())), window, cx);
+        set(&f.top_p, number(expert.as_ref().and_then(|x| x.top_p).map(|n| n.to_string())), window, cx);
+        set(&f.max_tokens, number(expert.as_ref().and_then(|x| x.max_tokens).map(|n| n.to_string())), window, cx);
+        set(&f.searxng_url, self.draft.search.searxng_url.clone(), window, cx);
+        set(&f.tinyfish_key, self.draft.search.tinyfish_key.clone(), window, cx);
+        set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
+    }
+
+    pub fn probe_result(&mut self, result: Result<usize, String>, cx: &mut Context<Self>) {
+        self.probe = Probe::Done(result);
+        cx.notify();
+    }
+
+    /// Checks the draft and hands it to the controller; false when it can't be saved yet.
+    fn save(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let names_ok = |names: Vec<&str>| {
+            names.iter().enumerate().all(|(i, n)| !n.trim().is_empty() && !names[..i].iter().any(|m| m.trim() == n.trim()))
+        };
+        if !names_ok(self.draft.servers.iter().map(|s| s.name.as_str()).collect())
+            || !names_ok(self.draft.experts.iter().map(|x| x.name.as_str()).collect())
+        {
+            window.push_notification("Names must be filled in and unique", cx);
+            return false;
+        }
+        for s in &mut self.draft.servers {
+            s.name = s.name.trim().to_string();
+            s.url = s.url.trim().to_string();
+        }
+        for x in &mut self.draft.experts {
+            x.name = x.name.trim().to_string();
+        }
+        let config = self.draft.clone();
+        _ = self.app.update(cx, |this, _| this.save_settings(config));
+        true
+    }
+}
+
+pub fn open(settings: Entity<Settings>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let save = settings.clone();
+        dialog
+            .title("Settings")
+            .w(px(820.))
+            .child(settings.clone())
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("settings-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("settings-save").primary().label("Save").on_click(move |_, window, cx| {
+                        if save.update(cx, |s, cx| s.save(window, cx)) {
+                            window.close_dialog(cx);
+                        }
+                    })),
+            )
+    });
+}
+
+impl Render for Settings {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let tabs = div()
+            .w(px(170.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .py(px(12.))
+            .px(px(10.))
+            .border_r_1()
+            .border_color(p.border)
+            .children(TABS.iter().map(|&(tab, label, look)| {
+                nav(format!("tab-{label}"), Some((look, p.text_2)), label.to_string(), self.tab == tab, &p).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.tab = tab;
+                        cx.notify();
+                    },
+                ))
+            }));
+        let pane = match self.tab {
+            Tab::Servers => self.servers(&p, cx).into_any_element(),
+            Tab::Experts => self.experts(&p, cx).into_any_element(),
+            Tab::Web => self.web(&p, cx).into_any_element(),
+            Tab::General => self.general(&p, cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .h(px(500.))
+            .border_t_1()
+            .border_color(p.border)
+            .child(tabs)
+            .child(div().flex_1().min_w_0().flex().overflow_hidden().child(pane))
+    }
+}
+
+impl Settings {
+    fn servers(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let names: Vec<String> = self.draft.servers.iter().map(|s| s.name.clone()).collect();
+        let list = list_col(&names, self.server, "Add server", p, cx, |this, i| this.server = i, |this| {
+            this.draft.servers.push(Server {
+                name: "New server".into(),
+                url: "http://localhost:1234".into(),
+                token: String::new(),
+                kind: ServerKind::Openai,
+            });
+            this.server = this.draft.servers.len() - 1;
+        });
+        let Some(server) = self.draft.servers.get(self.server) else {
+            return div()
+                .flex()
+                .flex_1()
+                .child(list)
+                .child(form().child(note("No servers. Add one to start chatting.", p)));
+        };
+        let lmstudio = matches!(server.kind, ServerKind::Lmstudio);
+        let hint = if lmstudio {
+            "Uses LM Studio's own API for model details: loaded state, vision, reasoning, context size."
+        } else {
+            "Works with llama.cpp, Ollama, vLLM, OpenRouter, OpenAI and others."
+        };
+        let probe = match &self.probe {
+            Probe::Idle => None,
+            Probe::Testing => Some(("Testing…".to_string(), p.muted)),
+            Probe::Done(Ok(n)) => Some((format!("Connected · {n} model{}", if *n == 1 { "" } else { "s" }), p.plus)),
+            Probe::Done(Err(e)) => Some((e.clone(), p.danger)),
+        };
+        let f = &self.fields;
+        div().flex().flex_1().min_w_0().child(list).child(
+            form()
+                .child(field("Name", Input::new(&f.server_name), None, p))
+                .child(field(
+                    "Type",
+                    segmented(
+                        "kind",
+                        &[("lmstudio", "LM Studio"), ("openai", "OpenAI-compatible")],
+                        if lmstudio { "lmstudio" } else { "openai" },
+                        p,
+                        cx,
+                        |this, v| this.with_server(|s| s.kind = if v == "lmstudio" { ServerKind::Lmstudio } else { ServerKind::Openai }),
+                    ),
+                    Some(hint),
+                    p,
+                ))
+                .child(field("Base URL", Input::new(&f.server_url), Some("Without /v1; it is added for you."), p))
+                .child(field("API token", Input::new(&f.server_token).mask_toggle(), None, p))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(Button::new("test").small().label("Test connection").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(server) = this.draft.servers.get(this.server).cloned() {
+                                this.probe = Probe::Testing;
+                                _ = this.app.update(cx, |app, _| app.probe(server));
+                                cx.notify();
+                            }
+                        })))
+                        .when_some(probe, |d, (text, color)| {
+                            d.child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(color).child(text))
+                        })
+                        .child(div().flex_1())
+                        .child(Button::new("remove-server").small().label("Remove server").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                if this.server < this.draft.servers.len() {
+                                    this.draft.servers.remove(this.server);
+                                    this.server = this.server.saturating_sub(1);
+                                    this.probe = Probe::Idle;
+                                    this.load_fields(window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                ),
+        )
+    }
+
+    fn experts(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let names: Vec<String> = self.draft.experts.iter().map(|x| x.name.clone()).collect();
+        let list = list_col(&names, self.expert, "Add expert", p, cx, |this, i| this.expert = i, |this| {
+            this.draft.experts.push(Expert {
+                name: "New expert".into(),
+                system_prompt: String::new(),
+                temperature: None,
+                top_p: None,
+                max_tokens: None,
+            });
+            this.expert = this.draft.experts.len() - 1;
+        });
+        let f = &self.fields;
+        let removable = self.draft.experts.len() > 1;
+        div().flex().flex_1().min_w_0().child(list).child(
+            form()
+                .child(field("Name", Input::new(&f.expert_name), None, p))
+                .child(field("System prompt", Textarea::new(&f.expert_prompt), None, p))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(div().flex_1().child(field("Temperature", Input::new(&f.temperature), None, p)))
+                        .child(div().flex_1().child(field("Top P", Input::new(&f.top_p), None, p)))
+                        .child(div().flex_1().child(field("Max tokens", Input::new(&f.max_tokens), None, p))),
+                )
+                .child(note("Empty fields leave the setting to the server, so its own per-model settings apply.", p))
+                .when(removable, |d| {
+                    d.child(div().flex().justify_end().mt(px(10.)).child(
+                        Button::new("remove-expert").small().label("Remove expert").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                if this.expert < this.draft.experts.len() {
+                                    this.draft.experts.remove(this.expert);
+                                    this.expert = this.expert.saturating_sub(1);
+                                    this.load_fields(window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ))
+                }),
+        )
+    }
+
+    fn web(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine = self.draft.search.engine.clone();
+        let f = &self.fields;
+        form()
+            .child(field(
+                "Search engine",
+                segmented(
+                    "engine",
+                    &[("duckduckgo", "DuckDuckGo"), ("searxng", "SearxNG"), ("tinyfish", "Tinyfish")],
+                    &engine,
+                    p,
+                    cx,
+                    |this, v| this.draft.search.engine = v.to_string(),
+                ),
+                None,
+                p,
+            ))
+            .map(|d| match engine.as_str() {
+                "searxng" => d.child(field("SearxNG URL", Input::new(&f.searxng_url), None, p)),
+                "tinyfish" => d.child(field("Tinyfish API key", Input::new(&f.tinyfish_key).mask_toggle(), None, p)),
+                _ => d.child(note("No key needed, but DuckDuckGo sometimes answers automated searches with a CAPTCHA.", p)),
+            })
+    }
+
+    fn general(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.draft.theme.clone();
+        let version = self.app.upgrade().map(|a| a.read(cx).version).unwrap_or_default();
+        form()
+            .child(field(
+                "Theme",
+                segmented(
+                    "theme",
+                    &[("system", "System"), ("light", "Light"), ("dark", "Dark")],
+                    &theme,
+                    p,
+                    cx,
+                    |this, v| this.draft.theme = v.to_string(),
+                ),
+                None,
+                p,
+            ))
+            .child(field("Largest image to attach (MB)", Input::new(&self.fields.image_mb), None, p))
+            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+    }
+}
+
+fn form() -> Div {
+    div().flex_1().min_w_0().flex().flex_col().px(px(22.)).py(px(16.))
+}
+
+fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .mb(px(14.))
+        .child(div().text_size(px(12.5)).text_color(p.text_2).font_weight(FontWeight::MEDIUM).child(label.to_string()))
+        .child(input)
+        .when_some(hint, |d, hint| d.child(div().text_size(px(12.)).text_color(p.muted).child(hint.to_string())))
+}
+
+fn note(text: &str, p: &Palette) -> impl IntoElement {
+    div().text_size(px(12.)).text_color(p.muted).py(px(4.)).child(text.to_string())
+}
+
+/// A row of the dialog's side columns; the icon, when there is one, comes in its own color.
+fn nav(id: String, look: Option<(Mdi, Hsla)>, label: String, active: bool, p: &Palette) -> Stateful<Div> {
+    let hover = p.hover;
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(10.))
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(4.5))
+        .text_size(px(14.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .when(active, |d| d.bg(p.active).font_weight(FontWeight::MEDIUM))
+        .when_some(look, |d, (look, color)| d.child(icon(look, 18.).text_color(color)))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+}
+
+/// The left column listing servers or experts, with a button to add one.
+fn list_col(
+    names: &[String],
+    selected: usize,
+    add_label: &'static str,
+    p: &Palette,
+    cx: &mut Context<Settings>,
+    select: fn(&mut Settings, usize),
+    add: fn(&mut Settings),
+) -> impl IntoElement {
+    let accent = p.accent_text;
+    div()
+        .id("list-col")
+        .w(px(190.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .py(px(12.))
+        .px(px(10.))
+        .border_r_1()
+        .border_color(p.border)
+        .overflow_y_scroll()
+        .children(names.iter().enumerate().map(|(i, name)| {
+            let label = if name.trim().is_empty() { "(unnamed)".to_string() } else { name.clone() };
+            nav(format!("item-{i}"), None, label, i == selected, p).on_click(cx.listener(move |this, _, window, cx| {
+                select(this, i);
+                this.probe = Probe::Idle;
+                this.load_fields(window, cx);
+                cx.notify();
+            }))
+        }))
+        .child(
+            nav("add".into(), Some((Mdi::Plus, accent)), add_label.to_string(), false, p)
+                .text_color(accent)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    add(this);
+                    this.probe = Probe::Idle;
+                    this.load_fields(window, cx);
+                    cx.notify();
+                })),
+        )
+}
+
+/// A row of mutually exclusive buttons.
+fn segmented(
+    id: &'static str,
+    options: &[(&'static str, &'static str)],
+    value: &str,
+    p: &Palette,
+    cx: &mut Context<Settings>,
+    pick: fn(&mut Settings, &str),
+) -> impl IntoElement {
+    let p = *p;
+    div()
+        .flex()
+        .gap(px(3.))
+        .p(px(3.))
+        .bg(p.soft)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(5.))
+        .children(options.iter().map(|&(v, label)| {
+            let on = v == value;
+            div()
+                .id(SharedString::from(format!("{id}-{v}")))
+                .flex_1()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.5))
+                .cursor_pointer()
+                .text_color(p.text_2)
+                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                .when(on, |d| {
+                    d.bg(p.accent_soft).text_color(p.accent_text).border_1().border_color(p.accent).font_weight(FontWeight::MEDIUM)
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    pick(this, v);
+                    cx.notify();
+                }))
+        }))
+}

@@ -1,30 +1,26 @@
 //! The app's state and logic, as one actor on the tokio runtime.
 //!
-//! The page sends commands (`UiCmd`) and gets events back as JSON; nothing here knows about
-//! Servo or the window. A turn runs as its own task and reports to the actor through the
-//! same channel, so the actor is the only owner of the chats. An agent loop with tools can
-//! later be a different turn runner speaking the same events.
+//! The view sends commands (`UiCmd`) and gets `Event`s back; nothing here knows about GPUI
+//! or the window. A turn runs as its own task and reports to the actor through the same
+//! channel, so the actor is the only owner of the chats. An agent loop with tools can later
+//! be a different turn runner speaking the same events.
 
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
-use crate::shell::AppEvent;
 use crate::store::{Chat, Config, Message, Role, Stats, Store, ToolCall, now_ms};
 use crate::tools::{self, WebTools};
-use base64::Engine;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use winit::event_loop::EventLoopProxy;
 
-/// How often a streaming reply is re-rendered on the page.
+/// How often a streaming reply is re-rendered in the view.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
-const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
+pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
 
-#[derive(Deserialize, Debug)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
+#[derive(Debug)]
 pub enum UiCmd {
     Ready,
     OpenChat { id: String },
@@ -39,27 +35,85 @@ pub enum UiCmd {
     ProbeServer { server: crate::store::Server },
     SaveSettings { config: Config },
     SetTheme { theme: String },
-    Copy { text: String },
     PickImages,
     RemoveAttachment { id: u64 },
     ExportChat { id: String },
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatOptions {
     pub server: String,
     pub model: String,
     pub expert: String,
-    #[serde(default)]
     pub effort: Option<String>,
     /// The web tools to offer, by name.
-    #[serde(default)]
     pub tools: Vec<String>,
+}
+
+/// What the view is told.
+pub enum Event {
+    Init { version: &'static str, config: Config, chats: Vec<ChatMeta> },
+    Config(Config),
+    Chats(Vec<ChatMeta>),
+    /// A chat to show in full; `turn` when a reply has just started in it.
+    Chat { chat: ChatView, turn: bool },
+    /// One message of a chat changed: the one being written, or one just finished.
+    Msg { chat_id: String, index: usize, msg: MessageView, context_tokens: Option<u64> },
+    Busy { chat_id: String, busy: bool },
+    Models { server: String, result: Result<Vec<ModelInfo>, String> },
+    /// An image added to the composer, for its thumbnail.
+    Attachment { id: u64, name: String, ext: String, bytes: Arc<Vec<u8>> },
+    Toast(String),
+    /// The answer to `UiCmd::ProbeServer`: how many models the server listed.
+    Probe(Result<usize, String>),
+}
+
+/// A chat as the sidebar lists it.
+#[derive(Clone, Debug)]
+pub struct ChatMeta {
+    pub id: String,
+    pub title: String,
+    pub updated: u64,
+    pub busy: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatView {
+    pub id: String,
+    pub title: String,
+    pub options: ChatOptions,
+    pub context_tokens: Option<u64>,
+    pub busy: bool,
+    pub messages: Vec<MessageView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MessageView {
+    pub role: Role,
+    /// The answer, without an inline `<think>` preamble.
+    pub text: String,
+    pub reasoning: String,
+    /// Reasoning is being written and no answer has started yet.
+    pub thinking: bool,
+    pub streaming: bool,
+    pub images: Vec<PathBuf>,
+    pub stats: Option<Stats>,
+    pub error: Option<String>,
+    pub stopped: bool,
+    pub tools: Vec<ToolView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolView {
+    pub name: String,
+    /// What the call was about: the query or the URL.
+    pub label: String,
+    pub result: Option<String>,
+    pub error: bool,
 }
 
 pub enum Input {
     Ui(UiCmd),
-    Dropped(PathBuf),
     Chunk { chat_id: String, chunk: Chunk },
     Done { chat_id: String, result: Result<(llm::Reply, Stats), String> },
     /// A reply that called tools; they run next.
@@ -76,7 +130,7 @@ pub enum Input {
 struct Attachment {
     name: String,
     ext: String,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 }
 
 struct Turn {
@@ -98,7 +152,7 @@ pub struct Controller {
     dirty: HashSet<String>,
     attachments: Vec<(u64, Attachment)>,
     next_attachment: u64,
-    proxy: EventLoopProxy<AppEvent>,
+    events: UnboundedSender<Event>,
     tx: UnboundedSender<Input>,
     web: WebTools,
     /// Context window by (server, model id), from the last model listing.
@@ -106,7 +160,7 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(store: Store, proxy: EventLoopProxy<AppEvent>, tx: UnboundedSender<Input>) -> Controller {
+    pub fn new(store: Store, events: UnboundedSender<Event>, tx: UnboundedSender<Input>) -> Controller {
         let config = store.load_config();
         let chats = store.load_chats();
         Controller {
@@ -118,7 +172,7 @@ impl Controller {
             dirty: HashSet::new(),
             attachments: Vec::new(),
             next_attachment: 1,
-            proxy,
+            events,
             tx,
             web: WebTools::new(),
             context_lengths: HashMap::new(),
@@ -143,12 +197,12 @@ impl Controller {
         }
     }
 
-    fn emit(&self, event: Value) {
-        let _ = self.proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
     }
 
     fn toast(&self, text: impl Into<String>) {
-        self.emit(json!({ "ev": "toast", "text": text.into() }));
+        self.emit(Event::Toast(text.into()));
     }
 
     fn chat(&mut self, id: &str) -> Option<&mut Chat> {
@@ -158,7 +212,6 @@ impl Controller {
     fn handle(&mut self, input: Input) {
         match input {
             Input::Ui(cmd) => self.handle_ui(cmd),
-            Input::Dropped(path) => self.attach(vec![path]),
             Input::Attach(paths) => self.attach(paths),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
@@ -207,27 +260,23 @@ impl Controller {
                             self.context_lengths.insert((server.clone(), m.id.clone()), n);
                         }
                     }
-                    self.emit(json!({ "ev": "models", "server": server, "models": models }))
+                    self.emit(Event::Models { server, result: Ok(models) })
                 }
-                Err(error) => self.emit(json!({ "ev": "models", "server": server, "models": [], "error": error })),
+                Err(error) => self.emit(Event::Models { server, result: Err(error) }),
             },
         }
     }
 
     fn handle_ui(&mut self, cmd: UiCmd) {
         match cmd {
-            UiCmd::Ready => {
-                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
-                self.emit(json!({
-                    "ev": "init",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "config": self.config,
-                    "chats": self.chat_list(),
-                }));
-            }
+            UiCmd::Ready => self.emit(Event::Init {
+                version: env!("CARGO_PKG_VERSION"),
+                config: self.config.clone(),
+                chats: self.chat_list(),
+            }),
             UiCmd::OpenChat { id } => {
                 if let Some(chat) = self.chats.iter().find(|c| c.id == id) {
-                    self.emit(json!({ "ev": "chat", "chat": self.chat_view(chat) }));
+                    self.emit(Event::Chat { chat: self.chat_view(chat), turn: false });
                 }
             }
             UiCmd::DeleteChat { id } => {
@@ -319,34 +368,24 @@ impl Controller {
                 let chat = chat.clone();
                 self.save(&chat);
                 self.store.prune_images(&chat);
-                self.emit(json!({ "ev": "chat", "chat": self.chat_view(&chat) }));
+                self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
             }
             UiCmd::ListModels { server } => self.list_models(server),
             UiCmd::ProbeServer { server } => {
-                let proxy = self.proxy.clone();
+                let events = self.events.clone();
                 tokio::spawn(async move {
-                    let event = match Client::new(&server).list_models(&server.kind).await {
-                        Ok(models) => json!({ "ev": "probe", "count": models.len() }),
-                        Err(e) => json!({ "ev": "probe", "error": format!("{e:#}") }),
-                    };
-                    let _ = proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+                    let result = Client::new(&server).list_models(&server.kind).await;
+                    let _ = events.send(Event::Probe(result.map(|m| m.len()).map_err(|e| format!("{e:#}"))));
                 });
             }
             UiCmd::SaveSettings { config } => {
                 self.config = config;
                 self.save_config();
-                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
-                self.emit(json!({ "ev": "config", "config": self.config }));
+                self.emit(Event::Config(self.config.clone()));
             }
             UiCmd::SetTheme { theme } => {
                 self.config.theme = theme;
                 self.save_config();
-                let _ = self.proxy.send_event(AppEvent::Theme(self.config.theme.clone()));
-            }
-            UiCmd::Copy { text } => {
-                if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-                    self.toast(format!("Copy failed: {e}"));
-                }
             }
             UiCmd::PickImages => {
                 let tx = self.tx.clone();
@@ -392,15 +431,10 @@ impl Controller {
                     self.toast(format!("{name} is larger than {} MB", self.config.max_image_mb));
                 }
                 Ok(bytes) => {
-                    // The composer's thumbnail.
-                    let data_url = format!(
-                        "data:{};base64,{}",
-                        crate::store::image_mime(&name),
-                        base64::engine::general_purpose::STANDARD.encode(&bytes)
-                    );
+                    let bytes = Arc::new(bytes);
                     let id = self.next_attachment;
                     self.next_attachment += 1;
-                    self.emit(json!({ "ev": "attachment", "id": id, "name": name, "url": data_url }));
+                    self.emit(Event::Attachment { id, name: name.clone(), ext: ext.clone(), bytes: bytes.clone() });
                     self.attachments.push((id, Attachment { name, ext, bytes }));
                 }
                 Err(e) => self.toast(format!("{name}: {e}")),
@@ -553,7 +587,7 @@ impl Controller {
             Turn { task, started: Instant::now(), reasoning_started: None, reasoning_ended: None },
         );
         self.emit_chat_list();
-        self.emit(json!({ "ev": "chat", "chat": self.chat_view(&chat), "turn": true }));
+        self.emit(Event::Chat { chat: self.chat_view(&chat), turn: true });
     }
 
     fn on_chunk(&mut self, chat_id: String, chunk: Chunk) {
@@ -656,53 +690,62 @@ impl Controller {
         let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
         let Some(message) = chat.messages.last() else { return };
         let index = chat.messages.len() - 1;
-        self.emit(json!({
-            "ev": "msg",
-            "chat_id": chat_id,
-            "index": index,
-            "msg": message_view(chat_id, message, streaming),
-            "context_tokens": chat.context_tokens,
-        }));
+        self.emit(Event::Msg {
+            chat_id: chat_id.to_string(),
+            index,
+            msg: message_view(&self.store, chat_id, message, streaming),
+            context_tokens: chat.context_tokens,
+        });
     }
 
     fn emit_busy(&self, chat_id: &str) {
-        self.emit(json!({ "ev": "busy", "chat_id": chat_id, "busy": self.turns.contains_key(chat_id) }));
+        self.emit(Event::Busy { chat_id: chat_id.to_string(), busy: self.turns.contains_key(chat_id) });
         self.emit_chat_list();
     }
 
     fn emit_chat_list(&self) {
-        self.emit(json!({ "ev": "chats", "chats": self.chat_list() }));
+        self.emit(Event::Chats(self.chat_list()));
     }
 
-    fn chat_list(&self) -> Vec<Value> {
+    fn chat_list(&self) -> Vec<ChatMeta> {
         self.chats
             .iter()
-            .map(|c| json!({ "id": c.id, "title": c.title, "updated": c.updated, "busy": self.turns.contains_key(&c.id) }))
+            .map(|c| ChatMeta {
+                id: c.id.clone(),
+                title: c.title.clone(),
+                updated: c.updated,
+                busy: self.turns.contains_key(&c.id),
+            })
             .collect()
     }
 
-    fn chat_view(&self, chat: &Chat) -> Value {
+    fn chat_view(&self, chat: &Chat) -> ChatView {
         let busy = self.turns.contains_key(&chat.id);
         let count = chat.messages.len();
-        let messages: Vec<Value> =
-            chat.messages.iter().enumerate().map(|(i, m)| message_view(&chat.id, m, busy && i + 1 == count)).collect();
-        json!({
-            "id": chat.id,
-            "title": chat.title,
-            "server": chat.server,
-            "model": chat.model,
-            "expert": chat.expert,
-            "effort": chat.effort,
-            "tools": chat.tools,
-            "context_tokens": chat.context_tokens,
-            "busy": busy,
-            "messages": messages,
-        })
+        ChatView {
+            id: chat.id.clone(),
+            title: chat.title.clone(),
+            options: ChatOptions {
+                server: chat.server.clone(),
+                model: chat.model.clone(),
+                expert: chat.expert.clone(),
+                effort: chat.effort.clone(),
+                tools: chat.tools.clone(),
+            },
+            context_tokens: chat.context_tokens,
+            busy,
+            messages: chat
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| message_view(&self.store, &chat.id, m, busy && i + 1 == count))
+                .collect(),
+        }
     }
 
     fn list_models(&self, server_name: String) {
         let Some(server) = self.config.server(&server_name).cloned() else {
-            self.emit(json!({ "ev": "models", "server": server_name, "models": [], "error": "No such server" }));
+            self.emit(Event::Models { server: server_name, result: Err("No such server".into()) });
             return;
         };
         let tx = self.tx.clone();
@@ -753,7 +796,7 @@ impl Controller {
         }
         let file_name: String =
             chat.title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-        let proxy = self.proxy.clone();
+        let events = self.events.clone();
         tokio::spawn(async move {
             let picked = rfd::AsyncFileDialog::new()
                 .set_file_name(format!("{}.md", file_name.trim()))
@@ -765,8 +808,7 @@ impl Controller {
                     Ok(()) => format!("Saved to {}", file.path().display()),
                     Err(e) => format!("Export failed: {e}"),
                 };
-                let event = json!({ "ev": "toast", "text": message });
-                let _ = proxy.send_event(AppEvent::Js(format!("haico.recv({event})")));
+                let _ = events.send(Event::Toast(message));
             }
         });
     }
@@ -864,34 +906,31 @@ fn fallback_title(text: &str) -> String {
     if words.is_empty() { "New chat".into() } else { words.join(" ") }
 }
 
-fn message_view(chat_id: &str, m: &Message, streaming: bool) -> Value {
+fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> MessageView {
     // While streaming, an inline <think> preamble shows as reasoning already.
     let (think, answer) = if m.reasoning.is_empty() { markdown::split_think(&m.content) } else { (None, m.content.as_str()) };
     let reasoning = if m.reasoning.is_empty() { think.unwrap_or_default() } else { &m.reasoning };
-    let html = match m.role {
-        Role::Assistant => markdown::to_html(answer),
-        // The user's own words are shown as typed.
-        Role::User => format!("<p class=\"plain\">{}</p>", markdown::escape(&m.content)),
-    };
-    json!({
-        "role": m.role,
-        "text": answer,
-        "html": html,
-        "reasoning_html": if reasoning.is_empty() { String::new() } else { markdown::to_html(reasoning) },
-        "thinking": streaming && answer.trim().is_empty() && !reasoning.is_empty(),
-        "streaming": streaming,
-        // Served from the chat's folder by the shell.
-        "images": m.images.iter().map(|name| format!("/images/{chat_id}/{name}")).collect::<Vec<_>>(),
-        "stats": m.stats,
-        "error": m.error,
-        "stopped": m.stopped,
-        "tools": m.tool_calls.iter().map(|c| json!({
-            "name": c.name,
-            "label": tools::label(&c.name, &c.arguments),
-            "result": c.result,
-            "error": c.error,
-        })).collect::<Vec<_>>(),
-    })
+    MessageView {
+        role: m.role.clone(),
+        text: answer.to_string(),
+        reasoning: reasoning.to_string(),
+        thinking: streaming && answer.trim().is_empty() && !reasoning.is_empty(),
+        streaming,
+        images: m.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),
+        stats: m.stats.clone(),
+        error: m.error.clone(),
+        stopped: m.stopped,
+        tools: m
+            .tool_calls
+            .iter()
+            .map(|c| ToolView {
+                name: c.name.clone(),
+                label: tools::label(&c.name, &c.arguments),
+                result: c.result.clone(),
+                error: c.error,
+            })
+            .collect(),
+    }
 }
 
 /// The request for the next reply: the expert's system prompt and sampling, then the

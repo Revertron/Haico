@@ -1,0 +1,802 @@
+//! The window: one GPUI view that mirrors what the controller tells it and sends commands
+//! back. It owns no chat data of its own beyond that mirror.
+
+mod composer;
+mod icons;
+mod palette;
+mod settings;
+mod sidebar;
+mod transcript;
+
+use crate::controller::{ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, UiCmd};
+use crate::llm::ModelInfo;
+use crate::store::{Config, Placement, Store};
+use gpui_kit::component::{
+    Icon, IconNamed, WindowExt as _,
+    input::{InputEvent, InputState, TextareaState},
+};
+use gpui_kit::{TaskExt as _, prelude::FluentBuilder as _, *};
+pub use icons::Mdi;
+pub use palette::{Palette, palette};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+actions!(haico, [NewChat, OpenSettings, StopReply]);
+
+/// The default window size, and the smallest it can be made.
+const WINDOW_SIZE: (f32, f32) = (1180., 780.);
+const WINDOW_MIN: (f32, f32) = (640., 420.);
+
+/// The room under the last message, when no question is pinned or the answer has outgrown it.
+const SPACER_MIN: Pixels = px(24.);
+/// Rows laid out past the visible ones, so a scroll shows measured rows.
+const LIST_OVERDRAW: Pixels = px(400.);
+/// Frames a fresh pin is pushed back to the top while rows are still being measured. Past that
+/// it is left where it landed rather than fight a layout that can't hold it.
+const PIN_TRIES: u32 = 10;
+
+pub fn run(store: Store, core: UnboundedSender<Input>, events: UnboundedReceiver<Event>, theme: String) {
+    gpui_kit::application().with_assets(icons::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        palette::install(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-n", NewChat, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("escape", StopReply, Some("Haico")),
+        ]);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions { title: Some("Haico".into()), ..Default::default() }),
+            window_bounds: Some(initial_bounds(&store, cx)),
+            window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| HaicoView::new(store, core, events, theme, window, cx))
+        })
+        .detach_and_log_err(cx);
+    });
+}
+
+/// Where the window opens: where it was closed, unless that spot is off every screen now.
+fn initial_bounds(store: &Store, cx: &App) -> WindowBounds {
+    let default_size = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
+    let Some(p) = store.load_placement() else {
+        return WindowBounds::Windowed(Bounds::centered(None, default_size, cx));
+    };
+    let saved = size(px(p.width as f32), px(p.height as f32));
+    let bounds = Bounds { origin: point(px(p.x as f32), px(p.y as f32)), size: saved };
+    // The title bar must be reachable to move the window back.
+    let grip = point(bounds.origin.x + px(40.), bounds.origin.y + px(12.));
+    let bounds = if cx.displays().iter().any(|d| d.bounds().contains(&grip)) {
+        bounds
+    } else {
+        Bounds::centered(None, saved, cx)
+    };
+    if p.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }
+}
+
+fn save_placement(store: &Store, window: &Window) {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    let placement = Placement {
+        x: f32::from(bounds.origin.x) as i32,
+        y: f32::from(bounds.origin.y) as i32,
+        width: f32::from(bounds.size.width) as f64,
+        height: f32::from(bounds.size.height) as f64,
+        maximized,
+    };
+    if let Err(e) = store.save_placement(&placement) {
+        eprintln!("saving the window's placement: {e:#}");
+    }
+}
+
+/// The models a server listed, or why it couldn't.
+#[derive(Default)]
+pub struct Models {
+    pub list: Vec<ModelInfo>,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
+/// The chat on screen.
+pub struct OpenChat {
+    pub id: String,
+    pub title: SharedString,
+    pub busy: bool,
+    pub context_tokens: Option<u64>,
+    pub messages: Vec<Rc<MessageView>>,
+}
+
+/// An image waiting in the composer.
+pub struct Thumb {
+    pub id: u64,
+    pub name: String,
+    pub image: Arc<Image>,
+}
+
+pub struct HaicoView {
+    core: UnboundedSender<Input>,
+    pub config: Config,
+    pub version: &'static str,
+    pub chats: Vec<ChatMeta>,
+    pub chat: Option<OpenChat>,
+    pub opts: ChatOptions,
+    pub models: HashMap<String, Models>,
+    pub attachments: Vec<Thumb>,
+    pub filter: String,
+    /// Reasoning and tool sections opened by hand ("chat:index", "chat:index:toolN"); all start
+    /// collapsed.
+    pub open: HashSet<String>,
+    pub sidebar_open: bool,
+    /// The user message being edited in place.
+    pub editing: Option<usize>,
+    pub focus: FocusHandle,
+    pub composer: Entity<TextareaState>,
+    pub edit_input: Entity<TextareaState>,
+    pub search: Entity<InputState>,
+    pub model_search: Entity<InputState>,
+    pub model_query: String,
+    pub composer_focused: bool,
+    /// The transcript's rows: one per message, then the spacer.
+    pub list: ListState,
+    /// The question held at the top of the view while its answer comes in.
+    pin: Option<usize>,
+    pin_tries: u32,
+    /// The spacer row's height, from the last layout.
+    pub spacer: Pixels,
+    settings: Option<WeakEntity<settings::Settings>>,
+    checks: Checks,
+    _subscriptions: Vec<Subscription>,
+    _pump: Task<()>,
+}
+
+/// What the startup hooks (`run_checks`) still have to do once a chat has opened.
+#[derive(Default)]
+struct Checks {
+    top: bool,
+    send: Option<String>,
+}
+
+impl HaicoView {
+    fn new(
+        store: Store,
+        core: UnboundedSender<Input>,
+        mut events: UnboundedReceiver<Event>,
+        theme: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Themed before the first frame, so it doesn't flash light first.
+        palette::apply(&theme, window, cx);
+        window.on_window_should_close(cx, move |window, _| {
+            save_placement(&store, window);
+            true
+        });
+
+        let composer =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Ask anything…").auto_grow(1, 10).submit_on_enter(true));
+        let edit_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 14).submit_on_enter(true));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let composer_focus = composer.read(cx).focus_handle(cx);
+
+        let subscriptions = vec![
+            cx.on_focus_in(&composer_focus, window, |this, _, cx| {
+                this.composer_focused = true;
+                cx.notify();
+            }),
+            cx.on_focus_out(&composer_focus, window, |this, _, _, cx| {
+                this.composer_focused = false;
+                cx.notify();
+            }),
+            cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit(window, cx);
+                } else if let InputEvent::Change = event {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&edit_input, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.send_edit(window, cx);
+                }
+            }),
+            cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.filter = state.read(cx).value().to_lowercase();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&model_search, window, |this, state, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.model_query = state.read(cx).value().to_lowercase();
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.config.theme == "system" {
+                    palette::apply("system", window, cx);
+                }
+            }),
+        ];
+
+        // Everything that arrived since the last wake-up is handled in one go, so a burst of
+        // events costs one frame.
+        let pump = cx.spawn_in(window, async move |this, cx| {
+            while let Some(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                let handled = this.update_in(cx, |this, window, cx| {
+                    for event in batch {
+                        this.on_event(event, window, cx);
+                    }
+                    cx.notify();
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let _ = core.send(Input::Ui(UiCmd::Ready));
+        let view = HaicoView {
+            core,
+            config: Config::default(),
+            version: "",
+            chats: Vec::new(),
+            chat: None,
+            opts: ChatOptions::default(),
+            models: HashMap::new(),
+            attachments: Vec::new(),
+            filter: String::new(),
+            open: HashSet::new(),
+            sidebar_open: true,
+            editing: None,
+            focus: cx.focus_handle(),
+            composer,
+            edit_input,
+            search,
+            model_search,
+            model_query: String::new(),
+            composer_focused: false,
+            list: ListState::new(1, ListAlignment::Top, LIST_OVERDRAW),
+            pin: None,
+            pin_tries: 0,
+            spacer: SPACER_MIN,
+            settings: None,
+            checks: Checks::default(),
+            _subscriptions: subscriptions,
+            _pump: pump,
+        };
+        view.composer.update(cx, |s, cx| s.focus(window, cx));
+        view
+    }
+
+    pub fn send(&self, cmd: UiCmd) {
+        let _ = self.core.send(Input::Ui(cmd));
+    }
+
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Init { version, config, chats } => {
+                self.version = version;
+                self.chats = chats;
+                self.set_config(config, window, cx);
+                self.new_chat(window, cx);
+                self.run_checks(window, cx);
+            }
+            Event::Config(config) => {
+                self.models.clear();
+                self.set_config(config, window, cx);
+                let server = self.opts.server.clone();
+                self.ensure_models(&server);
+            }
+            Event::Chats(chats) => {
+                self.chats = chats;
+                if let Some(chat) = &mut self.chat
+                    && let Some(meta) = self.chats.iter().find(|c| c.id == chat.id)
+                {
+                    chat.title = meta.title.clone().into();
+                }
+            }
+            Event::Chat { chat, turn } => self.show_chat(chat, turn, window, cx),
+            Event::Msg { chat_id, index, msg, context_tokens } => {
+                let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) else { return };
+                chat.context_tokens = context_tokens;
+                let msg = Rc::new(msg);
+                if index < chat.messages.len() {
+                    chat.messages[index] = msg;
+                    self.list.remeasure_items(index..index + 1);
+                } else {
+                    // In before the spacer row, which stays last.
+                    let end = chat.messages.len();
+                    chat.messages.push(msg);
+                    self.list.splice(end..end, 1);
+                }
+            }
+            Event::Busy { chat_id, busy } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.busy = busy;
+                    // The last row's actions come and go with it.
+                    let last = chat.messages.len().saturating_sub(1);
+                    self.list.remeasure_items(last..last + 1);
+                }
+            }
+            Event::Models { server, result } => {
+                let entry = self.models.entry(server).or_default();
+                entry.loading = false;
+                match result {
+                    Ok(list) => {
+                        entry.list = list;
+                        entry.error = None;
+                    }
+                    Err(e) => entry.error = Some(e),
+                }
+            }
+            Event::Attachment { id, name, ext, bytes } => {
+                let format = match ext.as_str() {
+                    "png" => ImageFormat::Png,
+                    "gif" => ImageFormat::Gif,
+                    _ => ImageFormat::Jpeg,
+                };
+                let image = Arc::new(Image::from_bytes(format, (*bytes).clone()));
+                self.attachments.push(Thumb { id, name, image });
+            }
+            Event::Toast(text) => window.push_notification(text, cx),
+            Event::Probe(result) => {
+                if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    settings.update(cx, |s, cx| s.probe_result(result, cx));
+                }
+            }
+        }
+    }
+
+    /// Startup hooks for checking the UI without clicking: HAICO_OPEN opens a chat by id
+    /// ("first" for the newest), HAICO_TOP starts it at the top, HAICO_SEND sends a message
+    /// (into that chat, or a new one), HAICO_SETTINGS opens a settings tab.
+    fn run_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        self.checks.top = env("HAICO_TOP").is_some();
+        self.checks.send = env("HAICO_SEND");
+        match env("HAICO_OPEN") {
+            Some(id) => {
+                let id = if id == "first" { self.chats.first().map(|c| c.id.clone()) } else { Some(id) };
+                if let Some(id) = id {
+                    self.open_chat(id);
+                }
+            }
+            None => {
+                if let Some(text) = self.checks.send.take() {
+                    self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
+                    self.submit(window, cx);
+                }
+            }
+        }
+        let tab = match env("HAICO_SETTINGS").as_deref() {
+            Some("servers") => Some(settings::Tab::Servers),
+            Some("experts") => Some(settings::Tab::Experts),
+            Some("web") => Some(settings::Tab::Web),
+            Some("general") => Some(settings::Tab::General),
+            _ => None,
+        };
+        if let Some(tab) = tab {
+            self.open_settings(tab, window, cx);
+        }
+    }
+
+    fn set_config(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+        palette::apply(&config.theme, window, cx);
+        self.config = config;
+        self.fix_opts();
+    }
+
+    /// Points the options at a server and expert that exist.
+    fn fix_opts(&mut self) {
+        let c = &self.config;
+        if !c.servers.iter().any(|s| s.name == self.opts.server) {
+            self.opts.server = c.servers.first().map(|s| s.name.clone()).unwrap_or_default();
+        }
+        if !c.experts.iter().any(|x| x.name == self.opts.expert) {
+            self.opts.expert = c.experts.first().map(|x| x.name.clone()).unwrap_or_default();
+        }
+    }
+
+    pub fn ensure_models(&mut self, server: &str) {
+        if server.is_empty() || self.models.contains_key(server) {
+            return;
+        }
+        self.models.insert(server.to_string(), Models { loading: true, ..Default::default() });
+        self.send(UiCmd::ListModels { server: server.to_string() });
+    }
+
+    pub fn refresh_models(&mut self) {
+        let server = self.opts.server.clone();
+        self.models.remove(&server);
+        self.ensure_models(&server);
+    }
+
+    pub fn current_model(&self) -> Option<&ModelInfo> {
+        self.models.get(&self.opts.server)?.list.iter().find(|m| m.id == self.opts.model)
+    }
+
+    fn show_chat(&mut self, chat: ChatView, turn: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let first_open = self.chat.as_ref().is_none_or(|c| c.id != chat.id);
+        if first_open {
+            self.editing = None;
+        }
+        self.opts = chat.options.clone();
+        self.fix_opts();
+        let server = self.opts.server.clone();
+        self.ensure_models(&server);
+        let count = chat.messages.len();
+        let last_user = chat.messages.iter().rposition(|m| m.role == crate::store::Role::User);
+        self.chat = Some(OpenChat {
+            id: chat.id,
+            title: chat.title.into(),
+            busy: chat.busy,
+            context_tokens: chat.context_tokens,
+            messages: chat.messages.into_iter().map(Rc::new).collect(),
+        });
+        self.composer.update(cx, |s, cx| s.set_placeholder("Continue this conversation…", window, cx));
+
+        let kept = self.list.logical_scroll_top();
+        self.list.reset(count + 1);
+        self.pin = None;
+        if turn && let Some(question) = last_user {
+            self.pin_to(question);
+        } else if first_open && std::mem::take(&mut self.checks.top) {
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        } else if first_open {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else {
+            // The same chat again (a message was deleted): the view stays where it was.
+            self.list.set_follow_mode(FollowMode::Normal);
+            self.list.scroll_to(kept);
+        }
+        if let Some(text) = self.checks.send.take() {
+            self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.submit(window, cx);
+        }
+    }
+
+    pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat = None;
+        self.editing = None;
+        let last = &self.config.last;
+        self.opts = ChatOptions {
+            server: if last.server.is_empty() { self.opts.server.clone() } else { last.server.clone() },
+            model: if last.model.is_empty() { self.opts.model.clone() } else { last.model.clone() },
+            expert: if last.expert.is_empty() { self.opts.expert.clone() } else { last.expert.clone() },
+            effort: last.effort.clone(),
+            tools: self.opts.tools.clone(),
+        };
+        if self.config.last.server == self.opts.server {
+            self.opts.tools = self.config.last.tools.clone();
+        }
+        self.fix_opts();
+        let server = self.opts.server.clone();
+        self.ensure_models(&server);
+        self.pin = None;
+        self.list.reset(1);
+        self.composer.update(cx, |s, cx| {
+            s.set_placeholder("Ask anything…", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Puts the question at the top of the view, for the answer to grow below it rather than
+    /// have the view chase the bottom. The spacer row (`layout_pin`) leaves it the room.
+    fn pin_to(&mut self, question: usize) {
+        self.pin = Some(question);
+        self.pin_tries = 0;
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to(ListOffset { item_ix: question, offset_in_item: px(0.) });
+    }
+
+    /// Sizes the spacer under the transcript from the last layout, and keeps a fresh pin at the
+    /// top until it holds there. One frame late: rows are only measured once laid out.
+    fn layout_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = &self.chat else { return };
+        let count = chat.messages.len();
+        let viewport = self.list.viewport_bounds();
+        let spacer = match self.pin {
+            None => SPACER_MIN,
+            Some(pin) => match (self.list.bounds_for_item(pin), self.list.bounds_for_item(count.saturating_sub(1))) {
+                // A reply that outgrows the view brings this down to the minimum by itself.
+                (Some(question), Some(last)) => (viewport.size.height - (last.bottom() - question.top())).max(SPACER_MIN),
+                // A row with no height yet: the streaming reply, remeasured on every update, or
+                // rows scrolled far off. The room stays as it was until it can be measured.
+                _ => self.spacer,
+            },
+        };
+        if (spacer - self.spacer).abs() > px(0.5) {
+            self.spacer = spacer;
+            self.list.remeasure_items(count..count + 1);
+            cx.notify();
+        }
+        if let Some(pin) = self.pin
+            && self.pin_tries < PIN_TRIES
+        {
+            let settled = self.list.bounds_for_item(pin).is_some_and(|b| (b.top() - viewport.top()).abs() < px(1.));
+            if settled {
+                self.pin_tries = PIN_TRIES;
+            } else {
+                self.pin_tries += 1;
+                self.list.scroll_to(ListOffset { item_ix: pin, offset_in_item: px(0.) });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.pin = None;
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    pub fn open_chat(&mut self, id: String) {
+        if self.chat.as_ref().is_some_and(|c| c.id == id) {
+            return;
+        }
+        self.send(UiCmd::OpenChat { id });
+    }
+
+    pub fn busy(&self) -> bool {
+        self.chat.as_ref().is_some_and(|c| c.busy)
+    }
+
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            self.stop();
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        if text.trim().is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        self.send(UiCmd::Send {
+            chat_id: self.chat.as_ref().map(|c| c.id.clone()),
+            text,
+            attachments: self.attachments.iter().map(|a| a.id).collect(),
+            options: self.opts.clone(),
+        });
+        self.config.last = crate::store::Last {
+            server: self.opts.server.clone(),
+            model: self.opts.model.clone(),
+            expert: self.opts.expert.clone(),
+            effort: self.opts.effort.clone(),
+            tools: self.opts.tools.clone(),
+            web: None,
+        };
+        self.attachments.clear();
+        self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(chat) = self.chat.as_ref().filter(|c| c.busy) {
+            self.send(UiCmd::Stop { chat_id: chat.id.clone() });
+        }
+    }
+
+    pub fn regenerate(&mut self) {
+        if let Some(chat) = &self.chat {
+            self.send(UiCmd::Regenerate { chat_id: chat.id.clone(), options: self.opts.clone() });
+        }
+    }
+
+    pub fn start_edit(&mut self, index: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = Some(index);
+        self.edit_input.update(cx, |s, cx| {
+            s.set_value(text.to_string(), window, cx);
+            s.focus(window, cx);
+        });
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
+    pub fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.editing.take() {
+            self.list.remeasure_items(index..index + 1);
+            cx.notify();
+        }
+    }
+
+    pub fn send_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = &self.chat else { return };
+        let text = self.edit_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.send(UiCmd::EditLast { chat_id: chat.id.clone(), text, options: self.opts.clone() });
+        self.editing = None;
+        cx.notify();
+    }
+
+    pub fn delete_message(&mut self, index: usize) {
+        if let Some(chat) = self.chat.as_ref().filter(|c| !c.busy) {
+            self.send(UiCmd::DeleteMessage { chat_id: chat.id.clone(), index });
+        }
+    }
+
+    /// Opens or closes a reasoning or tool section; its row is measured again.
+    pub fn toggle_open(&mut self, key: String, index: usize, cx: &mut Context<Self>) {
+        if !self.open.remove(&key) {
+            self.open.insert(key);
+        }
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, theme: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.theme = theme.to_string();
+        palette::apply(theme, window, cx);
+        self.send(UiCmd::SetTheme { theme: theme.to_string() });
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, tab: settings::Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        let settings = cx.new(|cx| settings::Settings::new(self.config.clone(), &self.opts, tab, app, window, cx));
+        self.settings = Some(settings.downgrade());
+        settings::open(settings, window, cx);
+    }
+
+    pub fn save_settings(&mut self, config: Config) {
+        self.send(UiCmd::SaveSettings { config });
+    }
+
+    pub fn probe(&self, server: crate::store::Server) {
+        self.send(UiCmd::ProbeServer { server });
+    }
+
+    pub fn copy(text: &str, window: &mut Window, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        window.push_notification("Copied", cx);
+    }
+
+    fn drop_files(&mut self, paths: &ExternalPaths) {
+        let images: Vec<_> = paths
+            .paths()
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str())))
+            .cloned()
+            .collect();
+        // Other files are refused by the controller, which says why.
+        let _ = self.core.send(Input::Attach(if images.is_empty() { paths.paths().to_vec() } else { images }));
+    }
+}
+
+impl Render for HaicoView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.layout_pin(cx);
+        let p = palette(cx);
+        let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
+
+        h_flex_root()
+            .id("haico")
+            .key_context("Haico")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(p.app)
+            .text_color(p.text)
+            .on_action(cx.listener(|this, _: &NewChat, window, cx| this.new_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(settings::Tab::Servers, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StopReply, _, _| this.stop()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.drop_files(paths)))
+            .when(self.sidebar_open, |d| d.child(sidebar::render(self, &p, cx)))
+            .child(
+                v_flex_root()
+                    .flex_1()
+                    .min_w_0()
+                    .m(px(8.))
+                    .when(self.sidebar_open, |d| d.ml_0())
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded(px(7.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(52.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .pl(px(18.))
+                            .pr(px(14.))
+                            .when(!self.sidebar_open, |d| {
+                                d.child(icon_btn("expand", Mdi::DockLeft, 18., &p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sidebar_open = true;
+                                        cx.notify();
+                                    },
+                                )))
+                            })
+                            .child(div().font_weight(FontWeight::MEDIUM).truncate().max_w(relative(0.6)).child(title))
+                            .when_some(self.chat.as_ref().map(|c| c.id.clone()), |d, id| {
+                                d.child(sidebar::chat_menu("chat-menu".into(), id, cx))
+                            }),
+                    )
+                    .child(transcript::render(self, &p, cx))
+                    .child(composer::render(self, &p, cx)),
+            )
+    }
+}
+
+fn h_flex_root() -> Div {
+    div().flex().flex_row()
+}
+
+fn v_flex_root() -> Div {
+    div().flex().flex_col()
+}
+
+/// An icon drawn at `size` pixels.
+pub fn icon(name: impl IconNamed, size: f32) -> Icon {
+    Icon::new(name).size(px(size))
+}
+
+/// A square, borderless button showing one icon.
+pub fn icon_btn(id: impl Into<ElementId>, name: Mdi, size: f32, p: &Palette) -> Stateful<Div> {
+    let hover = (p.hover, p.text);
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_color(p.muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover.0).text_color(hover.1))
+        .child(icon(name, size))
+}
+
+/// How long one pulse of a busy indicator takes.
+const PULSE: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// Makes `el` pulse between faint and full, `delay` seconds behind an undelayed pulse, the
+/// way the Servo page's `pulse` animation did.
+pub fn pulse<E: IntoElement + Styled + 'static>(el: E, id: impl Into<ElementId>, delay: f32) -> AnimationElement<E> {
+    let shift = delay / PULSE.as_secs_f32();
+    el.with_animation(id, Animation::new(PULSE).repeat(), move |el, t| {
+        let t = (t - shift).rem_euclid(1.0);
+        let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+        el.opacity(0.25 + 0.75 * wave)
+    })
+}
+
+/// "8.4s" under a minute, "1m 35s" from there.
+pub fn duration_text(ms: u64) -> String {
+    if ms < 60_000 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    let secs = (ms + 500) / 1000;
+    format!("{}m {:02}s", secs / 60, secs % 60)
+}
+
+/// 1200 → "1K", 131072 → "131K", 2000000 → "2M".
+pub fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        return if n % 1_000_000 == 0 { format!("{m:.0}M") } else { format!("{m:.1}M") };
+    }
+    if n >= 1000 {
+        return format!("{}K", (n as f64 / 1000.0).round());
+    }
+    n.to_string()
+}

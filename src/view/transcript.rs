@@ -1,0 +1,474 @@
+//! The transcript: one virtual list row per message.
+//!
+//! Model output is untrusted, as in the Servo build: raw HTML shows as the text it is,
+//! only http(s) and mailto links stay links, and images in replies are never fetched.
+
+use super::{HaicoView, Mdi, Palette, duration_text, icon, icon_btn, pulse};
+use crate::controller::MessageView;
+use crate::store::{Role, Stats};
+use gpui_kit::base::SelectableText;
+use gpui_kit::component::{
+    Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Textarea, TextareaState},
+    scroll::ScrollableElement as _,
+    text::{MarkdownExtensions, TextView},
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+/// The transcript's column, as wide as the composer's.
+pub const COLUMN: f32 = 864.;
+const SIDE: f32 = 36.;
+
+/// What every row needs to draw itself.
+struct Rows {
+    chat_id: String,
+    messages: Vec<Rc<MessageView>>,
+    busy: bool,
+    open: HashSet<String>,
+    editing: Option<usize>,
+    edit_input: Entity<TextareaState>,
+    view: WeakEntity<HaicoView>,
+    p: Palette,
+    last_user: Option<usize>,
+}
+
+pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> AnyElement {
+    let Some(chat) = view.chat.as_ref().filter(|c| !c.messages.is_empty()) else {
+        return empty(view, p);
+    };
+    let rows = Rc::new(Rows {
+        chat_id: chat.id.clone(),
+        messages: chat.messages.clone(),
+        busy: chat.busy,
+        open: view.open.clone(),
+        editing: view.editing,
+        edit_input: view.edit_input.clone(),
+        view: cx.entity().downgrade(),
+        p: *p,
+        last_user: chat.messages.iter().rposition(|m| m.role == Role::User),
+    });
+    let spacer = view.spacer;
+    let state = &view.list;
+    let scrolled_up = state.max_offset_for_scrollbar().y > px(0.) && !state.is_scrolled_to_end().unwrap_or(true);
+    let bg = p.bg;
+    div()
+        .id("transcript")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(
+            list(state.clone(), move |ix, _, cx| {
+                // The last row is the spacer under the messages (see `HaicoView::layout_pin`).
+                if ix == rows.messages.len() { div().h(spacer).into_any_element() } else { row(&rows, ix, cx) }
+            })
+            .size_full(),
+        )
+        .vertical_scrollbar(state)
+        // There is more below: a fade says so, and a button goes there.
+        .when(scrolled_up, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(48.))
+                    .bg(linear_gradient(180., linear_color_stop(bg.opacity(0.), 0.), linear_color_stop(bg, 1.))),
+            )
+            .child(
+                div().absolute().left_0().right_0().bottom(px(12.)).flex().justify_center().child(
+                    Button::new("jump-to-latest")
+                        .icon(IconName::ArrowDown)
+                        .tooltip("Jump to latest")
+                        .rounded(px(999.))
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
+    let hint = if view.config.servers.is_empty() {
+        "Add a server in Settings to start."
+    } else {
+        "Pick a model below and start typing."
+    };
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(130.))
+        .px(px(SIDE))
+        .child(icon(Mdi::Chat, 44.).text_color(p.accent_text).mb(px(10.)))
+        .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).mb(px(6.)).child("What can I help with?"))
+        .child(div().text_color(p.muted).child(hint))
+        .into_any_element()
+}
+
+fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
+    let Some(m) = rows.messages.get(ix) else { return div().into_any_element() };
+    let is_step = |m: &MessageView| m.role == Role::Assistant && !m.tools.is_empty();
+    // A reply that used tools spans several messages; they read as one.
+    let after_step = ix > 0 && m.role == Role::Assistant && rows.messages.get(ix - 1).is_some_and(|m| is_step(m));
+    let (mut top, bottom) = match m.role {
+        Role::User => (18., 4.),
+        Role::Assistant => (if after_step { 0. } else { 18. }, if is_step(m) { 0. } else { 26. }),
+    };
+    if ix == 0 {
+        top += 8.;
+    }
+    let body = match m.role {
+        Role::User => user(rows, ix, m),
+        Role::Assistant => assistant(rows, ix, m, cx),
+    };
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(px(SIDE))
+        .pt(px(top))
+        .pb(px(bottom))
+        .child(div().w_full().max_w(px(COLUMN - 2. * SIDE)).child(body))
+        .into_any_element()
+}
+
+fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
+    let p = rows.p;
+    let group = SharedString::from(format!("msg-{ix}"));
+    let editing = rows.editing == Some(ix);
+    let mut body = div().w_full().flex().flex_col().items_end().group(group.clone());
+    if !m.images.is_empty() {
+        body = body.child(
+            div().flex().flex_wrap().justify_end().gap(px(6.)).mb(px(6.)).max_w(relative(0.85)).children(
+                m.images.iter().map(|path| {
+                    img(path.clone()).h(px(160.)).flex_shrink_0().rounded(px(5.)).border_1().border_color(p.border)
+                }),
+            ),
+        );
+    }
+    if editing {
+        return body.child(edit_box(rows)).into_any_element();
+    }
+    if !m.text.trim().is_empty() {
+        body = body.child(
+            div()
+                .max_w(relative(0.85))
+                .bg(p.bubble)
+                .rounded(px(8.))
+                .px(px(15.))
+                .py(px(9.))
+                .line_height(relative(1.5))
+                .child(SelectableText::new(SharedString::from(format!("{}/{ix}", rows.chat_id)), m.text.clone())),
+        );
+    }
+    let last = ix + 1 == rows.messages.len();
+    let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(2.)).opacity(0.).group_hover(group, |s| s.opacity(1.));
+    actions = actions.child(copy_btn(format!("copy-{ix}"), m.text.clone(), &p));
+    if rows.last_user == Some(ix) && !rows.busy {
+        let (view, text) = (rows.view.clone(), m.text.clone());
+        actions = actions.child(icon_btn(SharedString::from(format!("edit-{ix}")), Mdi::Pencil, 16., &p).on_click(
+            move |_, window, cx| {
+                _ = view.update(cx, |this, cx| this.start_edit(ix, &text, window, cx));
+            },
+        ));
+    }
+    if last && !rows.busy {
+        // A question left unanswered by a delete gets its reply here.
+        actions = actions.child(regenerate_btn(rows, ix));
+    }
+    if !rows.busy {
+        actions = actions.child(delete_btn(rows, ix));
+    }
+    body.child(actions).into_any_element()
+}
+
+fn edit_box(rows: &Rows) -> impl IntoElement {
+    let p = rows.p;
+    let (cancel_view, send_view) = (rows.view.clone(), rows.view.clone());
+    div()
+        .w(relative(0.85))
+        .border_1()
+        .border_color(p.border_strong)
+        .rounded(px(7.))
+        .px(px(12.))
+        .py(px(10.))
+        .bg(p.panel)
+        .child(Textarea::new(&rows.edit_input).appearance(false))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(6.))
+                .mt(px(6.))
+                .child(Button::new("edit-cancel").small().label("Cancel").on_click(move |_, _, cx| {
+                    _ = cancel_view.update(cx, |this, cx| this.cancel_edit(cx));
+                }))
+                .child(Button::new("edit-send").small().primary().label("Send").on_click(move |_, window, cx| {
+                    _ = send_view.update(cx, |this, cx| this.send_edit(window, cx));
+                })),
+        )
+}
+
+fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement {
+    let p = rows.p;
+    let key = format!("{}:{ix}", rows.chat_id);
+    let group = SharedString::from(format!("msg-{ix}"));
+    let mut body = div().w_full().flex().flex_col().group(group.clone());
+
+    if !m.reasoning.is_empty() {
+        let open = rows.open.contains(&key);
+        let label = if m.thinking {
+            "Thinking…".to_string()
+        } else if let Some(ms) = m.stats.as_ref().and_then(|s| s.thinking_ms) {
+            format!("Thought for {}s", (ms as f64 / 1000.0).round().max(1.0))
+        } else {
+            "Thoughts".to_string()
+        };
+        let (view, toggle_key) = (rows.view.clone(), key.clone());
+        body = body.child(
+            div().flex().mb(px(if open { 0. } else { 12. })).child(
+                section_head(format!("reasoning-{ix}"), Mdi::Lightbulb, &p)
+                    .cursor_pointer()
+                    .child(div().when(m.thinking, |d| d.text_color(p.text_2)).child(label))
+                    .child(caret(open))
+                    .on_click(move |_, _, cx| {
+                        _ = view.update(cx, |this, cx| this.toggle_open(toggle_key.clone(), ix, cx));
+                    }),
+            ),
+        );
+        if open {
+            body = body.child(
+                div()
+                    .ml(px(13.))
+                    .mt(px(6.))
+                    .mb(px(12.))
+                    .pl(px(16.))
+                    .py(px(2.))
+                    .border_l_2()
+                    .border_color(p.border)
+                    .text_color(p.muted)
+                    .text_size(px(13.5))
+                    .child(markdown(format!("{}/{ix}/reasoning", rows.chat_id), &m.reasoning)),
+            );
+        }
+    }
+
+    if !m.text.trim().is_empty() {
+        body = body.child(markdown(format!("{}/{ix}", rows.chat_id), &m.text));
+    } else if m.streaming && !m.thinking {
+        body = body.child(typing(&p));
+    }
+
+    if let Some(error) = &m.error {
+        body = body.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .mt(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(5.))
+                .text_color(p.danger)
+                .bg(p.soft)
+                .border_1()
+                .border_color(p.border)
+                .text_size(px(13.))
+                .child(icon(Mdi::Alert, 17.))
+                .child(SelectableText::new(SharedString::from(format!("{}/{ix}/error", rows.chat_id)), error.clone())),
+        );
+    }
+
+    if !m.tools.is_empty() {
+        body = body.child(tools(rows, ix, m, &key));
+    }
+    if m.stopped {
+        body = body.child(div().mt(px(8.)).text_size(px(12.5)).text_color(p.muted).child("Stopped."));
+    }
+
+    // A message that called tools is a step of the reply; the actions go under its end.
+    if !m.streaming && (m.tools.is_empty() || m.stopped || m.error.is_some()) {
+        let last = ix + 1 == rows.messages.len();
+        let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(8.));
+        actions = actions.child(copy_btn(format!("copy-{ix}"), m.text.clone(), &p));
+        if last && !rows.busy {
+            actions = actions.child(regenerate_btn(rows, ix));
+        }
+        if !rows.busy {
+            actions = actions.child(delete_btn(rows, ix));
+        }
+        let (muted, faint) = (p.muted, p.faint);
+        actions = actions.child(
+            div()
+                .ml(px(8.))
+                .text_size(px(12.))
+                .text_color(faint)
+                .group_hover(group, move |s| s.text_color(muted))
+                .whitespace_nowrap()
+                .child(stats_text(m.stats.as_ref())),
+        );
+        body = body.child(actions);
+    }
+    body.into_any_element()
+}
+
+/// The head of a collapsible section: an icon, then the caller's text and `caret`.
+fn section_head(id: String, name: Mdi, p: &Palette) -> Stateful<Div> {
+    let (hover, text_2) = (p.hover, p.text_2);
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(28.))
+        .pl(px(6.))
+        .pr(px(8.))
+        .rounded(px(4.))
+        .text_size(px(13.))
+        .text_color(p.muted)
+        .hover(move |s| s.bg(hover).text_color(text_2))
+        .child(icon(name, 16.))
+}
+
+fn caret(open: bool) -> Icon {
+    icon(if open { Mdi::ChevronDown } else { Mdi::ChevronRight }, 15.).flex_none()
+}
+
+fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement {
+    let p = rows.p;
+    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(2.)).mb(px(if m.stopped { 10. } else { 4. }));
+    for (i, call) in m.tools.iter().enumerate() {
+        let (look, doing, done) = match call.name.as_str() {
+            "web_search" => (Mdi::Magnify, "Searching", "Searched"),
+            "web_get" => (Mdi::FileDocument, "Reading", "Read"),
+            "web_fetch" => (Mdi::TextBoxSearch, "Extracting from", "Extracted from"),
+            other => (Mdi::Web, other, other),
+        };
+        let tool_key = format!("{key}:tool{i}");
+        let open = rows.open.contains(&tool_key);
+        let pending = call.result.is_none() && rows.busy && !m.stopped;
+        let verb = match (&call.result, pending) {
+            (_, true) => doing.to_string(),
+            (Some(_), _) if call.error => format!("{done} (failed)"),
+            (Some(_), _) => done.to_string(),
+            (None, _) => format!("{done} (not run)"),
+        };
+        let has_result = call.result.is_some();
+        let (view, toggle_key) = (rows.view.clone(), tool_key);
+        let head = section_head(format!("tool-{ix}-{i}"), look, &p)
+            .max_w_full()
+            .map(|d| {
+                let verb = div().flex_none().text_color(if call.error { p.danger } else { p.text_2 }).child(verb);
+                if pending {
+                    d.child(pulse(verb, SharedString::from(format!("tool-pulse-{ix}-{i}")), 0.))
+                } else {
+                    d.child(verb)
+                }
+            })
+            .child(div().min_w_0().max_w(px(560.)).truncate().child(call.label.clone()))
+            // Only a call with a result has something to open.
+            .when(has_result, |d| {
+                d.cursor_pointer().child(caret(open)).on_click(move |_, _, cx| {
+                    _ = view.update(cx, |this, cx| this.toggle_open(toggle_key.clone(), ix, cx));
+                })
+            });
+        list = list.child(div().flex().child(head));
+        if open && let Some(result) = &call.result {
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("tool-body-{ix}-{i}")))
+                    .ml(px(13.))
+                    .mt(px(4.))
+                    .mb(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .border_l_2()
+                    .border_color(p.border)
+                    .text_color(p.muted)
+                    .text_size(px(12.))
+                    .font_family("Cascadia Mono")
+                    .child(SelectableText::new(
+                        SharedString::from(format!("{}/{ix}/tool{i}", rows.chat_id)),
+                        result.clone(),
+                    )),
+            );
+        }
+    }
+    list
+}
+
+fn typing(p: &Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .gap(px(4.))
+        .py(px(8.))
+        .children((0..3).map(|i| {
+            pulse(div().size(px(6.)).rounded_full().bg(p.faint), ("typing", i as usize), 0.2 * i as f32)
+        }))
+}
+
+fn copy_btn(id: String, text: String, p: &Palette) -> Stateful<Div> {
+    icon_btn(SharedString::from(id), Mdi::Copy, 16., p).on_click(move |_, window, cx| HaicoView::copy(&text, window, cx))
+}
+
+fn regenerate_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
+    let view = rows.view.clone();
+    icon_btn(SharedString::from(format!("regen-{ix}")), Mdi::Refresh, 16., &rows.p).on_click(move |_, _, cx| {
+        _ = view.update(cx, |this, _| this.regenerate());
+    })
+}
+
+fn delete_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
+    let view = rows.view.clone();
+    icon_btn(SharedString::from(format!("delete-{ix}")), Mdi::Trash, 16., &rows.p).on_click(move |_, _, cx| {
+        _ = view.update(cx, |this, _| this.delete_message(ix));
+    })
+}
+
+/// A reply's markdown, with the untrusted parts defused (see the module doc).
+fn markdown(id: String, text: &str) -> TextView {
+    TextView::markdown(SharedString::from(id), text.to_string())
+        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+        .link(|link, _| safe_link(&link.url).then(|| link.clone()))
+        .image_source(|_| ImageSource::Resource(Resource::Embedded(SharedString::default())))
+        .code_block_actions(|block, _, _| {
+            let code = block.code();
+            Button::new("code-copy").ghost().xsmall().icon(Icon::new(Mdi::Copy)).on_click(
+                move |_, window, cx| HaicoView::copy(&code, window, cx),
+            )
+        })
+        .selectable(true)
+}
+
+fn safe_link(url: &str) -> bool {
+    let url = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme))
+}
+
+fn stats_text(stats: Option<&Stats>) -> String {
+    let Some(s) = stats else { return String::new() };
+    let mut parts = Vec::new();
+    if !s.model.is_empty() {
+        parts.push(s.model.clone());
+    }
+    if let Some(n) = s.completion_tokens.filter(|n| *n > 0) {
+        parts.push(format!("{n} tokens"));
+    }
+    if let Some(tps) = s.tokens_per_sec {
+        parts.push(format!("{tps:.1} tok/s"));
+    }
+    if let Some(ms) = s.ttft_ms.filter(|ms| *ms > 0) {
+        parts.push(format!("{:.2}s to first token", ms as f64 / 1000.0));
+    }
+    if s.duration_ms > 0 {
+        parts.push(format!("{} total", duration_text(s.duration_ms)));
+    }
+    parts.join(" · ")
+}
