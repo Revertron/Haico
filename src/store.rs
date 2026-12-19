@@ -188,6 +188,11 @@ pub struct ToolCall {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
+    /// The context-usage line the model saw after the result. Kept apart from the result so
+    /// the page doesn't show it, and sent again with the history so the server's prompt cache
+    /// still matches on the next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl Message {

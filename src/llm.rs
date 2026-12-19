@@ -49,7 +49,7 @@ fn merge_tool_calls(calls: &mut Vec<ToolCall>, deltas: &Value) {
     for (n, delta) in deltas.as_array().into_iter().flatten().enumerate() {
         let index = delta["index"].as_u64().map(|i| i as usize).unwrap_or(n);
         while calls.len() <= index {
-            calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new(), result: None, error: false });
+            calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new(), result: None, error: false, note: None });
         }
         let call = &mut calls[index];
         if let Some(id) = delta["id"].as_str().filter(|s| !s.is_empty()) {

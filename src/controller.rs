@@ -64,7 +64,7 @@ pub enum Input {
     Done { chat_id: String, result: Result<(llm::Reply, Stats), String> },
     /// A reply that called tools; they run next.
     Round { chat_id: String, reply: llm::Reply, stats: Stats },
-    ToolResult { chat_id: String, index: usize, text: String, error: bool },
+    ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String> },
     /// The tool results are in and the model is asked again.
     NextRound { chat_id: String },
     Title { chat_id: String, title: String },
@@ -101,6 +101,8 @@ pub struct Controller {
     proxy: EventLoopProxy<AppEvent>,
     tx: UnboundedSender<Input>,
     web: WebTools,
+    /// Context window by (server, model id), from the last model listing.
+    context_lengths: HashMap<(String, String), u64>,
 }
 
 impl Controller {
@@ -119,6 +121,7 @@ impl Controller {
             proxy,
             tx,
             web: WebTools::new(),
+            context_lengths: HashMap::new(),
         }
     }
 
@@ -167,7 +170,7 @@ impl Controller {
                 self.finish_reply(&chat_id, reply, stats);
                 self.emit_last_message(&chat_id, false);
             }
-            Input::ToolResult { chat_id, index, text, error } => {
+            Input::ToolResult { chat_id, index, text, error, note } => {
                 if !self.turns.contains_key(&chat_id) {
                     return;
                 }
@@ -175,6 +178,7 @@ impl Controller {
                 if let Some(call) = chat.messages.last_mut().and_then(|m| m.tool_calls.get_mut(index)) {
                     call.result = Some(text);
                     call.error = error;
+                    call.note = note;
                 }
                 let chat = chat.clone();
                 self.save(&chat);
@@ -197,7 +201,14 @@ impl Controller {
                 }
             }
             Input::Models { server, result } => match result {
-                Ok(models) => self.emit(json!({ "ev": "models", "server": server, "models": models })),
+                Ok(models) => {
+                    for m in &models {
+                        if let Some(n) = m.context_length {
+                            self.context_lengths.insert((server.clone(), m.id.clone()), n);
+                        }
+                    }
+                    self.emit(json!({ "ev": "models", "server": server, "models": models }))
+                }
                 Err(error) => self.emit(json!({ "ev": "models", "server": server, "models": [], "error": error })),
             },
         }
@@ -486,6 +497,7 @@ impl Controller {
         let tx = self.tx.clone();
         let id = chat_id.to_string();
         let model = options.model.clone();
+        let window = self.context_lengths.get(&(server.name.clone(), model.clone())).copied();
         let enabled: Vec<String> = tools::ALL.iter().filter(|n| options.tools.iter().any(|t| t == *n)).map(|n| n.to_string()).collect();
         let web = (!enabled.is_empty()).then(|| {
             // web_fetch extracts with the same model and effort the reply uses.
@@ -520,13 +532,18 @@ impl Controller {
                 };
                 let calls = reply.tool_calls.clone();
                 body["messages"].as_array_mut().expect("messages").push(assistant_json(&reply.content, &calls));
+                // The model can't tell how full its context is, so each result says it; the
+                // server only counts up to its last reply, the results since are estimated.
+                let mut used = stats.prompt_tokens.zip(stats.completion_tokens).map(|(p, c)| p + c);
                 let _ = tx.send(Input::Round { chat_id: id.clone(), reply, stats });
                 for (index, call) in calls.iter().enumerate() {
                     let out = tools.call(setup, &call.name, &call.arguments).await;
+                    used = used.map(|n| n + estimate_tokens(&out.text));
+                    let note = used.zip(window).map(|(used, window)| context_note(used, window));
                     body["messages"].as_array_mut().expect("messages").push(json!({
-                        "role": "tool", "tool_call_id": call.id, "content": out.text,
+                        "role": "tool", "tool_call_id": call.id, "content": with_note(&out.text, note.as_deref()),
                     }));
-                    let _ = tx.send(Input::ToolResult { chat_id: id.clone(), index, text: out.text, error: out.error });
+                    let _ = tx.send(Input::ToolResult { chat_id: id.clone(), index, text: out.text, error: out.error, note });
                 }
                 let _ = tx.send(Input::NextRound { chat_id: id.clone() });
             }
@@ -798,6 +815,33 @@ fn assistant_json(content: &str, calls: &[ToolCall]) -> Value {
     json!({ "role": "assistant", "content": content, "tool_calls": calls })
 }
 
+/// A rough token count for text the server hasn't counted yet; about 4 characters per token
+/// in English, fewer in other scripts, so it errs low there.
+fn estimate_tokens(text: &str) -> u64 {
+    text.chars().count().div_ceil(4) as u64
+}
+
+fn context_note(used: u64, window: u64) -> String {
+    let pct = used * 100 / window.max(1);
+    format!("[Context: {} of {} tokens used ({pct}%)]", short_tokens(used), short_tokens(window))
+}
+
+fn with_note(text: &str, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{text}\n\n{note}"),
+        None => text.to_string(),
+    }
+}
+
+/// 38200 → "38.2k", 65536 → "65.5k", 900 → "900".
+fn short_tokens(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let k = format!("{:.1}", n as f64 / 1000.0);
+    format!("{}k", k.strip_suffix(".0").unwrap_or(&k))
+}
+
 /// Today's date as YYYY-MM-DD (UTC), for the web prompt: without it a model searching for
 /// "latest" has no idea what now is.
 fn today() -> String {
@@ -898,6 +942,7 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Stor
                 // Every call needs an answer, even one a stop cut short.
                 for call in &m.tool_calls {
                     let result = call.result.as_deref().unwrap_or("The call was interrupted before it finished.");
+                    let result = with_note(result, call.note.as_deref());
                     messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
                 }
             }
