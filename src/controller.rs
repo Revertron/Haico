@@ -568,7 +568,12 @@ impl Controller {
         }
         self.dirty.remove(&chat_id);
         match result {
-            Ok((reply, stats)) => {
+            Ok((reply, mut stats)) => {
+                // The answer's time covers the whole turn, tool rounds included, as Stop records it;
+                // the earlier rounds' messages keep their own.
+                if let Some(turn) = self.turns.get(&chat_id) {
+                    stats.duration_ms = turn.started.elapsed().as_millis() as u64;
+                }
                 self.finish_reply(&chat_id, reply, stats);
                 if let Some((text, options)) = self.untitled.remove(&chat_id) {
                     self.spawn_title(&chat_id, &text, &options);

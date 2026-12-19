@@ -148,6 +148,7 @@ pub struct Stats {
     pub completion_tokens: Option<u64>,
     /// Milliseconds from sending to the first token of any kind.
     pub ttft_ms: Option<u64>,
+    /// Milliseconds of the round; on a turn's final message, of the whole turn.
     pub duration_ms: u64,
     pub tokens_per_sec: Option<f64>,
     /// Milliseconds spent in reasoning, from its first token to the first answer token.

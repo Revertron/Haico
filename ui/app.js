@@ -484,7 +484,15 @@ function statsText(s) {
   if (s.completion_tokens) parts.push(`${s.completion_tokens} tokens`);
   if (s.tokens_per_sec) parts.push(`${s.tokens_per_sec.toFixed(1)} tok/s`);
   if (s.ttft_ms) parts.push(`${(s.ttft_ms / 1000).toFixed(2)}s to first token`);
+  if (s.duration_ms) parts.push(`${durationText(s.duration_ms)} total`);
   return parts.join(" · ");
+}
+
+// 8400 → "8.4s", 95000 → "1m 35s".
+function durationText(ms) {
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const secs = Math.round(ms / 1000);
+  return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
 }
 
 // Edit and regenerate act on the last exchange only, and not while it is being written.
