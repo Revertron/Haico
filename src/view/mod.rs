@@ -3,6 +3,7 @@
 
 mod composer;
 mod icons;
+mod math;
 mod palette;
 mod settings;
 mod sidebar;

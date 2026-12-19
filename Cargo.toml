@@ -8,6 +8,14 @@ description = "Haico: a lean LLM chat client for OpenAI-compatible servers and L
 # The UI: GPUI with gpui-component's widgets, pinned together (gpui 0.3.0). Pinned exactly
 # while gpui-kit's API still moves between releases. `syntect` highlights fenced code.
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
+# Math in replies: RaTeX is a KaTeX port in pure Rust; the fonts are embedded so a formula
+# looks the same on every machine.
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+# Decodes RaTeX's PNG for a GPUI image; the version GPUI itself uses.
+image = { version = "0.25", default-features = false, features = ["png"] }
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 

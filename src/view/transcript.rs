@@ -3,7 +3,7 @@
 //! Model output is untrusted, as in the Servo build: raw HTML shows as the text it is,
 //! only http(s) and mailto links stay links, and images in replies are never fetched.
 
-use super::{HaicoView, Mdi, Palette, duration_text, icon, icon_btn, pulse};
+use super::{HaicoView, Mdi, Palette, duration_text, icon, icon_btn, math, pulse};
 use crate::controller::MessageView;
 use crate::store::{Role, Stats};
 use gpui_kit::base::SelectableText;
@@ -434,8 +434,10 @@ fn delete_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
 
 /// A reply's markdown, with the untrusted parts defused (see the module doc).
 fn markdown(id: String, text: &str) -> TextView {
-    TextView::markdown(SharedString::from(id), text.to_string())
-        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+    TextView::markdown(SharedString::from(id), crate::markdown::latex_delimiters(text).into_owned())
+        .markdown_extensions(
+            MarkdownExtensions::default().raw_html(false).plugin(math::InlineMath).plugin(math::BlockMath),
+        )
         .link(|link, _| safe_link(&link.url).then(|| link.clone()))
         .image_source(|_| ImageSource::Resource(Resource::Embedded(SharedString::default())))
         .code_block_actions(|block, _, _| {
