@@ -281,8 +281,13 @@ fn tools_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             list = list.child(
                 menu_row(format!("tool-{name}"), Some(look), label, sub, &p)
                     .on_click(move |_, _, cx| flip_row(cx))
+                    // An enabled Switch lets its click bubble on to the row, which flipped the tool
+                    // a second time: clicking a switch changed nothing.
                     .child(Switch::new(SharedString::from(format!("switch-{name}"))).checked(checked).on_click(
-                        move |_, _, cx| flip(cx),
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            flip(cx);
+                        },
                     )),
             );
         }
