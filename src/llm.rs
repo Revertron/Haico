@@ -30,6 +30,8 @@ pub struct Client {
 pub enum Chunk {
     Content(String),
     Reasoning(String),
+    /// A piece of tool call `index`: a fragment of its name, of its arguments, or of both.
+    ToolCall { index: usize, name: String, arguments: String },
     /// The request failed and is sent again after `delay`.
     Retrying { error: String, delay: Duration },
 }
@@ -241,6 +243,16 @@ impl Client {
                 }
                 if delta["tool_calls"].is_array() {
                     merge_tool_calls(&mut reply.tool_calls, &delta["tool_calls"]);
+                    // Passed on too: a long call (a whole file for write_file) otherwise streams
+                    // for minutes with nothing on screen.
+                    for (n, call) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                        let name = call["function"]["name"].as_str().unwrap_or_default();
+                        let arguments = call["function"]["arguments"].as_str().unwrap_or_default();
+                        if !name.is_empty() || !arguments.is_empty() {
+                            let index = call["index"].as_u64().map(|i| i as usize).unwrap_or(n);
+                            on_chunk(Chunk::ToolCall { index, name: name.to_string(), arguments: arguments.to_string() });
+                        }
+                    }
                 }
             }
         }

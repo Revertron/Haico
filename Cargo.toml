@@ -33,6 +33,10 @@ toml = "1"
 anyhow = "1"
 base64 = "0.23"
 rfd = { version = "0.18.0", default-features = false }
+# A project's glob and grep: a walk that honors .gitignore, glob patterns, and the regex.
+ignore = "0.4.33"
+globset = "0.4.20"
+regex = "1.13"
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.

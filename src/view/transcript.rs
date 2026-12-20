@@ -92,10 +92,17 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
 }
 
 fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
+    let project = view.chat.as_ref().and_then(|c| c.project.as_ref().map(|dir| (c.title.clone(), dir.display().to_string())));
     let hint = if view.config.servers.is_empty() {
         "Add a server in Settings to start."
+    } else if project.is_some() {
+        "The model can list, search, read, create and edit files in this folder, and nowhere else."
     } else {
         "Pick a model below and start typing."
+    };
+    let (look, heading) = match &project {
+        Some((title, _)) => (Mdi::CodeBlockBraces, title.clone()),
+        None => (Mdi::Chat, "What can I help with?".into()),
     };
     div()
         .flex_1()
@@ -104,8 +111,9 @@ fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
         .items_center()
         .pt(px(130.))
         .px(px(SIDE))
-        .child(icon(Mdi::Chat, 44.).text_color(p.accent_text).mb(px(10.)))
-        .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).mb(px(6.)).child("What can I help with?"))
+        .child(icon(look, 44.).text_color(p.accent_text).mb(px(10.)))
+        .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).mb(px(6.)).child(heading))
+        .when_some(project, |d, (_, dir)| d.child(div().text_color(p.text_2).mb(px(4.)).child(dir)))
         .child(div().text_color(p.muted).child(hint))
         .into_any_element()
 }
@@ -260,8 +268,11 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
 
     if !m.text.trim().is_empty() {
         body = body.child(markdown(format!("{}/{ix}", rows.chat_id), &m.text));
-    } else if m.streaming && !m.thinking {
+    } else if m.streaming && !m.thinking && m.drafting.is_empty() {
         body = body.child(typing(&p));
+    }
+    if !m.drafting.is_empty() {
+        body = body.child(drafting(rows, ix, m));
     }
 
     if let Some(error) = &m.error {
@@ -343,12 +354,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
     let p = rows.p;
     let mut list = div().flex().flex_col().gap(px(2.)).mt(px(2.)).mb(px(if m.stopped { 10. } else { 4. }));
     for (i, call) in m.tools.iter().enumerate() {
-        let (look, doing, done) = match call.name.as_str() {
-            "web_search" => (Mdi::Magnify, "Searching", "Searched"),
-            "web_get" => (Mdi::FileDocument, "Reading", "Read"),
-            "web_fetch" => (Mdi::TextBoxSearch, "Extracting from", "Extracted from"),
-            other => (Mdi::Web, other, other),
-        };
+        let (look, doing, done) = tool_look(&call.name);
         let tool_key = format!("{key}:tool{i}");
         let open = rows.open.contains(&tool_key);
         let pending = call.result.is_none() && rows.busy && !m.stopped;
@@ -402,6 +408,51 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         }
     }
     list
+}
+
+/// A tool's icon and its verbs while running and once done.
+fn tool_look(name: &str) -> (Mdi, &str, &str) {
+    match name {
+        "web_search" => (Mdi::Magnify, "Searching", "Searched"),
+        "web_get" => (Mdi::FileDocument, "Reading", "Read"),
+        "web_fetch" => (Mdi::TextBoxSearch, "Extracting from", "Extracted from"),
+        "list_dir" => (Mdi::Folder, "Listing", "Listed"),
+        "glob" => (Mdi::FolderSearch, "Finding files", "Found files"),
+        "grep" => (Mdi::FileSearch, "Searching for", "Searched for"),
+        "read_file" => (Mdi::FileDocument, "Reading", "Read"),
+        "write_file" => (Mdi::FilePlus, "Writing", "Wrote"),
+        "edit_file" => (Mdi::Pencil, "Editing", "Edited"),
+        other => (Mdi::Web, other, other),
+    }
+}
+
+/// The tool calls the model is still writing out: a pulsing chip each, with what the call is
+/// about once known and how much of it has come, so a long one (a whole file) visibly moves.
+fn drafting(rows: &Rows, ix: usize, m: &MessageView) -> impl IntoElement {
+    let p = rows.p;
+    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(2.)).mb(px(4.));
+    for (i, draft) in m.drafting.iter().enumerate() {
+        let look = if draft.name.is_empty() { Mdi::Creation } else { tool_look(&draft.name).0 };
+        let verb = div().flex_none().text_color(p.text_2).child("Generating tool call…");
+        let head = section_head(format!("draft-{ix}-{i}"), look, &p)
+            .max_w_full()
+            .child(pulse(verb, SharedString::from(format!("draft-pulse-{ix}-{i}")), 0.))
+            .when_some(draft.label.clone(), |d, label| d.child(div().min_w_0().max_w(px(480.)).truncate().child(label)))
+            .when(draft.bytes > 0, |d| {
+                d.child(div().flex_none().text_color(p.faint).whitespace_nowrap().child(size_text(draft.bytes)))
+            });
+        list = list.child(div().flex().child(head));
+    }
+    list
+}
+
+/// 900 → "900 B", 12700 → "12.4 KB".
+fn size_text(bytes: usize) -> String {
+    match bytes {
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
+    }
 }
 
 fn typing(p: &Palette) -> impl IntoElement {

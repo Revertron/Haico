@@ -20,11 +20,12 @@ use gpui_kit::{TaskExt as _, prelude::FluentBuilder as _, *};
 pub use icons::Mdi;
 pub use palette::{Palette, palette};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-actions!(haico, [NewChat, OpenSettings, StopReply]);
+actions!(haico, [NewChat, NewProject, OpenSettings, StopReply]);
 
 /// The default window size, and the smallest it can be made.
 const WINDOW_SIZE: (f32, f32) = (1180., 780.);
@@ -41,9 +42,14 @@ const PIN_TRIES: u32 = 10;
 pub fn run(store: Store, core: UnboundedSender<Input>, events: UnboundedReceiver<Event>, theme: String) {
     gpui_kit::application().with_assets(icons::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // After init, which reads Windows' "Animation effects" switch: with it off every
+        // animation froze on its first frame, and the busy pulses (the "Generating tool call…"
+        // chip among them) sat faint and still, as if nothing was happening.
+        gpui_kit::base::set_reduce_motion_preference(gpui_kit::base::ReduceMotionPreference::Allow, cx);
         palette::install(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewChat, None),
+            KeyBinding::new("ctrl-shift-n", NewProject, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", StopReply, Some("Haico")),
         ]);
@@ -109,6 +115,8 @@ pub struct Models {
 pub struct OpenChat {
     pub id: String,
     pub title: SharedString,
+    /// The folder, when the chat is a project.
+    pub project: Option<PathBuf>,
     pub busy: bool,
     pub context_tokens: Option<u64>,
     pub messages: Vec<Rc<MessageView>>,
@@ -361,20 +369,24 @@ impl HaicoView {
     }
 
     /// Startup hooks for checking the UI without clicking: HAICO_OPEN opens a chat by id
-    /// ("first" for the newest), HAICO_TOP starts it at the top, HAICO_SEND sends a message
-    /// (into that chat, or a new one), HAICO_SETTINGS opens a settings tab.
+    /// ("first" for the newest), HAICO_PROJECT makes a project of a folder, HAICO_TOP starts
+    /// the chat at the top, HAICO_SEND sends a message (into that chat or project, or a new
+    /// chat), HAICO_SETTINGS opens a settings tab.
     fn run_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         self.checks.top = env("HAICO_TOP").is_some();
         self.checks.send = env("HAICO_SEND");
-        match env("HAICO_OPEN") {
-            Some(id) => {
+        match (env("HAICO_OPEN"), env("HAICO_PROJECT")) {
+            (Some(id), _) => {
                 let id = if id == "first" { self.chats.first().map(|c| c.id.clone()) } else { Some(id) };
                 if let Some(id) = id {
                     self.open_chat(id);
                 }
             }
-            None => {
+            (None, Some(dir)) => {
+                let _ = self.core.send(Input::NewProject { dir: dir.into(), options: self.opts.clone() });
+            }
+            (None, None) => {
                 if let Some(text) = self.checks.send.take() {
                     self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
                     self.submit(window, cx);
@@ -439,14 +451,19 @@ impl HaicoView {
         self.ensure_models(&server);
         let count = chat.messages.len();
         let last_user = chat.messages.iter().rposition(|m| m.role == crate::store::Role::User);
+        let placeholder = match (&chat.project, count) {
+            (Some(_), 0) => "Ask about this project, or say what to change…",
+            _ => "Continue this conversation…",
+        };
         self.chat = Some(OpenChat {
             id: chat.id,
             title: chat.title.into(),
+            project: chat.project,
             busy: chat.busy,
             context_tokens: chat.context_tokens,
             messages: chat.messages.into_iter().map(Rc::new).collect(),
         });
-        self.composer.update(cx, |s, cx| s.set_placeholder("Continue this conversation…", window, cx));
+        self.composer.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
         let kept = self.list.logical_scroll_top();
         self.list.reset(count + 1);
@@ -493,6 +510,11 @@ impl HaicoView {
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Asks for a folder; the controller makes the project and opens it.
+    pub fn new_project(&mut self) {
+        self.send(UiCmd::PickProject { options: self.opts.clone() });
     }
 
     /// Puts the question at the top of the view, for the answer to grow below it rather than
@@ -683,6 +705,7 @@ impl Render for HaicoView {
         self.layout_pin(cx);
         let p = palette(cx);
         let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
+        let project = self.chat.as_ref().and_then(|c| c.project.as_ref()).map(|d| d.display().to_string());
 
         h_flex_root()
             .id("haico")
@@ -692,6 +715,7 @@ impl Render for HaicoView {
             .bg(p.app)
             .text_color(p.text)
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.new_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &NewProject, _, _| this.new_project()))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(settings::Tab::Servers, window, cx)
             }))
@@ -726,7 +750,11 @@ impl Render for HaicoView {
                                     },
                                 )))
                             })
+                            .when(project.is_some(), |d| d.child(icon(Mdi::CodeBlockBraces, 18.).text_color(p.text_2)))
                             .child(div().font_weight(FontWeight::MEDIUM).truncate().max_w(relative(0.6)).child(title))
+                            .when_some(project, |d, dir| {
+                                d.child(div().min_w_0().truncate().text_size(px(12.5)).text_color(p.muted).child(dir))
+                            })
                             .when_some(self.chat.as_ref().map(|c| c.id.clone()), |d, id| {
                                 d.child(sidebar::chat_menu("chat-menu".into(), id, cx))
                             }),

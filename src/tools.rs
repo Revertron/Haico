@@ -1,6 +1,8 @@
 //! The web tools the model can be offered, each switched on per chat: `web_search`, `web_get`
-//! and `web_fetch`, from haico's `tools/web.rs`.
+//! and `web_fetch`, from haico's `tools/web.rs`. A project's file tools (`files.rs`) are
+//! offered and called through here too.
 
+use crate::files;
 use crate::llm::Client;
 use crate::markdown;
 use crate::readable;
@@ -24,7 +26,7 @@ pub const MAX_PAGE_BYTES: usize = 65536;
 const DEFAULT_RESULTS: usize = 10;
 const TINYFISH_URL: &str = "https://api.search.tinyfish.ai";
 
-/// Every tool, in the order they are offered and listed.
+/// Every web tool, in the order they are offered and listed.
 pub const ALL: [&str; 3] = ["web_search", "web_get", "web_fetch"];
 
 /// The definitions of the enabled tools, in the OpenAI `tools` format. Each description only
@@ -92,17 +94,20 @@ pub fn definitions(enabled: &[String]) -> Value {
             }
         }));
     }
+    list.extend(files::ALL.iter().filter(|n| on(n)).filter_map(|n| files::definition(n)));
     Value::Array(list)
 }
 
-/// What one turn's tool calls go by: the tools it offered, the search backend, and the
-/// chat's own server and model, which web_fetch extracts with.
+/// What one turn's tool calls go by: the tools it offered, the search backend, the chat's
+/// own server and model, which web_fetch extracts with, and a project's folder.
 pub struct Setup {
     pub enabled: Vec<String>,
     pub search: Search,
     pub client: Client,
     /// The request fields the extraction shares with the chat's replies (model, effort).
     pub base: Value,
+    /// The folder the file tools work in; None outside a project.
+    pub project: Option<std::path::PathBuf>,
 }
 
 /// What a tool call came to: text for the model, and whether it is a failure.
@@ -112,19 +117,55 @@ pub struct Output {
 }
 
 impl Output {
-    fn ok(text: String) -> Self {
+    pub fn ok(text: String) -> Self {
         Output { text, error: false }
     }
-    fn err(text: String) -> Self {
+    pub fn err(text: String) -> Self {
         Output { text, error: true }
     }
 }
 
-/// A short human label for a call, shown on its card: the query or the URL.
+/// The argument a call's card names it by.
+fn label_key(name: &str) -> &'static str {
+    match name {
+        "web_search" => "query",
+        "glob" | "grep" => "pattern",
+        "web_get" | "web_fetch" => "url",
+        _ => "path",
+    }
+}
+
+/// A short human label for a call, shown on its card: the query, the URL or the path.
 pub fn label(name: &str, arguments: &str) -> String {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
-    let key = if name == "web_search" { "query" } else { "url" };
-    args[key].as_str().map(str::to_string).unwrap_or_else(|| arguments.to_string())
+    let key = label_key(name);
+    match args[key].as_str() {
+        Some(value) => value.to_string(),
+        None if name == "list_dir" => "the project folder".to_string(),
+        None => arguments.to_string(),
+    }
+}
+
+/// The label of a call whose arguments are still streaming in, so not yet valid JSON: the
+/// label's string once its closing quote has arrived. Models write the path or URL first, so
+/// it shows long before a big `content` is done.
+pub fn partial_label(name: &str, arguments: &str) -> Option<String> {
+    let key = format!("\"{}\"", label_key(name));
+    let rest = arguments[arguments.find(&key)? + key.len()..].trim_start();
+    let mut chars = rest.strip_prefix(':')?.trim_start().strip_prefix('"')?.chars();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => value.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                other => other,
+            }),
+            c => value.push(c),
+        }
+    }
+    None
 }
 
 /// The web client, kept for the whole session so connections are pooled and cookies survive
@@ -148,6 +189,12 @@ impl WebTools {
             Ok(v) => v,
             Err(e) => return Output::err(format!("The arguments are not valid JSON: {e}")),
         };
+        if files::is_file_tool(name) {
+            return match &setup.project {
+                Some(root) => files::call(root, name, &args).await,
+                None => Output::err(format!("There is no tool named `{name}`.")),
+            };
+        }
         let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
         match name {
             "web_search" => {
@@ -628,6 +675,18 @@ mod tests {
         assert_eq!(label("web_search", r#"{"query":"rust"}"#), "rust");
         assert_eq!(label("web_get", r#"{"url":"https://a.b/"}"#), "https://a.b/");
         assert_eq!(label("web_fetch", r#"{"url":"https://a.b/","prompt":"x"}"#), "https://a.b/");
+        assert_eq!(label("edit_file", r#"{"path":"src/main.rs","old_string":"a"}"#), "src/main.rs");
+        assert_eq!(label("list_dir", "{}"), "the project folder");
+        assert_eq!(label("grep", r#"{"pattern":"fn main","path":"src"}"#), "fn main");
+    }
+
+    #[test]
+    fn a_label_shows_once_its_string_is_complete() {
+        assert_eq!(partial_label("write_file", r#"{"path": "src\\main.rs", "content": "fn ma"#).as_deref(), Some("src\\main.rs"));
+        assert_eq!(partial_label("write_file", r#"{"path":"src/ma"#), None);
+        assert_eq!(partial_label("write_file", r#"{"content":"x"#), None);
+        assert_eq!(partial_label("web_search", r#"{"query":"say \"hi\"","#).as_deref(), Some(r#"say "hi""#));
+        assert_eq!(partial_label("grep", ""), None);
     }
 
     #[test]

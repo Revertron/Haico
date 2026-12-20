@@ -1,4 +1,4 @@
-//! The sidebar: new chat, search, the chats by day, settings and theme.
+//! The sidebar: new chat or project, search, the chats and projects by day, settings and theme.
 
 use super::{HaicoView, Mdi, Palette, icon, icon_btn, pulse, settings};
 use crate::controller::UiCmd;
@@ -54,6 +54,12 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                         .child(div().flex_1().child("New chat"))
                         .child(div().text_size(px(11.5)).text_color(p.faint).child("Ctrl N"))
                         .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
+                )
+                .child(
+                    nav_item("new-project", Mdi::CodeBlockBraces, &p)
+                        .child(div().flex_1().child("New project"))
+                        .child(div().text_size(px(11.5)).text_color(p.faint).child("Ctrl Shift N"))
+                        .on_click(cx.listener(|this, _, _, _| this.new_project())),
                 )
                 .child(
                     div()
@@ -128,9 +134,16 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
         let active = view.chat.as_ref().is_some_and(|c| c.id == chat.id);
         let id = chat.id.clone();
         let row = SharedString::from(format!("chat-row-{}", chat.id));
+        let look = if chat.project.is_some() { Mdi::CodeBlockBraces } else { Mdi::Message };
+        let folder = chat.project.as_ref().map(|d| d.display().to_string());
         list = list.child(
             div()
                 .id(SharedString::from(format!("chat-{}", chat.id)))
+                .when_some(folder, |d, folder| {
+                    d.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(folder.clone()).build(window, cx)
+                    })
+                })
                 .group(row.clone())
                 .relative()
                 .flex()
@@ -145,6 +158,7 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
                 .hover(move |s| s.bg(p.hover).text_color(p.text))
                 .when(active, |d| d.bg(p.active).text_color(p.text).font_weight(FontWeight::MEDIUM))
                 .on_click(cx.listener(move |this, _, _, _| this.open_chat(id.clone())))
+                .child(icon(look, 16.).flex_none().mr(px(8.)))
                 .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
                 .when(chat.busy, |d| {
                     let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(p.accent_text);
@@ -193,6 +207,7 @@ pub fn chat_menu(id: String, chat_id: String, cx: &mut Context<HaicoView>) -> im
 
 fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Context<HaicoView>) {
     let Some(chat) = view.chats.iter().find(|c| c.id == id) else { return };
+    let heading = if chat.project.is_some() { "Rename project" } else { "Rename chat" };
     let input = cx.new(|cx| InputState::new(window, cx).default_value(chat.title.clone()));
     let app = cx.entity().downgrade();
     let id = id.to_string();
@@ -215,7 +230,7 @@ fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Con
     window.open_dialog(cx, move |dialog, _, _| {
         let commit = commit.clone();
         dialog
-            .title("Rename chat")
+            .title(heading)
             .w(px(440.))
             .child(Input::new(&input))
             .footer(
@@ -230,13 +245,19 @@ fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Con
 
 fn delete_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Context<HaicoView>) {
     let Some(chat) = view.chats.iter().find(|c| c.id == id) else { return };
-    let text = format!("“{}” will be deleted for good.", chat.title);
+    let (heading, text) = match &chat.project {
+        Some(dir) => (
+            "Delete project?",
+            format!("The conversation “{}” will be deleted for good. The folder {} and its files are not touched.", chat.title, dir.display()),
+        ),
+        None => ("Delete chat?", format!("“{}” will be deleted for good.", chat.title)),
+    };
     let app = cx.entity().downgrade();
     let id = id.to_string();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let (app, id) = (app.clone(), id.clone());
         alert
-            .title("Delete chat?")
+            .title(heading)
             .description(text.clone())
             .confirm()
             .ok_text("Delete")

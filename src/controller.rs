@@ -5,6 +5,7 @@
 //! channel, so the actor is the only owner of the chats. An agent loop with tools can later
 //! be a different turn runner speaking the same events.
 
+use crate::files;
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
 use crate::store::{Chat, Config, Message, Role, Stats, Store, ToolCall, now_ms};
@@ -36,6 +37,8 @@ pub enum UiCmd {
     SaveSettings { config: Config },
     SetTheme { theme: String },
     PickImages,
+    /// Asks for a folder and makes a project of it, starting with these options.
+    PickProject { options: ChatOptions },
     RemoveAttachment { id: u64 },
     ExportChat { id: String },
 }
@@ -75,12 +78,15 @@ pub struct ChatMeta {
     pub title: String,
     pub updated: u64,
     pub busy: bool,
+    pub project: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ChatView {
     pub id: String,
     pub title: String,
+    /// The folder, when the chat is a project.
+    pub project: Option<PathBuf>,
     pub options: ChatOptions,
     pub context_tokens: Option<u64>,
     pub busy: bool,
@@ -101,6 +107,19 @@ pub struct MessageView {
     pub error: Option<String>,
     pub stopped: bool,
     pub tools: Vec<ToolView>,
+    /// Tool calls the model is still writing out, while it streams.
+    pub drafting: Vec<ToolDraft>,
+}
+
+/// A tool call still being generated.
+#[derive(Clone, Debug)]
+pub struct ToolDraft {
+    /// Empty until the name has arrived.
+    pub name: String,
+    /// What the call is about, once that much of it has arrived.
+    pub label: Option<String>,
+    /// Bytes of arguments so far.
+    pub bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +143,8 @@ pub enum Input {
     Title { chat_id: String, title: String },
     Models { server: String, result: Result<Vec<ModelInfo>, String> },
     Attach(Vec<PathBuf>),
+    /// A folder to make a project of.
+    NewProject { dir: PathBuf, options: ChatOptions },
 }
 
 /// An image waiting in the composer; it gets a file in the chat's folder when sent.
@@ -138,6 +159,8 @@ struct Turn {
     started: Instant,
     reasoning_started: Option<Instant>,
     reasoning_ended: Option<Instant>,
+    /// This round's tool calls as they stream in, name and arguments; shown, never saved.
+    drafts: Vec<(String, String)>,
 }
 
 pub struct Controller {
@@ -213,6 +236,7 @@ impl Controller {
         match input {
             Input::Ui(cmd) => self.handle_ui(cmd),
             Input::Attach(paths) => self.attach(paths),
+            Input::NewProject { dir, options } => self.new_project(dir, options),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
             Input::Round { chat_id, reply, stats } => {
@@ -241,6 +265,7 @@ impl Controller {
                 let Some(turn) = self.turns.get_mut(&chat_id) else { return };
                 turn.reasoning_started = None;
                 turn.reasoning_ended = None;
+                turn.drafts.clear();
                 let Some(chat) = self.chat(&chat_id) else { return };
                 chat.messages.push(Message::assistant());
                 self.emit_last_message(&chat_id, true);
@@ -400,6 +425,15 @@ impl Controller {
                     }
                 });
             }
+            UiCmd::PickProject { options } => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let picked = rfd::AsyncFileDialog::new().set_title("Open a folder as a project").pick_folder().await;
+                    if let Some(dir) = picked {
+                        let _ = tx.send(Input::NewProject { dir: dir.path().to_path_buf(), options });
+                    }
+                });
+            }
             UiCmd::RemoveAttachment { id } => self.attachments.retain(|(i, _)| *i != id),
             UiCmd::ExportChat { id } => self.export(id),
         }
@@ -473,6 +507,7 @@ impl Controller {
                     thinking: None,
                     tools: options.tools.clone(),
                     web: None,
+                    project: None,
                     messages: Vec::new(),
                     context_tokens: None,
                 };
@@ -491,6 +526,37 @@ impl Controller {
         }
         self.chat(&id).unwrap().messages.push(Message::user(text, images));
         self.start_turn(&id, options);
+    }
+
+    /// Makes a project of a folder and opens it. Unlike a chat it exists before its first
+    /// message, named after the folder, which is also why it isn't titled by the model.
+    fn new_project(&mut self, dir: PathBuf, options: ChatOptions) {
+        if !dir.is_dir() {
+            self.toast(format!("{} is not a folder", dir.display()));
+            return;
+        }
+        let now = now_ms();
+        let title = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+        let chat = Chat {
+            id: format!("{now:x}"),
+            title,
+            created: now,
+            updated: now,
+            server: options.server,
+            model: options.model,
+            expert: options.expert,
+            effort: options.effort,
+            thinking: None,
+            tools: options.tools,
+            web: None,
+            project: Some(dir),
+            messages: Vec::new(),
+            context_tokens: None,
+        };
+        self.save(&chat);
+        self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
+        self.chats.insert(0, chat);
+        self.emit_chat_list();
     }
 
     fn start_turn(&mut self, chat_id: &str, options: ChatOptions) {
@@ -532,7 +598,12 @@ impl Controller {
         let id = chat_id.to_string();
         let model = options.model.clone();
         let window = self.context_lengths.get(&(server.name.clone(), model.clone())).copied();
-        let enabled: Vec<String> = tools::ALL.iter().filter(|n| options.tools.iter().any(|t| t == *n)).map(|n| n.to_string()).collect();
+        let mut enabled: Vec<String> =
+            tools::ALL.iter().filter(|n| options.tools.iter().any(|t| t == *n)).map(|n| n.to_string()).collect();
+        // A project's file tools are always on: they are what makes it a project.
+        if chat.project.is_some() {
+            enabled.extend(files::ALL.iter().map(|n| n.to_string()));
+        }
         let web = (!enabled.is_empty()).then(|| {
             // web_fetch extracts with the same model and effort the reply uses.
             let mut base = json!({});
@@ -541,7 +612,13 @@ impl Controller {
                     base[key] = v.clone();
                 }
             }
-            let setup = tools::Setup { enabled, search: self.config.search.clone(), client: client.clone(), base };
+            let setup = tools::Setup {
+                enabled,
+                search: self.config.search.clone(),
+                client: client.clone(),
+                base,
+                project: chat.project.clone(),
+            };
             (self.web.clone(), setup)
         });
         let task = tokio::spawn(async move {
@@ -584,7 +661,7 @@ impl Controller {
         });
         self.turns.insert(
             chat_id.to_string(),
-            Turn { task, started: Instant::now(), reasoning_started: None, reasoning_ended: None },
+            Turn { task, started: Instant::now(), reasoning_started: None, reasoning_ended: None, drafts: Vec::new() },
         );
         self.emit_chat_list();
         self.emit(Event::Chat { chat: self.chat_view(&chat), turn: true });
@@ -594,9 +671,20 @@ impl Controller {
         let Some(turn) = self.turns.get_mut(&chat_id) else { return };
         match &chunk {
             Chunk::Reasoning(_) if turn.reasoning_started.is_none() => turn.reasoning_started = Some(Instant::now()),
-            Chunk::Content(_) if turn.reasoning_started.is_some() && turn.reasoning_ended.is_none() => {
+            Chunk::Content(_) | Chunk::ToolCall { .. } if turn.reasoning_started.is_some() && turn.reasoning_ended.is_none() => {
                 turn.reasoning_ended = Some(Instant::now())
             }
+            _ => {}
+        }
+        match &chunk {
+            Chunk::ToolCall { index, name, arguments } => {
+                while turn.drafts.len() <= *index {
+                    turn.drafts.push(Default::default());
+                }
+                turn.drafts[*index].0.push_str(name);
+                turn.drafts[*index].1.push_str(arguments);
+            }
+            Chunk::Retrying { .. } => turn.drafts.clear(),
             _ => {}
         }
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
@@ -604,6 +692,7 @@ impl Controller {
         match chunk {
             Chunk::Content(text) => last.content.push_str(&text),
             Chunk::Reasoning(text) => last.reasoning.push_str(&text),
+            Chunk::ToolCall { .. } => {}
             Chunk::Retrying { error, delay } => {
                 last.content.clear();
                 last.reasoning.clear();
@@ -690,12 +779,21 @@ impl Controller {
         let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
         let Some(message) = chat.messages.last() else { return };
         let index = chat.messages.len() - 1;
-        self.emit(Event::Msg {
-            chat_id: chat_id.to_string(),
-            index,
-            msg: message_view(&self.store, chat_id, message, streaming),
-            context_tokens: chat.context_tokens,
-        });
+        let mut msg = message_view(&self.store, chat_id, message, streaming);
+        if streaming && let Some(turn) = self.turns.get(chat_id) {
+            msg.drafting = turn
+                .drafts
+                .iter()
+                .map(|(name, arguments)| ToolDraft {
+                    name: name.clone(),
+                    label: tools::partial_label(name, arguments),
+                    bytes: arguments.len(),
+                })
+                .collect();
+            // The reasoning is over once a call is being written.
+            msg.thinking &= msg.drafting.is_empty();
+        }
+        self.emit(Event::Msg { chat_id: chat_id.to_string(), index, msg, context_tokens: chat.context_tokens });
     }
 
     fn emit_busy(&self, chat_id: &str) {
@@ -715,6 +813,7 @@ impl Controller {
                 title: c.title.clone(),
                 updated: c.updated,
                 busy: self.turns.contains_key(&c.id),
+                project: c.project.clone(),
             })
             .collect()
     }
@@ -725,6 +824,7 @@ impl Controller {
         ChatView {
             id: chat.id.clone(),
             title: chat.title.clone(),
+            project: chat.project.clone(),
             options: ChatOptions {
                 server: chat.server.clone(),
                 model: chat.model.clone(),
@@ -930,6 +1030,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 error: c.error,
             })
             .collect(),
+        drafting: Vec::new(),
     }
 }
 
@@ -956,6 +1057,17 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Stor
         let note = format!(
             "Today is {}. You can {abilities}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
             today()
+        );
+        system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
+    }
+    if let Some(dir) = &chat.project {
+        let note = format!(
+            "You are working in the project folder {}. You can see what is in it with list_dir, find files by name with glob \
+             and search their contents with grep, read a file with read_file, \
+             change part of a file with edit_file and create or replace one with write_file; paths are relative to the project \
+             folder, and nothing outside it can be reached. Look before you answer about the project's files, and read a file \
+             before you change it.",
+            dir.display()
         );
         system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
     }

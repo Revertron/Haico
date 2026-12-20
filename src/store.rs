@@ -236,6 +236,9 @@ pub struct Chat {
     /// The single web switch saved before `tools`; read once and turned into tools by `load_chats`.
     #[serde(default, skip_serializing)]
     pub web: Option<bool>,
+    /// The folder of a project, where its file tools work; None for a plain chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
     pub messages: Vec<Message>,
     /// Tokens the last exchange occupied, for the context meter.
     #[serde(default)]

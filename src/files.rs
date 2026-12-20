@@ -1,0 +1,669 @@
+//! The file tools a project offers: `list_dir`, `glob`, `grep`, `read_file`, `write_file` and
+//! `edit_file`, confined to the project's folder. Adapted from haico's `tools/files.rs`;
+//! haico's read-before-write gate and its undo checkpoints are not carried over.
+
+use crate::tools::Output;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Every file tool, in the order they are offered.
+pub const ALL: [&str; 6] = ["list_dir", "glob", "grep", "read_file", "write_file", "edit_file"];
+
+/// Lines read_file returns when the model does not ask for a number.
+const DEFAULT_LINES: usize = 2000;
+/// Longer lines are cut: one line of a minified bundle would otherwise fill the context.
+const MAX_LINE_CHARS: usize = 2000;
+/// Larger files are refused by read_file and edit_file.
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Entries list_dir shows of one folder.
+const MAX_ENTRIES: usize = 1000;
+/// Results glob and grep return when the model sets no head_limit: a broad pattern in a big
+/// tree matches thousands, which costs more context than the answer is worth.
+const MAX_RESULTS: usize = 500;
+
+pub fn is_file_tool(name: &str) -> bool {
+    ALL.contains(&name)
+}
+
+/// The definition of one file tool, in the OpenAI `tools` format.
+pub fn definition(name: &str) -> Option<Value> {
+    let (description, properties, required) = match name {
+        "list_dir" => (
+            "List a folder of the project: its subfolders (ending in /) and its files with their sizes.",
+            json!({ "path": { "type": "string", "description": "The folder, relative to the project folder; leave it out for the project folder itself" } }),
+            json!([]),
+        ),
+        "glob" => (
+            "Find files by name pattern, such as \"*.rs\", \"src/**/*.ts\" or \"**/*.{json,toml}\". A pattern without a / matches file names in every folder. Files ignored by .gitignore (build output, node_modules) are skipped. Returns paths, most recently modified first.",
+            json!({
+                "pattern": { "type": "string", "description": "The glob pattern" },
+                "path": { "type": "string", "description": "The folder to search in, relative to the project folder (default: the whole project)" }
+            }),
+            json!(["pattern"]),
+        ),
+        "grep" => (
+            "Search file contents with a regular expression, to find where something is defined or used. Files ignored by .gitignore are skipped. Output modes: files_with_matches (paths, the default), content (matching lines as path:line:text) or count (matches per file).",
+            json!({
+                "pattern": { "type": "string", "description": "The regular expression (Rust syntax: escape literal braces and parentheses)" },
+                "path": { "type": "string", "description": "A file or folder to search, relative to the project folder (default: the whole project)" },
+                "glob": { "type": "string", "description": "Only search files matching this glob, such as \"*.rs\"" },
+                "output_mode": { "type": "string", "enum": ["files_with_matches", "content", "count"], "description": "What to return (default files_with_matches)" },
+                "case_insensitive": { "type": "boolean", "description": "Ignore case (default false)" },
+                "head_limit": { "type": "integer", "description": "Return at most this many results (default 500)" }
+            }),
+            json!(["pattern"]),
+        ),
+        "read_file" => (
+            "Read a text file of the project. Each line comes with its number, a tab, then the line's text. Returns up to 2000 lines; use offset and limit for more. Read a file before you change it.",
+            json!({
+                "path": { "type": "string", "description": "The file, relative to the project folder" },
+                "offset": { "type": "integer", "description": "The first line to read, counted from 1 (default 1)" },
+                "limit": { "type": "integer", "description": "How many lines to read (default 2000)" }
+            }),
+            json!(["path"]),
+        ),
+        "write_file" => (
+            "Create a file in the project, or replace a whole file's contents. Missing folders are created. To change part of an existing file, use edit_file instead.",
+            json!({
+                "path": { "type": "string", "description": "The file, relative to the project folder" },
+                "content": { "type": "string", "description": "The file's complete new contents" }
+            }),
+            json!(["path", "content"]),
+        ),
+        "edit_file" => (
+            "Change part of a file: old_string is replaced with new_string. old_string must match the file's text exactly, indentation included, and occur only once; set replace_all to change every occurrence. Read the file first and copy old_string from what read_file showed, without the line numbers.",
+            json!({
+                "path": { "type": "string", "description": "The file, relative to the project folder" },
+                "old_string": { "type": "string", "description": "The exact text to replace" },
+                "new_string": { "type": "string", "description": "The text to put in its place" },
+                "replace_all": { "type": "boolean", "description": "Replace every occurrence of old_string (default false)" }
+            }),
+            json!(["path", "old_string", "new_string"]),
+        ),
+        _ => return None,
+    };
+    Some(json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": { "type": "object", "properties": properties, "required": required }
+        }
+    }))
+}
+
+/// Runs a file tool in `root`. The work is blocking file I/O, so it goes to the blocking pool
+/// rather than stall the controller's two runtime threads.
+pub async fn call(root: &Path, name: &str, args: &Value) -> Output {
+    // Stop aborts the turn, which drops this future, but a thread on the blocking pool can't be
+    // aborted: without the flag a grep over a big tree would read on with nobody to answer.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancel.clone());
+    let (root, owned, args) = (root.to_path_buf(), name.to_string(), args.clone());
+    tokio::task::spawn_blocking(move || call_blocking(&root, &owned, &args, &cancel))
+        .await
+        .unwrap_or_else(|e| Output::err(format!("{name} failed: {e}")))
+}
+
+/// Sets a search's cancel flag when the future holding it goes away.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn call_blocking(root: &Path, name: &str, args: &Value, cancel: &AtomicBool) -> Output {
+    let real_root = match root.canonicalize() {
+        Ok(r) => r,
+        Err(e) => return Output::err(format!("The project folder {} can't be opened: {e}", root.display())),
+    };
+    let path = args["path"].as_str().map(str::trim).unwrap_or("");
+    let result = match name {
+        "list_dir" => list_dir(&real_root, if path.is_empty() { "." } else { path }),
+        "glob" => glob(&real_root, if path.is_empty() { "." } else { path }, args, cancel),
+        "grep" => grep(&real_root, if path.is_empty() { "." } else { path }, args, cancel),
+        "read_file" => read_file(&real_root, path, args),
+        "write_file" => write_file(&real_root, path, args),
+        "edit_file" => edit_file(&real_root, path, args),
+        other => Err(format!("There is no tool named `{other}`.")),
+    };
+    result.map(Output::ok).unwrap_or_else(Output::err)
+}
+
+/// Where `path` (relative to the project, or absolute) leads, with links resolved, and the
+/// name to give it in answers; refused when that is outside the project.
+fn resolve(root: &Path, path: &str) -> Result<(PathBuf, String), String> {
+    if path.is_empty() {
+        return Err("A `path` is needed.".into());
+    }
+    let given = Path::new(path);
+    let joined = if given.is_absolute() { given.to_path_buf() } else { root.join(given) };
+    let mut normal = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    // The part that exists is canonicalized, so a link inside the project can't lead out of
+    // it; what doesn't exist yet (a file about to be written) follows as written.
+    let mut existing = normal.as_path();
+    let mut missing = Vec::new();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(_) => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(format!("{path} is not a usable path."));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+        }
+    };
+    let full = missing.iter().rev().fold(real, |p, name| p.join(name));
+    let Ok(inside) = full.strip_prefix(root) else {
+        return Err(format!("{path} is outside the project folder; only files inside it can be used."));
+    };
+    let shown = shown_path(inside);
+    Ok((full, shown))
+}
+
+/// A path inside the project as answers name it: relative, with forward slashes.
+fn shown_path(inside: &Path) -> String {
+    let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if parts.is_empty() { ".".to_string() } else { parts.join("/") }
+}
+
+/// A glob where `*` stops at a /, as in a shell; `walk` also tries the bare file name, so
+/// "*.rs" still finds every Rust file.
+fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|e| format!("{pattern} is not a valid glob pattern: {e}"))
+}
+
+/// The files under `base` a search looks at, with the names answers give them. It honors
+/// .gitignore (in a git repository or not) and skips .git, or every search in a Rust or Node
+/// project wades through target/ or node_modules/ and buries the real matches. Links are not
+/// followed, so one can't lead the search out of the project. `filter` is tried on the path
+/// from `base`, the path from the project, and the bare file name.
+fn walk(root: &Path, base: &Path, filter: Option<&globset::GlobMatcher>, cancel: &AtomicBool) -> Vec<(PathBuf, String)> {
+    let walker = ignore::WalkBuilder::new(base)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .parents(true)
+        .follow_links(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    let mut files = Vec::new();
+    for entry in walker {
+        // Checked per entry: on a big tree without a .gitignore the walk alone takes long.
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        // An unreadable folder doesn't end the search.
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let in_project = path.strip_prefix(root).unwrap_or(path);
+        if let Some(m) = filter {
+            let in_base = path.strip_prefix(base).unwrap_or(path);
+            let name = path.file_name().map(Path::new);
+            if !(m.is_match(in_base) || m.is_match(in_project) || name.is_some_and(|n| m.is_match(n))) {
+                continue;
+            }
+        }
+        files.push((path.to_path_buf(), shown_path(in_project)));
+    }
+    files
+}
+
+fn glob(root: &Path, path: &str, args: &Value, cancel: &AtomicBool) -> Result<String, String> {
+    let Some(pattern) = args["pattern"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+        return Err("glob needs a `pattern`.".into());
+    };
+    let matcher = glob_matcher(pattern)?;
+    let (base, shown) = resolve(root, path)?;
+    if !base.is_dir() {
+        return Err(format!("There is no folder {shown}."));
+    }
+    let mut files = walk(root, &base, Some(&matcher), cancel);
+    if files.is_empty() {
+        return Ok(format!("No files match {pattern} in {shown}."));
+    }
+    files.sort_by_cached_key(|(p, _)| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    let total = files.len();
+    let mut out = format!("{total} file{} match {pattern}:\n\n", if total == 1 { "" } else { "s" });
+    for (_, name) in files.iter().take(MAX_RESULTS) {
+        out.push_str(name);
+        out.push('\n');
+    }
+    if total > MAX_RESULTS {
+        out.push_str(&format!("\n[Showing the {MAX_RESULTS} most recently modified; narrow the pattern to see others.]"));
+    }
+    Ok(out)
+}
+
+fn grep(root: &Path, path: &str, args: &Value, cancel: &AtomicBool) -> Result<String, String> {
+    let Some(pattern) = args["pattern"].as_str().filter(|p| !p.is_empty()) else {
+        return Err("grep needs a `pattern`.".into());
+    };
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(args["case_insensitive"].as_bool().unwrap_or(false))
+        .build()
+        .map_err(|e| format!("The pattern is not a valid regular expression: {e}"))?;
+    let filter = match args["glob"].as_str().map(str::trim).filter(|g| !g.is_empty()) {
+        Some(g) => Some(glob_matcher(g)?),
+        None => None,
+    };
+    let mode = args["output_mode"].as_str().unwrap_or("files_with_matches");
+    if !["files_with_matches", "content", "count"].contains(&mode) {
+        return Err(format!("Unknown output_mode {mode}: use files_with_matches, content or count."));
+    }
+    let limit = args["head_limit"].as_u64().map(|n| n.max(1) as usize).unwrap_or(MAX_RESULTS);
+    let (base, shown) = resolve(root, path)?;
+    if !base.exists() {
+        return Err(format!("There is no file or folder {shown}."));
+    }
+    let mut results = Vec::new();
+    let mut stopped = false;
+    'files: for (file, name) in walk(root, &base, filter.as_ref(), cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
+            continue;
+        }
+        // Failing on invalid UTF-8 is what skips binary files.
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let mut matching = text.lines().enumerate().filter(|(_, line)| regex.is_match(line)).peekable();
+        if matching.peek().is_none() {
+            continue;
+        }
+        if mode == "content" {
+            for (i, line) in matching {
+                if results.len() >= limit {
+                    stopped = true;
+                    break 'files;
+                }
+                results.push(format!("{name}:{}:{}", i + 1, cut_line(line)));
+            }
+            continue;
+        }
+        if results.len() >= limit {
+            stopped = true;
+            break;
+        }
+        results.push(if mode == "count" { format!("{name}:{}", matching.count()) } else { name });
+    }
+    if results.is_empty() {
+        return Ok(format!("No matches for {pattern} in {shown}."));
+    }
+    let mut out = results.join("\n");
+    if stopped {
+        out.push_str(&format!("\n\n[Stopped at {limit} results; narrow the search, or set head_limit to see more.]"));
+    }
+    Ok(out)
+}
+
+fn list_dir(root: &Path, path: &str) -> Result<String, String> {
+    let (dir, shown) = resolve(root, path)?;
+    if dir.is_file() {
+        return Err(format!("{shown} is a file; use read_file to read it."));
+    }
+    let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("There is no folder {shown}."),
+        _ => format!("Can't list {shown}: {e}"),
+    })?;
+    let mut items: Vec<(bool, String, u64)> = entries
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            let size = if path.is_dir() { 0 } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+            (path.is_dir(), e.file_name().to_string_lossy().into_owned(), size)
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(format!("{shown} is empty."));
+    }
+    // Folders first, then files, each by name.
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    let total = items.len();
+    let mut out = format!("Contents of {shown}:\n\n");
+    for (is_dir, name, size) in items.iter().take(MAX_ENTRIES) {
+        if *is_dir {
+            out.push_str(&format!("{name}/\n"));
+        } else {
+            out.push_str(&format!("{name}  ({})\n", file_size(*size)));
+        }
+    }
+    if total > MAX_ENTRIES {
+        out.push_str(&format!("\n[Showing {MAX_ENTRIES} of {total} entries.]"));
+    }
+    Ok(out)
+}
+
+/// A file's text, or why it has none: missing, a folder, too big, or not text.
+fn text_of(file: &Path, shown: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("There is no file {shown}."),
+        _ => format!("Can't open {shown}: {e}"),
+    })?;
+    if meta.is_dir() {
+        return Err(format!("{shown} is a folder; use list_dir to see what is in it."));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{shown} is {}, too big to read here (the limit is {}).", file_size(meta.len()), file_size(MAX_FILE_BYTES)));
+    }
+    let bytes = std::fs::read(file).map_err(|e| format!("Can't read {shown}: {e}"))?;
+    // Said plainly, so the model stops rather than retries the same read.
+    let not_text = || format!("{shown} is not a text file; these tools only handle text.");
+    let text = String::from_utf8(bytes).map_err(|_| not_text())?;
+    if text.contains('\0') {
+        return Err(not_text());
+    }
+    Ok(text)
+}
+
+fn read_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+    let (file, shown) = resolve(root, path)?;
+    let text = text_of(&file, &shown)?;
+    let text = text.strip_prefix(BOM).unwrap_or(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok(format!("{shown} is empty."));
+    }
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().map(|n| n.max(1) as usize).unwrap_or(DEFAULT_LINES);
+    if offset > total {
+        return Err(format!("{shown} has only {total} lines."));
+    }
+    let end = offset.saturating_add(limit - 1).min(total);
+    let mut out = format!("{shown} ({total} lines):\n\n");
+    for (i, line) in lines[offset - 1..end].iter().enumerate() {
+        out.push_str(&format!("{:>6}\t{}\n", offset + i, cut_line(line)));
+    }
+    if offset > 1 || end < total {
+        out.push_str(&format!("\n[Lines {offset}–{end} of {total}."));
+        if end < total {
+            out.push_str(&format!(" Read on with offset={}.", end + 1));
+        }
+        out.push(']');
+    }
+    Ok(out)
+}
+
+fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+    let (file, shown) = resolve(root, path)?;
+    let Some(content) = args["content"].as_str() else {
+        return Err("write_file needs the file's `content`.".into());
+    };
+    if file.is_dir() {
+        return Err(format!("{shown} is a folder."));
+    }
+    let existing = std::fs::read(&file).ok();
+    // The model writes LF, because that is all read_file shows it; a CRLF file replaced with
+    // that would come out of git as every line changed. The file keeps the endings it had.
+    let content = match existing.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
+        Some(text) => with_line_endings(content, dominant_line_ending(text)),
+        None => Cow::Borrowed(content),
+    };
+    if existing.as_deref() == Some(content.as_bytes()) {
+        return Ok(format!("No changes made: {shown} already has exactly this content."));
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Can't create the folder for {shown}: {e}"))?;
+    }
+    std::fs::write(&file, content.as_bytes()).map_err(|e| format!("Can't write {shown}: {e}"))?;
+    let verb = if existing.is_some() { "Replaced" } else { "Created" };
+    Ok(format!("{verb} {shown} ({} lines).", content.lines().count()))
+}
+
+fn edit_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+    let (file, shown) = resolve(root, path)?;
+    let (Some(old), Some(new)) = (args["old_string"].as_str(), args["new_string"].as_str()) else {
+        return Err("edit_file needs `old_string` and `new_string`.".into());
+    };
+    let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+    // Leads with the outcome in capitals: an OpenAI-style tool message has no error flag, and
+    // small models in haico read a quiet failure as their edit having landed.
+    let failed = format!("ERROR: the edit was NOT applied; {shown} is unchanged.");
+    if old.is_empty() {
+        return Err(format!("{failed} old_string is empty; use write_file to create a file."));
+    }
+    if old == new {
+        return Err(format!("{failed} old_string and new_string are identical, so there is nothing to change."));
+    }
+    let on_disk = text_of(&file, &shown).map_err(|e| format!("{failed} {e}"))?;
+    let (bom, body) = match on_disk.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", on_disk.as_str()),
+    };
+    // The model's strings are LF (see write_file); they are matched and spliced in the file's
+    // own endings, so a multi-line old_string still matches a CRLF file.
+    let ending = dominant_line_ending(body);
+    let content = with_line_endings(body, ending);
+    let (old, new) = (with_line_endings(old, ending), with_line_endings(new, ending));
+    let (edited, count) = match content.matches(old.as_ref()).count() {
+        0 => {
+            return Err(format!(
+                "{failed} old_string does not match the file's current text. Do not retry from memory: read {shown} again, then copy old_string from it exactly, with its indentation."
+            ));
+        }
+        n if n > 1 && !replace_all => {
+            return Err(format!(
+                "{failed} old_string occurs {n} times in it. Include enough surrounding lines to pick out the one you mean, or set replace_all to change all {n}."
+            ));
+        }
+        n if replace_all => (content.replace(old.as_ref(), &new), n),
+        n => (content.replacen(old.as_ref(), &new, 1), n),
+    };
+    std::fs::write(&file, format!("{bom}{edited}")).map_err(|e| format!("{failed} Can't write it: {e}"))?;
+    Ok(format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" }))
+}
+
+const BOM: &str = "\u{feff}";
+
+/// A line cut to `MAX_LINE_CHARS`.
+fn cut_line(line: &str) -> Cow<'_, str> {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((cut, _)) => Cow::Owned(format!("{}… [line cut]", &line[..cut])),
+        None => Cow::Borrowed(line),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// What a text uses, by majority, so a CRLF file with a few stray LFs is still a CRLF file.
+fn dominant_line_ending(text: &str) -> LineEnding {
+    let crlf = text.matches("\r\n").count();
+    let lone_lf = text.matches('\n').count() - crlf;
+    if crlf > lone_lf { LineEnding::Crlf } else { LineEnding::Lf }
+}
+
+/// Every line break of `text` as `ending`; borrowed when it already is.
+fn with_line_endings(text: &str, ending: LineEnding) -> Cow<'_, str> {
+    let already = match ending {
+        LineEnding::Lf => !text.contains("\r\n"),
+        LineEnding::Crlf => text.matches('\n').count() == text.matches("\r\n").count(),
+    };
+    if already {
+        return Cow::Borrowed(text);
+    }
+    let lf = text.replace("\r\n", "\n");
+    Cow::Owned(match ending {
+        LineEnding::Lf => lf,
+        LineEnding::Crlf => lf.replace('\n', "\r\n"),
+    })
+}
+
+/// 900 → "900 B", 1536 → "1.5 KB".
+fn file_size(n: u64) -> String {
+    match n {
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder under the system temp dir, canonicalized as `call_blocking` does.
+    fn project(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("haico-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn paths_stay_inside_the_project() {
+        let root = project("resolve");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        assert_eq!(resolve(&root, "src/main.rs").unwrap().1, "src/main.rs");
+        assert_eq!(resolve(&root, "./src/../src/new/deep.rs").unwrap().1, "src/new/deep.rs");
+        assert_eq!(resolve(&root, ".").unwrap().1, ".");
+        assert_eq!(resolve(&root, &root.join("src").display().to_string()).unwrap().1, "src");
+        assert!(resolve(&root, "../outside.txt").unwrap_err().contains("outside"));
+        assert!(resolve(&root, "src/../../outside.txt").unwrap_err().contains("outside"));
+        assert!(resolve(&root, &std::env::temp_dir().display().to_string()).is_err());
+        assert!(resolve(&root, "").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_with_line_numbers_and_says_where_to_go_on() {
+        let root = project("read");
+        std::fs::write(root.join("a.txt"), "\u{feff}one\r\ntwo\r\nthree\r\n").unwrap();
+        let all = read_file(&root, "a.txt", &json!({})).unwrap();
+        assert!(all.contains("     1\tone\n     2\ttwo\n     3\tthree\n"), "{all}");
+        assert!(!all.contains('\r') && !all.contains(BOM));
+        let part = read_file(&root, "a.txt", &json!({ "offset": 2, "limit": 1 })).unwrap();
+        assert!(part.contains("     2\ttwo\n") && !part.contains("three"), "{part}");
+        assert!(part.contains("Read on with offset=3"), "{part}");
+        assert!(read_file(&root, "a.txt", &json!({ "offset": 9 })).is_err());
+        std::fs::write(root.join("blob.bin"), [0u8, 0xff, 0x80]).unwrap();
+        assert!(read_file(&root, "blob.bin", &json!({})).unwrap_err().contains("not a text file"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edits_keep_crlf_and_refuse_ambiguity() {
+        let root = project("edit");
+        let file = root.join("x.rs");
+        std::fs::write(&file, "\u{feff}fn a() {\r\n    let x = 1;\r\n}\r\nlet y = 1;\r\n").unwrap();
+        let edit = |old: &str, new: &str, all: bool| {
+            edit_file(&root, "x.rs", &json!({ "old_string": old, "new_string": new, "replace_all": all }))
+        };
+        // Written the way read_file showed it: LF.
+        edit("fn a() {\n    let x = 1;", "fn a() {\n    let x = 2;", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "\u{feff}fn a() {\r\n    let x = 2;\r\n}\r\nlet y = 1;\r\n");
+        assert!(edit("missing", "x", false).unwrap_err().contains("NOT applied"));
+        std::fs::write(&file, "a = 1;\nb = 1;\n").unwrap();
+        assert!(edit("= 1;", "= 9;", false).unwrap_err().contains("occurs 2 times"));
+        assert_eq!(edit("= 1;", "= 9;", true).unwrap(), "Edited x.rs: 2 replacements.");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 9;\nb = 9;\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A project with source, build output its .gitignore names, and a .git folder.
+    fn tree(name: &str) -> PathBuf {
+        let root = project(name);
+        for (file, text) in [
+            (".gitignore", "target/\n"),
+            (".git/config", "fn hidden() {}\n"),
+            ("src/main.rs", "fn main() {\n    helper();\n}\n"),
+            ("src/sub/helper.rs", "pub fn helper() {}\nfn Helper() {}\n"),
+            ("target/debug/gen.rs", "fn helper() {}\n"),
+            ("notes.txt", "helper notes\n"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn glob_skips_ignored_files_and_honors_folders_in_patterns() {
+        let root = tree("glob");
+        let never = AtomicBool::new(false);
+        let found = |pattern: &str, path: &str| glob(&root, path, &json!({ "pattern": pattern }), &never).unwrap();
+        let rust = found("*.rs", ".");
+        assert!(rust.starts_with("2 files match") && rust.contains("src/main.rs") && rust.contains("src/sub/helper.rs"), "{rust}");
+        assert!(!rust.contains("target") && !rust.contains(".git"), "{rust}");
+        // `*` stops at a /, so a folder in the pattern means that folder only.
+        let top = found("src/*.rs", ".");
+        assert!(top.contains("src/main.rs") && !top.contains("helper.rs"), "{top}");
+        assert!(found("**/*.rs", ".").contains("src/sub/helper.rs"));
+        // Within a folder, names stay relative to the project.
+        assert!(found("*.rs", "src/sub").contains("src/sub/helper.rs"));
+        assert!(found("*.md", ".").starts_with("No files match"));
+        assert!(glob(&root, "..", &json!({ "pattern": "*" }), &never).is_err());
+        assert!(glob(&root, ".", &json!({ "pattern": "[" }), &never).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_answers_in_each_mode() {
+        let root = tree("grep");
+        let never = AtomicBool::new(false);
+        let search = |args: Value| grep(&root, args["path"].as_str().unwrap_or("."), &args, &never);
+        let files = search(json!({ "pattern": "fn helper" })).unwrap();
+        assert_eq!(files, "src/sub/helper.rs");
+        let lines = search(json!({ "pattern": "helper", "output_mode": "content", "glob": "*.rs" })).unwrap();
+        assert!(lines.contains("src/main.rs:2:    helper();") && lines.contains("src/sub/helper.rs:1:pub fn helper() {}"), "{lines}");
+        assert!(!lines.contains("notes.txt") && !lines.contains("target"), "{lines}");
+        let counts = search(json!({ "pattern": "fn helper", "output_mode": "count", "case_insensitive": true })).unwrap();
+        assert_eq!(counts, "src/sub/helper.rs:2");
+        let one = search(json!({ "pattern": "helper", "output_mode": "content", "head_limit": 1 })).unwrap();
+        assert!(one.lines().count() > 1 && one.contains("[Stopped at 1 results"), "{one}");
+        assert_eq!(search(json!({ "pattern": "main", "path": "src/main.rs" })).unwrap(), "src/main.rs");
+        assert!(search(json!({ "pattern": "nothing-like-this" })).unwrap().starts_with("No matches"));
+        assert!(search(json!({ "pattern": "(" })).unwrap_err().contains("not a valid regular expression"));
+        assert!(search(json!({ "pattern": "x", "output_mode": "lines" })).is_err());
+        // A search Stop has cancelled stops where it is.
+        let stopped = grep(&root, ".", &json!({ "pattern": "helper" }), &AtomicBool::new(true)).unwrap();
+        assert!(stopped.starts_with("No matches"), "{stopped}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writes_create_folders_and_keep_endings() {
+        let root = project("write");
+        let made = write_file(&root, "new/dir/f.txt", &json!({ "content": "a\nb\n" })).unwrap();
+        assert!(made.starts_with("Created new/dir/f.txt"), "{made}");
+        std::fs::write(root.join("crlf.txt"), "old\r\n").unwrap();
+        write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" })).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("crlf.txt")).unwrap(), "new\r\nlines\r\n");
+        let same = write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" })).unwrap();
+        assert!(same.starts_with("No changes made"), "{same}");
+        assert!(write_file(&root, "../escape.txt", &json!({ "content": "x" })).is_err());
+        let listed = list_dir(&root, ".").unwrap();
+        assert!(listed.contains("new/\n") && listed.contains("crlf.txt  ("), "{listed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
