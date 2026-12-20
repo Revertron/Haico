@@ -1,8 +1,10 @@
 //! The web tools the model can be offered, each switched on per chat: `web_search`, `web_get`
 //! and `web_fetch`, from haico's `tools/web.rs`. A project's file tools (`files.rs`) are
-//! offered and called through here too.
+//! offered and called through here too, and so is its `run_command` (`command.rs`).
 
+use crate::command;
 use crate::files;
+use crate::shell::Shell;
 use crate::llm::Client;
 use crate::markdown;
 use crate::readable;
@@ -32,7 +34,7 @@ pub const ALL: [&str; 3] = ["web_search", "web_get", "web_fetch"];
 /// The definitions of the enabled tools, in the OpenAI `tools` format. Each description only
 /// points at tools that are on: a model told to "read it with web_get" calls web_get whether
 /// it was offered or not.
-pub fn definitions(enabled: &[String]) -> Value {
+pub fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
     let on = |name: &str| enabled.iter().any(|n| n == name);
     let (get, fetch) = (on("web_get"), on("web_fetch"));
     let mut list = Vec::new();
@@ -95,6 +97,13 @@ pub fn definitions(enabled: &[String]) -> Value {
         }));
     }
     list.extend(files::ALL.iter().filter(|n| on(n)).filter_map(|n| files::definition(n)));
+    if on(command::NAME) {
+        list.push(command::definition(shell));
+    }
+    // Reading and stopping jobs come with starting them, and only with it.
+    if on(command::BACKGROUND) {
+        list.extend(command::background_definitions(shell));
+    }
     Value::Array(list)
 }
 
@@ -108,6 +117,15 @@ pub struct Setup {
     pub base: Value,
     /// The folder the file tools work in; None outside a project.
     pub project: Option<std::path::PathBuf>,
+    /// The shell run_command uses, or why the configured one can't be had.
+    pub shell: Result<Shell, String>,
+    /// The project chat's background jobs.
+    pub jobs: command::SharedJobs,
+}
+
+/// A project's command tools, which `call` runs in its folder.
+fn is_command_tool(name: &str) -> bool {
+    [command::NAME, command::BACKGROUND, command::BACKGROUND_OUTPUT, command::BACKGROUND_STOP].contains(&name)
 }
 
 /// What a tool call came to: text for the model, and whether it is a failure.
@@ -131,6 +149,7 @@ fn label_key(name: &str) -> &'static str {
         "web_search" => "query",
         "glob" | "grep" => "pattern",
         "web_get" | "web_fetch" => "url",
+        command::NAME | command::BACKGROUND => "command",
         _ => "path",
     }
 }
@@ -138,6 +157,12 @@ fn label_key(name: &str) -> &'static str {
 /// A short human label for a call, shown on its card: the query, the URL or the path.
 pub fn label(name: &str, arguments: &str) -> String {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    if name == command::BACKGROUND_OUTPUT || name == command::BACKGROUND_STOP {
+        return match args["id"].as_u64() {
+            Some(id) => format!("job {id}"),
+            None => "all jobs".to_string(),
+        };
+    }
     let key = label_key(name);
     match args[key].as_str() {
         Some(value) => value.to_string(),
@@ -180,19 +205,28 @@ impl WebTools {
         WebTools { client: browser_client() }
     }
 
-    pub async fn call(&self, setup: &Setup, name: &str, arguments: &str) -> Output {
+    /// Runs one call; `echo` gets a running command's output as it arrives.
+    pub async fn call(&self, setup: &Setup, name: &str, arguments: &str, echo: Option<command::Echo>) -> Output {
         // History can show calls to a tool switched off since, and models copy them.
-        if !setup.enabled.iter().any(|n| n == name) {
+        let offered = |n: &str| setup.enabled.iter().any(|e| e == n);
+        let background_extra = [command::BACKGROUND_OUTPUT, command::BACKGROUND_STOP].contains(&name);
+        if !offered(name) && !(background_extra && offered(command::BACKGROUND)) {
             return Output::err(format!("There is no tool named `{name}`."));
         }
         let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
             Ok(v) => v,
             Err(e) => return Output::err(format!("The arguments are not valid JSON: {e}")),
         };
-        if files::is_file_tool(name) {
-            return match &setup.project {
-                Some(root) => files::call(root, name, &args).await,
-                None => Output::err(format!("There is no tool named `{name}`.")),
+        if files::is_file_tool(name) || is_command_tool(name) {
+            let Some(root) = &setup.project else {
+                return Output::err(format!("There is no tool named `{name}`."));
+            };
+            return match name {
+                command::NAME => command::run(&setup.shell, root, &args, echo).await,
+                command::BACKGROUND => command::run_background(&setup.shell, root, &args, &setup.jobs).await,
+                command::BACKGROUND_OUTPUT => command::background_output(&args, &setup.jobs),
+                command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
+                _ => files::call(root, name, &args).await,
             };
         }
         let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
@@ -694,12 +728,17 @@ mod tests {
         let names = |defs: &Value| -> Vec<String> {
             defs.as_array().unwrap().iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect()
         };
-        let search_fetch = definitions(&["web_search".into(), "web_fetch".into()]);
+        let shell = Ok(Shell::Cmd);
+        let search_fetch = definitions(&["web_search".into(), "web_fetch".into()], &shell);
         assert_eq!(names(&search_fetch), ["web_search", "web_fetch"]);
         assert!(!search_fetch.to_string().contains("web_get"));
-        let get_only = definitions(&["web_get".into()]);
+        let get_only = definitions(&["web_get".into()], &shell);
         assert_eq!(names(&get_only), ["web_get"]);
         assert!(!get_only.to_string().contains("web_fetch"));
-        assert_eq!(names(&definitions(&[])), Vec::<String>::new());
+        assert_eq!(names(&definitions(&[], &shell)), Vec::<String>::new());
+        // run_command names the shell it runs in.
+        let command = definitions(&["read_file".into(), "run_command".into()], &shell);
+        assert_eq!(names(&command), ["read_file", "run_command"]);
+        assert!(command.to_string().contains("The shell is cmd"));
     }
 }

@@ -137,7 +137,7 @@ fn call_blocking(root: &Path, name: &str, args: &Value, cancel: &AtomicBool) -> 
 
 /// Where `path` (relative to the project, or absolute) leads, with links resolved, and the
 /// name to give it in answers; refused when that is outside the project.
-fn resolve(root: &Path, path: &str) -> Result<(PathBuf, String), String> {
+pub fn resolve(root: &Path, path: &str) -> Result<(PathBuf, String), String> {
     if path.is_empty() {
         return Err("A `path` is needed.".into());
     }
@@ -410,7 +410,35 @@ fn read_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+/// What a write or an edit would change, as a unified diff: what the user approves and the
+/// reviewer judges. Worked out by the same code the tool runs, so it is exactly what would
+/// land. Err when the call would fail anyway (a path outside the project, an old_string not
+/// in the file); the tool then says why itself, and there is nothing to ask about.
+pub fn preview(root: &Path, name: &str, args: &Value) -> Result<String, String> {
+    let root = root.canonicalize().map_err(|e| format!("The project folder {} can't be opened: {e}", root.display()))?;
+    let path = args["path"].as_str().map(str::trim).unwrap_or("");
+    let (shown, before, after, new) = match name {
+        "write_file" => {
+            let (_, shown, existing, content) = plan_write(&root, path, args)?;
+            let before = existing.as_deref().map(String::from_utf8_lossy).unwrap_or_default().into_owned();
+            (shown, before, content, existing.is_none())
+        }
+        "edit_file" => {
+            let (_, shown, on_disk, edited, _) = plan_edit(&root, path, args)?;
+            (shown, on_disk, edited, false)
+        }
+        other => return Err(format!("{other} changes no file.")),
+    };
+    // Both sides in LF: a CRLF file would otherwise show every line's ending as changed.
+    let (before, after) = (with_line_endings(&before, LineEnding::Lf), with_line_endings(&after, LineEnding::Lf));
+    let diff = similar::TextDiff::from_lines(before.as_ref(), after.as_ref());
+    let old = if new { "/dev/null".to_string() } else { format!("a/{shown}") };
+    Ok(diff.unified_diff().context_radius(3).header(&old, &format!("b/{shown}")).to_string())
+}
+
+/// Where write_file would write, its name in answers, what is there now, and the content as it
+/// would be written.
+fn plan_write(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, Option<Vec<u8>>, String), String> {
     let (file, shown) = resolve(root, path)?;
     let Some(content) = args["content"].as_str() else {
         return Err("write_file needs the file's `content`.".into());
@@ -422,9 +450,14 @@ fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
     // The model writes LF, because that is all read_file shows it; a CRLF file replaced with
     // that would come out of git as every line changed. The file keeps the endings it had.
     let content = match existing.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
-        Some(text) => with_line_endings(content, dominant_line_ending(text)),
-        None => Cow::Borrowed(content),
+        Some(text) => with_line_endings(content, dominant_line_ending(text)).into_owned(),
+        None => content.to_string(),
     };
+    Ok((file, shown, existing, content))
+}
+
+fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+    let (file, shown, existing, content) = plan_write(root, path, args)?;
     if existing.as_deref() == Some(content.as_bytes()) {
         return Ok(format!("No changes made: {shown} already has exactly this content."));
     }
@@ -437,6 +470,15 @@ fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
 }
 
 fn edit_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+    let (file, shown, _, edited, count) = plan_edit(root, path, args)?;
+    let failed = format!("ERROR: the edit was NOT applied; {shown} is unchanged.");
+    std::fs::write(&file, edited).map_err(|e| format!("{failed} Can't write it: {e}"))?;
+    Ok(format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" }))
+}
+
+/// Where edit_file would write, its name in answers, the file's text now and after the edit,
+/// and how many replacements that is.
+fn plan_edit(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, String, String, usize), String> {
     let (file, shown) = resolve(root, path)?;
     let (Some(old), Some(new)) = (args["old_string"].as_str(), args["new_string"].as_str()) else {
         return Err("edit_file needs `old_string` and `new_string`.".into());
@@ -475,8 +517,8 @@ fn edit_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
         n if replace_all => (content.replace(old.as_ref(), &new), n),
         n => (content.replacen(old.as_ref(), &new, 1), n),
     };
-    std::fs::write(&file, format!("{bom}{edited}")).map_err(|e| format!("{failed} Can't write it: {e}"))?;
-    Ok(format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" }))
+    let edited = format!("{bom}{edited}");
+    Ok((file, shown, on_disk, edited, count))
 }
 
 const BOM: &str = "\u{feff}";
@@ -649,6 +691,24 @@ mod tests {
         let stopped = grep(&root, ".", &json!({ "pattern": "helper" }), &AtomicBool::new(true)).unwrap();
         assert!(stopped.starts_with("No matches"), "{stopped}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_preview_is_the_change_the_tool_would_make() {
+        let root = project("preview");
+        std::fs::write(root.join("a.rs"), "fn a() {}\r\nfn b() {}\r\n").unwrap();
+        // A CRLF file edited with LF strings: one line changes, not every line's ending.
+        let edit = json!({ "path": "a.rs", "old_string": "fn b() {}", "new_string": "fn c() {}" });
+        let diff = preview(&root, "edit_file", &edit).unwrap();
+        assert!(diff.contains("-fn b() {}\n+fn c() {}"), "{diff}");
+        assert!(!diff.contains("-fn a() {}"), "{diff}");
+        // A new file is all additions.
+        let diff = preview(&root, "write_file", &json!({ "path": "new/b.rs", "content": "x\n" })).unwrap();
+        assert!(diff.contains("--- /dev/null") && diff.contains("+x"), "{diff}");
+        // What the tool would refuse, the preview refuses, and nothing was written.
+        assert!(preview(&root, "edit_file", &json!({ "path": "a.rs", "old_string": "zzz", "new_string": "y" })).is_err());
+        assert!(preview(&root, "write_file", &json!({ "path": "../out.rs", "content": "x" })).is_err());
+        assert!(!root.join("new").exists());
     }
 
     #[test]

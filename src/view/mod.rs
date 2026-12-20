@@ -10,8 +10,9 @@ mod sidebar;
 mod transcript;
 
 use crate::controller::{ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, UiCmd};
+use crate::gate::{Answer, Approval};
 use crate::llm::ModelInfo;
-use crate::store::{Config, Folder, Placement, Store};
+use crate::store::{Config, Folder, Mode, Placement, Policy, Store};
 use gpui_kit::component::{
     Icon, IconNamed, WindowExt as _,
     input::{InputEvent, InputState, TextareaState},
@@ -155,6 +156,10 @@ pub struct HaicoView {
     pub search: Entity<InputState>,
     pub model_search: Entity<InputState>,
     pub model_query: String,
+    /// The calls chats wait on the user about, by chat id.
+    pub approvals: HashMap<String, Approval>,
+    /// What the model should do instead, sent with a rejection.
+    pub reject_note: Entity<InputState>,
     pub composer_focused: bool,
     /// The transcript's rows: one per message, then the spacer.
     pub list: ListState,
@@ -197,6 +202,7 @@ impl HaicoView {
         let edit_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 14).submit_on_enter(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let reject_note = cx.new(|cx| InputState::new(window, cx).placeholder("Or tell it what to do instead…"));
         let composer_focus = composer.read(cx).focus_handle(cx);
 
         let subscriptions = vec![
@@ -218,6 +224,12 @@ impl HaicoView {
             cx.subscribe_in(&edit_input, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send_edit(window, cx);
+                }
+            }),
+            cx.subscribe_in(&reject_note, window, |this, state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let note = state.read(cx).value().to_string();
+                    this.answer(Answer::Reject(note), window, cx);
                 }
             }),
             cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
@@ -281,6 +293,8 @@ impl HaicoView {
             search,
             model_search,
             model_query: String::new(),
+            approvals: HashMap::new(),
+            reject_note,
             composer_focused: false,
             list: ListState::new(1, ListAlignment::Top, LIST_OVERDRAW),
             pin: None,
@@ -368,6 +382,14 @@ impl HaicoView {
                 self.attachments.push(Thumb { id, name, image });
             }
             Event::Toast(text) => window.push_notification(text, cx),
+            Event::Approval { chat_id, approval } => match approval {
+                Some(approval) => {
+                    self.approvals.insert(chat_id, approval);
+                }
+                None => {
+                    self.approvals.remove(&chat_id);
+                }
+            },
             Event::Probe(result) => {
                 if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
                     settings.update(cx, |s, cx| s.probe_result(result, cx));
@@ -457,6 +479,10 @@ impl HaicoView {
         self.fix_opts();
         let server = self.opts.server.clone();
         self.ensure_models(&server);
+        match chat.approval {
+            Some(approval) => self.approvals.insert(chat.id.clone(), approval),
+            None => self.approvals.remove(&chat.id),
+        };
         let count = chat.messages.len();
         let last_user = chat.messages.iter().rposition(|m| m.role == crate::store::Role::User);
         let placeholder = match (&chat.project, count) {
@@ -504,11 +530,9 @@ impl HaicoView {
             model: if last.model.is_empty() { self.opts.model.clone() } else { last.model.clone() },
             expert: if last.expert.is_empty() { self.opts.expert.clone() } else { last.expert.clone() },
             effort: last.effort.clone(),
-            tools: self.opts.tools.clone(),
+            mode: last.mode,
+            policies: last.policies.clone(),
         };
-        if self.config.last.server == self.opts.server {
-            self.opts.tools = self.config.last.tools.clone();
-        }
         self.fix_opts();
         let server = self.opts.server.clone();
         self.ensure_models(&server);
@@ -614,11 +638,53 @@ impl HaicoView {
             model: self.opts.model.clone(),
             expert: self.opts.expert.clone(),
             effort: self.opts.effort.clone(),
-            tools: self.opts.tools.clone(),
+            mode: self.opts.mode,
+            policies: self.opts.policies.clone(),
+            tools: Vec::new(),
             web: None,
         };
         self.attachments.clear();
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Switches between Manual and Auto; an open chat takes it at once, even mid-turn.
+    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.opts.mode = mode;
+        self.sync_access();
+        cx.notify();
+    }
+
+    pub fn set_policy(&mut self, tool: &str, policy: Policy, cx: &mut Context<Self>) {
+        self.opts.policies.insert(tool.to_string(), policy);
+        self.sync_access();
+        cx.notify();
+    }
+
+    fn sync_access(&self) {
+        if let Some(chat) = &self.chat {
+            self.send(UiCmd::SetAccess {
+                chat_id: chat.id.clone(),
+                mode: self.opts.mode,
+                policies: self.opts.policies.clone(),
+            });
+        }
+    }
+
+    /// The approval the open chat waits on, if any.
+    pub fn approval(&self) -> Option<&Approval> {
+        self.approvals.get(&self.chat.as_ref()?.id)
+    }
+
+    /// Answers the call the open chat waits on.
+    pub fn answer(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = &self.chat else { return };
+        if self.approvals.remove(&chat.id).is_none() {
+            return;
+        }
+        self.send(UiCmd::Answer { chat_id: chat.id.clone(), answer });
+        self.reject_note.update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 

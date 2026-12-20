@@ -5,7 +5,8 @@
 
 use super::{HaicoView, Mdi, Palette, duration_text, icon, icon_btn, math, pulse};
 use crate::controller::MessageView;
-use crate::store::{Role, Stats};
+use crate::gate::Stage;
+use crate::store::{Judge, Role, Stats, Verdict};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
@@ -96,7 +97,7 @@ fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
     let hint = if view.config.servers.is_empty() {
         "Add a server in Settings to start."
     } else if project.is_some() {
-        "The model can list, search, read, create and edit files in this folder, and nowhere else."
+        "The model can list, search, read, create and edit files in this folder, and run commands in it."
     } else {
         "Pick a model below and start typing."
     };
@@ -358,18 +359,28 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         let tool_key = format!("{key}:tool{i}");
         let open = rows.open.contains(&tool_key);
         let pending = call.result.is_none() && rows.busy && !m.stopped;
-        let verb = match (&call.result, pending) {
-            (_, true) => doing.to_string(),
-            (Some(_), _) if call.error => format!("{done} (failed)"),
-            (Some(_), _) => done.to_string(),
-            (None, _) => format!("{done} (not run)"),
+        let refused = call.verdict.as_ref().is_some_and(|v| !v.allowed);
+        let verb = match (&call.result, pending, call.stage) {
+            (_, true, Some(Stage::Reviewing)) => "Reviewing".to_string(),
+            (_, true, Some(Stage::Waiting)) => "Waiting for approval".to_string(),
+            (_, true, None) => doing.to_string(),
+            (Some(_), _, _) if refused => format!("{done} (refused)"),
+            (Some(_), _, _) if call.error => format!("{done} (failed)"),
+            (Some(_), _, _) => done.to_string(),
+            (None, _, _) => format!("{done} (not run)"),
         };
-        let has_result = call.result.is_some();
+        let color = match call.stage {
+            Some(Stage::Waiting) if pending => p.warn,
+            _ if call.error || refused => p.danger,
+            _ => p.text_2,
+        };
+        // What there is to open: the result, or a running command's output so far.
+        let body = call.result.as_ref().or(call.live.as_ref());
         let (view, toggle_key) = (rows.view.clone(), tool_key);
         let head = section_head(format!("tool-{ix}-{i}"), look, &p)
             .max_w_full()
             .map(|d| {
-                let verb = div().flex_none().text_color(if call.error { p.danger } else { p.text_2 }).child(verb);
+                let verb = div().flex_none().text_color(color).child(verb);
                 if pending {
                     d.child(pulse(verb, SharedString::from(format!("tool-pulse-{ix}-{i}")), 0.))
                 } else {
@@ -377,14 +388,16 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                 }
             })
             .child(div().min_w_0().max_w(px(560.)).truncate().child(call.label.clone()))
-            // Only a call with a result has something to open.
-            .when(has_result, |d| {
+            .when(body.is_some(), |d| {
                 d.cursor_pointer().child(caret(open)).on_click(move |_, _, cx| {
                     _ = view.update(cx, |this, cx| this.toggle_open(toggle_key.clone(), ix, cx));
                 })
             });
         list = list.child(div().flex().child(head));
-        if open && let Some(result) = &call.result {
+        if let Some(verdict) = &call.verdict {
+            list = list.child(verdict_line(verdict, &p));
+        }
+        if open && let Some(result) = body {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("tool-body-{ix}-{i}")))
@@ -410,9 +423,38 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
     list
 }
 
+/// Who let a call run or refused it, and why, under its card.
+fn verdict_line(verdict: &Verdict, p: &Palette) -> impl IntoElement {
+    let who = match (verdict.by, verdict.allowed) {
+        (Judge::User, true) if verdict.reason.is_empty() => "Allowed by you".to_string(),
+        // An "Allow all" keeps what it covered as its reason.
+        (Judge::User, true) => format!("Allowed by you · {}", verdict.reason.trim_start_matches("Allow ")),
+        (Judge::User, false) if verdict.reason.is_empty() => "Rejected by you".to_string(),
+        (Judge::User, false) => format!("Rejected by you: {}", verdict.reason),
+        (Judge::Reviewer, true) => format!("Allowed by the reviewer: {}", verdict.reason),
+        (Judge::Reviewer, false) => format!("Refused by the reviewer: {}", verdict.reason),
+        (Judge::Rule, _) => verdict.reason.clone(),
+    };
+    let (look, color) = if verdict.allowed { (Mdi::ShieldCheck, p.muted) } else { (Mdi::ShieldOff, p.danger) };
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .ml(px(28.))
+        .mb(px(4.))
+        .text_size(px(12.))
+        .text_color(color)
+        .child(icon(look, 14.).flex_none().mt(px(1.)))
+        .child(div().min_w_0().max_w(px(620.)).child(who))
+}
+
 /// A tool's icon and its verbs while running and once done.
 fn tool_look(name: &str) -> (Mdi, &str, &str) {
     match name {
+        "run_command" => (Mdi::Console, "Running", "Ran"),
+        "run_background" => (Mdi::Console, "Starting", "Started"),
+        "background_output" => (Mdi::Console, "Reading the output of", "Read the output of"),
+        "background_stop" => (Mdi::Stop, "Stopping", "Stopped"),
         "web_search" => (Mdi::Magnify, "Searching", "Searched"),
         "web_get" => (Mdi::FileDocument, "Reading", "Read"),
         "web_fetch" => (Mdi::TextBoxSearch, "Extracting from", "Extracted from"),

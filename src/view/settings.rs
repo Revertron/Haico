@@ -3,6 +3,7 @@
 
 use super::{HaicoView, Mdi, Palette, icon, palette};
 use crate::controller::ChatOptions;
+use crate::shell::ShellChoice;
 use crate::store::{Config, Expert, Server, ServerKind};
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
@@ -424,6 +425,31 @@ impl Settings {
                 p,
             ))
             .child(field("Largest image to attach (MB)", Input::new(&self.fields.image_mb), None, p))
+            .child(field(
+                "Shell for project commands",
+                segmented(
+                    "shell",
+                    &[("auto", "Auto"), ("cmd", "cmd"), ("powershell", "PowerShell"), ("bash", "bash")],
+                    match self.draft.shell {
+                        ShellChoice::Auto | ShellChoice::Sh => "auto",
+                        ShellChoice::Cmd => "cmd",
+                        ShellChoice::Powershell => "powershell",
+                        ShellChoice::Bash => "bash",
+                    },
+                    p,
+                    cx,
+                    |this, v| {
+                        this.draft.shell = match v {
+                            "cmd" => ShellChoice::Cmd,
+                            "powershell" => ShellChoice::Powershell,
+                            "bash" => ShellChoice::Bash,
+                            _ => ShellChoice::Auto,
+                        }
+                    },
+                ),
+                Some("Auto uses Git Bash when it is installed, and cmd otherwise. PowerShell means pwsh when there is one."),
+                p,
+            ))
             .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
     }
 }

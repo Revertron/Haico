@@ -2,15 +2,15 @@
 
 use super::{HaicoView, Mdi, Palette, format_tokens, icon, icon_btn, settings, transcript::COLUMN};
 use crate::controller::UiCmd;
-use crate::store::ServerKind;
-use crate::tools;
+use crate::gate::{Answer, Approval};
+use crate::store::{Mode, Policy, ServerKind, policy};
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, Textarea},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
-    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -23,12 +23,30 @@ const EFFORTS: [(&str, &str, &str); 5] = [
     ("xhigh", "Extra high", ""),
 ];
 
-/// The web tools the menu switches, in the order the controller offers them.
+/// The web tools the menu sets policies for, in the order the controller offers them.
 const WEB_TOOLS: [(&str, &str, &str, Mdi); 3] = [
     ("web_search", "Search", "Find pages by keywords", Mdi::Magnify),
     ("web_get", "Read page", "Get a page's whole text", Mdi::FileDocument),
     ("web_fetch", "Extract from page", "The model pulls out just what it asked for", Mdi::TextBoxSearch),
 ];
+
+/// A project's tools, listed only in a project.
+const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 8] = [
+    ("list_dir", "List folders", "See what is in a folder", Mdi::Folder),
+    ("glob", "Find files", "By name pattern", Mdi::FolderSearch),
+    ("grep", "Search contents", "Regular expressions across files", Mdi::FileSearch),
+    ("read_file", "Read files", "", Mdi::FileDocument),
+    ("edit_file", "Edit files", "Replace part of a file", Mdi::Pencil),
+    ("write_file", "Write files", "Create or replace whole files", Mdi::FilePlus),
+    ("run_command", "Run commands", "In the shell set in Settings", Mdi::Console),
+    ("run_background", "Background jobs", "Dev servers, watchers; reading and stopping them never asks", Mdi::Console),
+];
+
+const POLICIES: [(Policy, &str); 3] = [(Policy::Allow, "Allow"), (Policy::Ask, "Ask"), (Policy::Deny, "Deny")];
+
+/// Diff lines the approval panel colors; the rest of a longer one is only counted, since every
+/// line is its own element and a whole new file would be thousands of them each frame.
+const DIFF_LINES_SHOWN: usize = 1500;
 
 /// A model list longer than this gets a search field.
 const MODEL_SEARCH_FROM: usize = 8;
@@ -41,6 +59,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             .max_w(px(COLUMN - 64.))
             .flex()
             .flex_col()
+            .when_some(view.approval().cloned(), |d, approval| d.child(approval_panel(view, approval, &p, cx)))
             .child(
                 div()
                     .border_1()
@@ -141,7 +160,7 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
                 .on_click(cx.listener(|this, _, _, _| this.send(UiCmd::PickImages))),
         )
         .child(expert_menu(view, cx))
-        .child(tools_menu(view, &p, cx))
+        .child(access_menu(view, &p, cx))
         .child(div().flex_1())
         .when(effort_shown(view), |d| d.child(effort_menu(view, &p, cx)))
         .child(model_menu(view, cx))
@@ -245,59 +264,221 @@ fn effort_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         })
 }
 
-fn tools_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
-    let on: Vec<&str> = WEB_TOOLS.iter().filter(|t| view.opts.tools.iter().any(|n| n == t.0)).map(|t| t.1).collect();
-    let tooltip = if on.is_empty() { "Web tools off".to_string() } else { format!("Web tools: {}", on.join(", ")) };
+/// The mode and every tool's policy. The chip names the mode, since it decides who answers.
+fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let auto = view.opts.mode == Mode::Auto;
     let app = cx.entity().downgrade();
-    let trigger = Button::new("web")
-        .ghost()
-        .small()
-        .icon(Icon::new(Mdi::Web))
-        .tooltip(tooltip)
-        .when(!on.is_empty(), |b| b.text_color(p.accent_text));
-    Popover::new("web-menu").trigger(trigger).content(move |_, _, cx| {
+    let trigger = chip("access", if auto { Mdi::Robot } else { Mdi::Hand }, if auto { "Auto" } else { "Manual" })
+        .tooltip("Tools, and who approves them")
+        .when(auto, |b| b.text_color(p.accent_text));
+    Popover::new("access-menu").trigger(trigger).content(move |_, _, cx| {
         let p = super::palette(cx);
+        let popover = cx.entity();
         let Some(view) = app.upgrade() else { return div() };
-        let enabled = view.read(cx).opts.tools.clone();
-        let mut list = div().w(px(320.)).flex().flex_col().child(menu_label("Web tools", &p));
-        for (name, label, sub, look) in WEB_TOOLS {
-            let checked = enabled.iter().any(|t| t == name);
-            let flip = {
-                let view = view.downgrade();
-                move |cx: &mut App| {
-                    _ = view.update(cx, |this, cx| {
-                        if this.opts.tools.iter().any(|t| t == name) {
-                            this.opts.tools.retain(|t| t != name);
-                        } else {
-                            // Kept in the controller's order, so the request is the same either way.
-                            this.opts.tools.push(name.to_string());
-                            this.opts.tools.sort_by_key(|t| tools::ALL.iter().position(|n| n == t));
-                        }
-                        cx.notify();
-                    });
-                }
-            };
-            let flip_row = flip.clone();
-            list = list.child(
-                menu_row(format!("tool-{name}"), Some(look), label, sub, &p)
-                    .on_click(move |_, _, cx| flip_row(cx))
-                    // An enabled Switch lets its click bubble on to the row, which flipped the tool
-                    // a second time: clicking a switch changed nothing.
-                    .child(Switch::new(SharedString::from(format!("switch-{name}"))).checked(checked).on_click(
-                        move |_, _, cx| {
-                            cx.stop_propagation();
-                            flip(cx);
-                        },
-                    )),
+        let this = view.read(cx);
+        let (mode, policies) = (this.opts.mode, this.opts.policies.clone());
+        let project = this.chat.as_ref().is_some_and(|c| c.project.is_some());
+        let weak = view.downgrade();
+        let mut list = div().w(px(420.)).flex().flex_col().child(menu_label("Approvals", &p));
+        let pick_mode = |value: Mode| {
+            let weak = weak.clone();
+            move |cx: &mut App| {
+                _ = weak.update(cx, |this, cx| this.set_mode(value, cx));
+            }
+        };
+        list = list
+            .child(
+                div().px(px(10.)).pb(px(4.)).child(segmented(
+                    "mode",
+                    &[(Mode::Manual, "Manual"), (Mode::Auto, "Auto")],
+                    mode,
+                    px(30.),
+                    &p,
+                    pick_mode,
+                )),
+            )
+            .child(
+                div().px(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(p.muted).child(match mode {
+                    Mode::Manual => "Tools set to Ask wait for your answer.",
+                    Mode::Auto => {
+                        "Tools set to Ask are reviewed by the model, which sees only the call and refuses unsafe ones."
+                    }
+                }),
             );
+        let rows = |mut list: Div, tools: &[(&'static str, &'static str, &'static str, Mdi)]| {
+            for &(name, label, sub, look) in tools {
+                let pick = |value: Policy| {
+                    let weak = weak.clone();
+                    move |cx: &mut App| {
+                        _ = weak.update(cx, |this, cx| this.set_policy(name, value, cx));
+                    }
+                };
+                list = list.child(
+                    tool_row(look, label, sub, &p).child(segmented(name, &POLICIES, policy(&policies, name), px(24.), &p, pick)),
+                );
+            }
+            list
+        };
+        list = rows(list.child(menu_sep(&p)).child(menu_label("Web", &p)), &WEB_TOOLS);
+        // A project's list is long enough to reach the window's bottom; the search settings
+        // stay one click away in Settings.
+        if project {
+            return rows(list.child(menu_sep(&p)).child(menu_label("Project", &p)), &PROJECT_TOOLS);
         }
         let app = view.downgrade();
         list.child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
             move |_, window, cx| {
+                // Closed first: left open, the menu stayed on top of the settings dialog.
+                popover.update(cx, |s, cx| s.dismiss(window, cx));
                 _ = app.update(cx, |this, cx| this.open_settings(settings::Tab::Web, window, cx));
             },
         ))
     })
+}
+
+/// A row of the access menu: what the tool is, then its control.
+fn tool_row(look: Mdi, label: &str, sub: &str, p: &Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(10.))
+        .py(px(5.))
+        .child(icon(look, 17.).text_color(p.text_2))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(label.to_string())
+                .when(!sub.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(p.muted).truncate().child(sub.to_string()))),
+        )
+}
+
+/// A row of buttons of which one is on; `pick` is called with the one clicked.
+fn segmented<T: Copy + PartialEq + 'static, F: Fn(&mut App) + 'static>(
+    id: &'static str,
+    options: &[(T, &'static str)],
+    value: T,
+    height: Pixels,
+    p: &Palette,
+    pick: impl Fn(T) -> F,
+) -> impl IntoElement {
+    let p = *p;
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(2.))
+        .p(px(2.))
+        .bg(p.soft)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(5.))
+        .children(options.iter().enumerate().map(|(i, &(v, label))| {
+            let picked = pick(v);
+            div()
+                .id(SharedString::from(format!("{id}-{i}")))
+                .flex_1()
+                .min_w(px(50.))
+                .px(px(8.))
+                .h(height)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.5))
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .text_color(p.text_2)
+                .hover(move |s| s.bg(p.hover).text_color(p.text))
+                .when(v == value, |d| d.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
+                .child(label)
+                .on_click(move |_, _, cx| picked(cx))
+        }))
+}
+
+/// The call the open chat waits on: what it would do, and the answers.
+fn approval_panel(view: &HaicoView, approval: Approval, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let detail = if approval.diff {
+        diff_lines(&approval.detail, &p).into_any_element()
+    } else {
+        SelectableText::new("approval-detail", approval.detail.clone()).into_any_element()
+    };
+    div()
+        .mb(px(10.))
+        .border_1()
+        .border_color(p.warn)
+        .rounded(px(9.))
+        .bg(p.panel)
+        .px(px(14.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(Mdi::ShieldAlert, 18.).text_color(p.warn))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(approval.title.clone()))
+                .child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(approval.tool.clone())),
+        )
+        .when_some(approval.note.clone(), |d, note| d.child(div().text_size(px(12.5)).text_color(p.warn).child(note)))
+        .child(
+            div()
+                .id("approval-scroll")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(5.))
+                .bg(p.soft)
+                .text_size(px(12.5))
+                .font_family("Cascadia Mono")
+                .child(detail),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Button::new("approve").small().primary().label("Allow once").on_click(cx.listener(
+                    |this, _, window, cx| this.answer(Answer::Allow, window, cx),
+                )))
+                .child(Button::new("approve-all").small().label(approval.allow_all.clone()).on_click(cx.listener(
+                    |this, _, window, cx| this.answer(Answer::AllowAll, window, cx),
+                )))
+                .child(div().flex_1().min_w(px(120.)).child(Input::new(&view.reject_note).small()))
+                .child(Button::new("reject").small().danger().label("Reject").on_click(cx.listener(|this, _, window, cx| {
+                    let note = this.reject_note.read(cx).value().to_string();
+                    this.answer(Answer::Reject(note), window, cx)
+                }))),
+        )
+}
+
+/// A unified diff, one colored line each.
+fn diff_lines(diff: &str, p: &Palette) -> impl IntoElement {
+    let total = diff.lines().count();
+    let mut list = div().flex().flex_col();
+    for line in diff.lines().take(DIFF_LINES_SHOWN) {
+        let color = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            p.muted
+        } else if line.starts_with('+') {
+            p.plus
+        } else if line.starts_with('-') {
+            p.danger
+        } else {
+            p.text_2
+        };
+        // A blank line still takes a line's height.
+        list = list.child(div().text_color(color).whitespace_nowrap().child(if line.is_empty() { " ".to_string() } else { line.to_string() }));
+    }
+    if total > DIFF_LINES_SHOWN {
+        list = list.child(div().pt(px(4.)).text_color(p.muted).child(format!("… {} more lines", total - DIFF_LINES_SHOWN)));
+    }
+    list
 }
 
 fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement {

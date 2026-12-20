@@ -2,10 +2,56 @@
 //! (`folders.json`) in the app's data directory. A chat's images are files in `chats/<id>/`,
 //! and its messages name them.
 
+use crate::shell::ShellChoice;
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Who answers a tool call whose policy is Ask: the user (Manual), or a second look by the
+/// chat's own model that sees only the call (Auto; see `audit`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Manual,
+    Auto,
+}
+
+/// What a tool call needs before it runs: nothing (Allow), an answer (Ask), or it is not
+/// offered at all (Deny).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Each tool's policy, by name; a tool not named has its default (`default_policy`).
+pub type Policies = BTreeMap<String, Policy>;
+
+/// The web tools are off until switched on, as they were before policies; reading a project
+/// changes nothing, and writing or running something asks.
+pub fn default_policy(tool: &str) -> Policy {
+    match tool {
+        "web_search" | "web_get" | "web_fetch" => Policy::Deny,
+        // Reading or stopping a job the model itself started is cleanup; starting one asks.
+        "list_dir" | "glob" | "grep" | "read_file" | "background_output" | "background_stop" => Policy::Allow,
+        _ => Policy::Ask,
+    }
+}
+
+pub fn policy(policies: &Policies, tool: &str) -> Policy {
+    policies.get(tool).copied().unwrap_or_else(|| default_policy(tool))
+}
+
+/// The web tools a chat or `Last` was saved with before policies, as policies: each one on
+/// ran unasked.
+fn legacy_policies(tools: &[String]) -> Policies {
+    tools.iter().map(|t| (t.clone(), Policy::Allow)).collect()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -48,6 +94,11 @@ pub struct Last {
     pub expert: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    pub mode: Mode,
+    pub policies: Policies,
+    /// The web tools switched on before policies; read once and turned into policies by
+    /// `load_config`.
+    #[serde(skip_serializing)]
     pub tools: Vec<String>,
     /// The single web switch saved before `tools`; read once and turned into tools by `load_config`.
     #[serde(skip_serializing)]
@@ -83,6 +134,8 @@ pub struct Config {
     /// Largest image file that can be attached, in megabytes.
     pub max_image_mb: u64,
     pub search: Search,
+    /// The shell a project's run_command hands its command lines to.
+    pub shell: ShellChoice,
     pub last: Last,
     pub servers: Vec<Server>,
     pub experts: Vec<Expert>,
@@ -94,6 +147,7 @@ impl Default for Config {
             theme: "system".into(),
             max_image_mb: 20,
             search: Search::default(),
+            shell: ShellChoice::default(),
             last: Last::default(),
             servers: vec![Server {
                 name: "LM Studio".into(),
@@ -194,6 +248,27 @@ pub struct ToolCall {
     /// still matches on the next turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How a call that had to be cleared was answered, and by whom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub by: Judge,
+    /// The reviewer's reason, the note the user rejected with, or why a rule refused it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Judge {
+    User,
+    Reviewer,
+    /// A command refused outright, whatever its policy (`permissions::destructive_command`).
+    Rule,
 }
 
 impl Message {
@@ -231,8 +306,14 @@ pub struct Chat {
     /// turned into an effort by `load_chats`.
     #[serde(default, skip_serializing)]
     pub thinking: Option<bool>,
-    /// The web tools offered, by name (`web_search`, `web_get`, `web_fetch`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
+    pub mode: Mode,
+    /// Each tool's policy where it isn't the default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub policies: Policies,
+    /// The web tools offered before policies, by name; read once and turned into policies by
+    /// `load_chats`.
+    #[serde(default, skip_serializing)]
     pub tools: Vec<String>,
     /// The single web switch saved before `tools`; read once and turned into tools by `load_chats`.
     #[serde(default, skip_serializing)]
@@ -291,6 +372,10 @@ impl Store {
         if let Some(tools) = legacy_web_tools(config.last.web.take()) {
             config.last.tools = tools;
         }
+        let tools = std::mem::take(&mut config.last.tools);
+        if config.last.policies.is_empty() {
+            config.last.policies = legacy_policies(&tools);
+        }
         config
     }
 
@@ -344,6 +429,10 @@ impl Store {
             }
             if let Some(tools) = legacy_web_tools(chat.web.take()) {
                 chat.tools = tools;
+            }
+            let tools = std::mem::take(&mut chat.tools);
+            if chat.policies.is_empty() {
+                chat.policies = legacy_policies(&tools);
             }
             self.move_out_images(chat);
         }

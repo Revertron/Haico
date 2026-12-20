@@ -1,10 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audit;
+mod command;
 mod controller;
 mod files;
+mod gate;
 mod llm;
 mod markdown;
+mod permissions;
 mod readable;
+mod shell;
 mod store;
 mod tools;
 mod view;
@@ -23,5 +28,9 @@ fn main() -> anyhow::Result<()> {
 
     // Runs until the window closes; the runtime lives as long, for the controller and turns.
     view::run(store, tx, events_rx, theme);
+    // Not dropped, which waits for every blocking thread: on Windows those read a background
+    // job's pipes, and a dev server never closes them, so the app would linger unseen after its
+    // window closed. Exiting closes the job object, which kills the jobs (`shell::contain`).
+    runtime.shutdown_background();
     Ok(())
 }

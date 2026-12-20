@@ -319,7 +319,9 @@ fn chat_row(view: &HaicoView, chat: &ChatMeta, filed: bool, p: &Palette, cx: &mu
         .child(icon(look, 16.).flex_none().mr(px(8.)))
         .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
         .when(chat.busy, |d| {
-            let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(p.accent_text);
+            // A chat waiting for an answer about a tool call says so wherever it is.
+            let asking = view.approvals.contains_key(&chat.id);
+            let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(if asking { p.warn } else { p.accent_text });
             d.child(pulse(dot, SharedString::from(format!("busy-{}", chat.id)), 0.))
         })
         .child(

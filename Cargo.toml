@@ -19,7 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
 # Compression and cookies are for the web tools, which present themselves as a browser.
 reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "brotli", "zstd", "cookies"] }
 # web_search parses result pages; web_get turns a page into reader-mode text (from haico).
@@ -37,6 +37,12 @@ rfd = { version = "0.18.0", default-features = false }
 ignore = "0.4.33"
 globset = "0.4.20"
 regex = "1.13"
+# The diff of a write or an edit, which the user approves and the reviewer judges.
+similar = "3.2.1"
+
+[target.'cfg(windows)'.dependencies]
+# A job object that kills a project's commands and background jobs when the app exits.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.

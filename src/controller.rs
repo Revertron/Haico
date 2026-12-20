@@ -6,9 +6,11 @@
 //! be a different turn runner speaking the same events.
 
 use crate::files;
+use crate::gate::{Access, Answer, Approval, Gate, SharedAccess, Stage};
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
-use crate::store::{Chat, Config, Folder, Message, Role, Stats, Store, ToolCall, now_ms};
+use crate::shell::Shell;
+use crate::store::{Chat, Config, Folder, Message, Mode, Policies, Policy, Role, Stats, Store, ToolCall, Verdict, now_ms, policy};
 use crate::tools::{self, WebTools};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -19,6 +21,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// How often a streaming reply is re-rendered in the view.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
+/// How much of a running command's output its card shows, from the end; the model gets the
+/// whole result (`command.rs`) once the command is done.
+const LIVE_TAIL: usize = 20_000;
 pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
 
 #[derive(Debug)]
@@ -51,6 +56,10 @@ pub enum UiCmd {
     MoveChat { id: String, folder: Option<String> },
     RemoveAttachment { id: u64 },
     ExportChat { id: String },
+    /// The user's answer to the call a chat is waiting on.
+    Answer { chat_id: String, answer: Answer },
+    /// The mode or a tool's policy changed in a chat; it applies at once, mid-turn too.
+    SetAccess { chat_id: String, mode: Mode, policies: Policies },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,8 +68,9 @@ pub struct ChatOptions {
     pub model: String,
     pub expert: String,
     pub effort: Option<String>,
-    /// The web tools to offer, by name.
-    pub tools: Vec<String>,
+    pub mode: Mode,
+    /// Each tool's policy where it isn't the default.
+    pub policies: Policies,
 }
 
 /// What the view is told.
@@ -80,6 +90,8 @@ pub enum Event {
     Toast(String),
     /// The answer to `UiCmd::ProbeServer`: how many models the server listed.
     Probe(Result<usize, String>),
+    /// A chat now waits for the user's answer about a call, or no longer does.
+    Approval { chat_id: String, approval: Option<Approval> },
 }
 
 /// A chat as the sidebar lists it.
@@ -104,6 +116,8 @@ pub struct ChatView {
     pub context_tokens: Option<u64>,
     pub busy: bool,
     pub messages: Vec<MessageView>,
+    /// The call the chat waits on the user about.
+    pub approval: Option<Approval>,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +156,11 @@ pub struct ToolView {
     pub label: String,
     pub result: Option<String>,
     pub error: bool,
+    /// Being reviewed or waiting for the user, while it is.
+    pub stage: Option<Stage>,
+    pub verdict: Option<Verdict>,
+    /// A running command's output so far (the last `LIVE_TAIL` of it).
+    pub live: Option<String>,
 }
 
 pub enum Input {
@@ -158,6 +177,14 @@ pub enum Input {
     Attach(Vec<PathBuf>),
     /// A directory to make a project of, and the sidebar folder to file it in.
     NewProject { dir: PathBuf, options: ChatOptions, folder: Option<String> },
+    /// A call that waits for the user, and where their answer goes.
+    Ask { chat_id: String, approval: Approval, reply: tokio::sync::oneshot::Sender<Answer> },
+    /// A call started or stopped being reviewed or waiting.
+    Stage { chat_id: String, index: usize, stage: Option<Stage> },
+    /// How a call that had to be cleared was answered.
+    Verdict { chat_id: String, index: usize, verdict: Verdict },
+    /// More of a running command's output.
+    ToolOutput { chat_id: String, index: usize, text: String },
 }
 
 /// An image waiting in the composer; it gets a file in the chat's folder when sent.
@@ -174,6 +201,10 @@ struct Turn {
     reasoning_ended: Option<Instant>,
     /// This round's tool calls as they stream in, name and arguments; shown, never saved.
     drafts: Vec<(String, String)>,
+    /// The call being reviewed or waiting for the user.
+    stage: Option<(usize, Stage)>,
+    /// The running command's output so far, by its call's index; shown, never saved.
+    live: Option<(usize, String)>,
 }
 
 pub struct Controller {
@@ -188,6 +219,14 @@ pub struct Controller {
     /// shares the GPU with the reply and skews its speed.
     untitled: HashMap<String, (String, ChatOptions)>,
     dirty: HashSet<String>,
+    /// Chats whose running command printed more since the last flush.
+    dirty_live: HashSet<String>,
+    /// Each chat's permissions for this session, made when first needed.
+    access: HashMap<String, SharedAccess>,
+    /// The call each chat waits on the user about, and where the answer goes.
+    asking: HashMap<String, (Approval, tokio::sync::oneshot::Sender<Answer>)>,
+    /// Each project's background jobs, which outlive the turn that started them.
+    jobs: HashMap<String, crate::command::SharedJobs>,
     attachments: Vec<(u64, Attachment)>,
     next_attachment: u64,
     events: UnboundedSender<Event>,
@@ -211,6 +250,10 @@ impl Controller {
             turns: HashMap::new(),
             untitled: HashMap::new(),
             dirty: HashSet::new(),
+            dirty_live: HashSet::new(),
+            access: HashMap::new(),
+            asking: HashMap::new(),
+            jobs: HashMap::new(),
             attachments: Vec::new(),
             next_attachment: 1,
             events,
@@ -233,7 +276,7 @@ impl Controller {
                     Some(input) => self.handle(input),
                     None => break,
                 },
-                _ = tick.tick(), if !self.dirty.is_empty() => self.flush(),
+                _ = tick.tick(), if !self.dirty.is_empty() || !self.dirty_live.is_empty() => self.flush(),
             }
         }
     }
@@ -269,6 +312,11 @@ impl Controller {
                 if !self.turns.contains_key(&chat_id) {
                     return;
                 }
+                if let Some(turn) = self.turns.get_mut(&chat_id)
+                    && turn.live.as_ref().is_some_and(|(i, _)| *i == index)
+                {
+                    turn.live = None;
+                }
                 let Some(chat) = self.chat(&chat_id) else { return };
                 if let Some(call) = chat.messages.last_mut().and_then(|m| m.tool_calls.get_mut(index)) {
                     call.result = Some(text);
@@ -279,11 +327,54 @@ impl Controller {
                 self.save(&chat);
                 self.emit_last_message(&chat_id, false);
             }
+            Input::Ask { chat_id, approval, reply } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                self.emit(Event::Approval { chat_id: chat_id.clone(), approval: Some(approval.clone()) });
+                self.asking.insert(chat_id, (approval, reply));
+            }
+            Input::Stage { chat_id, index, stage } => {
+                let Some(turn) = self.turns.get_mut(&chat_id) else { return };
+                turn.stage = stage.map(|s| (index, s));
+                self.emit_last_message(&chat_id, false);
+            }
+            Input::Verdict { chat_id, index, verdict } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                if let Some(call) = chat.messages.last_mut().and_then(|m| m.tool_calls.get_mut(index)) {
+                    call.verdict = Some(verdict);
+                }
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_last_message(&chat_id, false);
+            }
+            Input::ToolOutput { chat_id, index, text } => {
+                let Some(turn) = self.turns.get_mut(&chat_id) else { return };
+                match &mut turn.live {
+                    Some((i, live)) if *i == index => live.push_str(&text),
+                    _ => turn.live = Some((index, text)),
+                }
+                if let Some((_, live)) = &mut turn.live
+                    && live.len() > LIVE_TAIL
+                {
+                    let mut cut = live.len() - LIVE_TAIL;
+                    while !live.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    live.drain(..cut);
+                }
+                self.dirty_live.insert(chat_id);
+            }
             Input::NextRound { chat_id } => {
                 let Some(turn) = self.turns.get_mut(&chat_id) else { return };
                 turn.reasoning_started = None;
                 turn.reasoning_ended = None;
                 turn.drafts.clear();
+                turn.stage = None;
+                turn.live = None;
                 let Some(chat) = self.chat(&chat_id) else { return };
                 chat.messages.push(Message::assistant());
                 self.emit_last_message(&chat_id, true);
@@ -391,6 +482,7 @@ impl Controller {
                 self.send(chat_id, text, attachments, options, folder)
             }
             UiCmd::Stop { chat_id } => {
+                self.stop_asking(&chat_id);
                 if let Some(turn) = self.turns.remove(&chat_id) {
                     turn.task.abort();
                     let elapsed = turn.started.elapsed();
@@ -497,6 +589,50 @@ impl Controller {
             }
             UiCmd::RemoveAttachment { id } => self.attachments.retain(|(i, _)| *i != id),
             UiCmd::ExportChat { id } => self.export(id),
+            UiCmd::Answer { chat_id, answer } => {
+                if let Some((_, reply)) = self.asking.remove(&chat_id) {
+                    let _ = reply.send(answer);
+                    self.emit(Event::Approval { chat_id, approval: None });
+                }
+            }
+            UiCmd::SetAccess { chat_id, mode, policies } => {
+                if let Some(access) = self.access.get(&chat_id) {
+                    let mut access = access.lock().unwrap();
+                    access.mode = mode;
+                    access.policies = policies.clone();
+                }
+                // Switched to Auto while a call waits: the reviewer answers it instead.
+                if mode == Mode::Auto
+                    && let Some((_, reply)) = self.asking.remove(&chat_id)
+                {
+                    let _ = reply.send(Answer::Review);
+                    self.emit(Event::Approval { chat_id: chat_id.clone(), approval: None });
+                }
+                if let Some(chat) = self.chat(&chat_id).filter(|c| c.mode != mode || c.policies != policies) {
+                    chat.mode = mode;
+                    chat.policies = policies;
+                    let chat = chat.clone();
+                    self.save(&chat);
+                }
+            }
+        }
+    }
+
+    /// A chat's permissions for this session, made from what it was saved with.
+    fn access_for(&mut self, chat_id: &str) -> SharedAccess {
+        if let Some(access) = self.access.get(chat_id) {
+            return access.clone();
+        }
+        let (mode, policies) = self.chat(chat_id).map(|c| (c.mode, c.policies.clone())).unwrap_or_default();
+        let access = Arc::new(std::sync::Mutex::new(Access::new(mode, policies)));
+        self.access.insert(chat_id.to_string(), access.clone());
+        access
+    }
+
+    /// Drops the question a chat was waiting on, when its turn is gone.
+    fn stop_asking(&mut self, chat_id: &str) {
+        if self.asking.remove(chat_id).is_some() {
+            self.emit(Event::Approval { chat_id: chat_id.to_string(), approval: None });
         }
     }
 
@@ -507,8 +643,13 @@ impl Controller {
     }
 
     fn delete_chat(&mut self, id: &str) {
+        self.stop_asking(id);
         if let Some(turn) = self.turns.remove(id) {
             turn.task.abort();
+        }
+        self.access.remove(id);
+        if let Some(jobs) = self.jobs.remove(id) {
+            crate::command::stop_all(&jobs);
         }
         self.untitled.remove(id);
         self.chats.retain(|c| c.id != id);
@@ -601,7 +742,9 @@ impl Controller {
                     expert: options.expert.clone(),
                     effort: options.effort.clone(),
                     thinking: None,
-                    tools: options.tools.clone(),
+                    mode: options.mode,
+                    policies: options.policies.clone(),
+                    tools: Vec::new(),
                     web: None,
                     project: None,
                     folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
@@ -644,7 +787,9 @@ impl Controller {
             expert: options.expert,
             effort: options.effort,
             thinking: None,
-            tools: options.tools,
+            mode: options.mode,
+            policies: options.policies,
+            tools: Vec::new(),
             web: None,
             project: Some(dir),
             folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
@@ -668,18 +813,28 @@ impl Controller {
             model: options.model.clone(),
             expert: expert.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             effort: options.effort.clone(),
-            tools: options.tools.clone(),
+            mode: options.mode,
+            policies: options.policies.clone(),
+            tools: Vec::new(),
             web: None,
         };
         self.save_config();
 
+        let access = self.access_for(chat_id);
+        {
+            let mut access = access.lock().unwrap();
+            access.mode = options.mode;
+            access.policies = options.policies.clone();
+        }
+        let shell = Shell::resolve(self.config.shell);
         let store = self.store.clone();
         let chat = self.chat(chat_id).unwrap();
         chat.server = server.name.clone();
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
         chat.effort = options.effort.clone();
-        chat.tools = options.tools.clone();
+        chat.mode = options.mode;
+        chat.policies = options.policies.clone();
         chat.updated = now_ms();
         let body = request_body(chat, expert.as_ref(), &store);
         chat.messages.push(Message::assistant());
@@ -696,12 +851,22 @@ impl Controller {
         let id = chat_id.to_string();
         let model = options.model.clone();
         let window = self.context_lengths.get(&(server.name.clone(), model.clone())).copied();
-        let mut enabled: Vec<String> =
-            tools::ALL.iter().filter(|n| options.tools.iter().any(|t| t == *n)).map(|n| n.to_string()).collect();
-        // A project's file tools are always on: they are what makes it a project.
+        // A tool set to Deny is not offered at all: a tool the model cannot see is one it does
+        // not spend a round trying.
+        let mut enabled: Vec<String> = tools::ALL.iter().map(|n| n.to_string()).collect();
         if chat.project.is_some() {
-            enabled.extend(files::ALL.iter().map(|n| n.to_string()));
+            enabled.extend(files::ALL.iter().chain([&crate::command::NAME, &crate::command::BACKGROUND]).map(|n| n.to_string()));
         }
+        enabled.retain(|n| policy(&options.policies, n) != Policy::Deny);
+        let jobs = self.jobs.entry(chat_id.to_string()).or_default().clone();
+        let gate = Gate {
+            access,
+            tx: tx.clone(),
+            chat_id: id.clone(),
+            client: client.clone(),
+            model: model.clone(),
+            project: chat.project.clone(),
+        };
         let web = (!enabled.is_empty()).then(|| {
             // web_fetch extracts with the same model and effort the reply uses.
             let mut base = json!({});
@@ -716,6 +881,8 @@ impl Controller {
                 client: client.clone(),
                 base,
                 project: chat.project.clone(),
+                shell,
+                jobs,
             };
             (self.web.clone(), setup)
         });
@@ -724,7 +891,7 @@ impl Controller {
             // Rounds are not capped: a last round offered no tools let models that still wanted to
             // research write their tool calls as plain text, which ended the reply as its answer.
             if let Some((_, setup)) = &web {
-                body["tools"] = tools::definitions(&setup.enabled);
+                body["tools"] = tools::definitions(&setup.enabled, &setup.shell);
             }
             loop {
                 let result = stream_round(&client, body.clone(), &tx, &id, &model).await;
@@ -746,7 +913,16 @@ impl Controller {
                 let mut used = stats.prompt_tokens.zip(stats.completion_tokens).map(|(p, c)| p + c);
                 let _ = tx.send(Input::Round { chat_id: id.clone(), reply, stats });
                 for (index, call) in calls.iter().enumerate() {
-                    let out = tools.call(setup, &call.name, &call.arguments).await;
+                    let out = match gate.clear(index, &call.name, &call.arguments).await {
+                        Ok(()) => {
+                            let (tx, id) = (tx.clone(), id.clone());
+                            let echo: crate::command::Echo = Arc::new(move |text| {
+                                let _ = tx.send(Input::ToolOutput { chat_id: id.clone(), index, text });
+                            });
+                            tools.call(setup, &call.name, &call.arguments, Some(echo)).await
+                        }
+                        Err(refused) => tools::Output::err(refused),
+                    };
                     used = used.map(|n| n + estimate_tokens(&out.text));
                     let note = used.zip(window).map(|(used, window)| context_note(used, window));
                     body["messages"].as_array_mut().expect("messages").push(json!({
@@ -759,7 +935,15 @@ impl Controller {
         });
         self.turns.insert(
             chat_id.to_string(),
-            Turn { task, started: Instant::now(), reasoning_started: None, reasoning_ended: None, drafts: Vec::new() },
+            Turn {
+                task,
+                started: Instant::now(),
+                reasoning_started: None,
+                reasoning_ended: None,
+                drafts: Vec::new(),
+                stage: None,
+                live: None,
+            },
         );
         self.emit_chat_list();
         self.emit(Event::Chat { chat: self.chat_view(&chat), turn: true });
@@ -829,6 +1013,7 @@ impl Controller {
             }
         }
         self.turns.remove(&chat_id);
+        self.stop_asking(&chat_id);
         self.emit_last_message(&chat_id, false);
         self.emit_busy(&chat_id);
     }
@@ -871,6 +1056,10 @@ impl Controller {
         for chat_id in std::mem::take(&mut self.dirty) {
             self.emit_last_message(&chat_id, true);
         }
+        // Not streaming: the message being shown is the one whose calls run, done being written.
+        for chat_id in std::mem::take(&mut self.dirty_live) {
+            self.emit_last_message(&chat_id, false);
+        }
     }
 
     fn emit_last_message(&self, chat_id: &str, streaming: bool) {
@@ -878,6 +1067,9 @@ impl Controller {
         let Some(message) = chat.messages.last() else { return };
         let index = chat.messages.len() - 1;
         let mut msg = message_view(&self.store, chat_id, message, streaming);
+        if let Some(turn) = self.turns.get(chat_id) {
+            running_calls(&mut msg, turn);
+        }
         if streaming && let Some(turn) = self.turns.get(chat_id) {
             msg.drafting = turn
                 .drafts
@@ -919,8 +1111,18 @@ impl Controller {
     }
 
     fn chat_view(&self, chat: &Chat) -> ChatView {
-        let busy = self.turns.contains_key(&chat.id);
+        let turn = self.turns.get(&chat.id);
+        let busy = turn.is_some();
         let count = chat.messages.len();
+        let mut messages: Vec<MessageView> = chat
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| message_view(&self.store, &chat.id, m, busy && i + 1 == count))
+            .collect();
+        if let (Some(turn), Some(last)) = (turn, messages.last_mut()) {
+            running_calls(last, turn);
+        }
         ChatView {
             id: chat.id.clone(),
             title: chat.title.clone(),
@@ -930,16 +1132,13 @@ impl Controller {
                 model: chat.model.clone(),
                 expert: chat.expert.clone(),
                 effort: chat.effort.clone(),
-                tools: chat.tools.clone(),
+                mode: chat.mode,
+                policies: chat.policies.clone(),
             },
             context_tokens: chat.context_tokens,
             busy,
-            messages: chat
-                .messages
-                .iter()
-                .enumerate()
-                .map(|(i, m)| message_view(&self.store, &chat.id, m, busy && i + 1 == count))
-                .collect(),
+            messages,
+            approval: self.asking.get(&chat.id).map(|(a, _)| a.clone()),
         }
     }
 
@@ -1133,9 +1332,27 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 label: tools::label(&c.name, &c.arguments),
                 result: c.result.clone(),
                 error: c.error,
+                stage: None,
+                verdict: c.verdict.clone(),
+                live: None,
             })
             .collect(),
         drafting: Vec::new(),
+    }
+}
+
+/// The running turn's view of the calls in its last message: which is being reviewed or waits
+/// for the user, and what a running command has printed so far.
+fn running_calls(msg: &mut MessageView, turn: &Turn) {
+    if let Some((index, stage)) = turn.stage
+        && let Some(call) = msg.tools.get_mut(index)
+    {
+        call.stage = Some(stage);
+    }
+    if let Some((index, live)) = &turn.live
+        && let Some(call) = msg.tools.get_mut(*index).filter(|c| c.result.is_none())
+    {
+        call.live = Some(live.clone());
     }
 }
 
@@ -1144,7 +1361,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
 fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Store) -> Value {
     let mut messages = Vec::new();
     let mut system = expert.map(|e| e.system_prompt.trim().to_string()).unwrap_or_default();
-    let on = |name: &str| chat.tools.iter().any(|t| t == name);
+    let on = |name: &str| policy(&chat.policies, name) != Policy::Deny;
     let abilities: Vec<&str> = [
         (on("web_search"), "search the web with web_search"),
         (on("web_get"), "read a page with web_get"),
@@ -1154,26 +1371,49 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Stor
     .filter_map(|(on, text)| on.then_some(text))
     .collect();
     if !abilities.is_empty() {
-        let abilities = match abilities.as_slice() {
-            [one] => one.to_string(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-            [] => unreachable!(),
-        };
         let note = format!(
-            "Today is {}. You can {abilities}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
-            today()
+            "Today is {}. You can {}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
+            today(),
+            join_abilities(&abilities)
         );
         system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
     }
     if let Some(dir) = &chat.project {
-        let note = format!(
-            "You are working in the project folder {}. You can see what is in it with list_dir, find files by name with glob \
-             and search their contents with grep, read a file with read_file, \
-             change part of a file with edit_file and create or replace one with write_file; paths are relative to the project \
-             folder, and nothing outside it can be reached. Look before you answer about the project's files, and read a file \
-             before you change it.",
-            dir.display()
-        );
+        let abilities: Vec<&str> = [
+            (on("list_dir"), "see what is in a folder with list_dir"),
+            (on("glob"), "find files by name with glob"),
+            (on("grep"), "search their contents with grep"),
+            (on("read_file"), "read a file with read_file"),
+            (on("edit_file"), "change part of a file with edit_file"),
+            (on("write_file"), "create or replace a file with write_file"),
+            (on(crate::command::NAME), "run shell commands in it with run_command"),
+            (on(crate::command::BACKGROUND), "keep a dev server or watcher running with run_background"),
+        ]
+        .into_iter()
+        .filter_map(|(on, text)| on.then_some(text))
+        .collect();
+        let mut note = format!("You are working in the project folder {}.", dir.display());
+        if !abilities.is_empty() {
+            note.push_str(&format!(
+                " You can {}; paths are relative to the project folder, and nothing outside it can be reached.",
+                join_abilities(&abilities)
+            ));
+        }
+        if on("read_file") {
+            note.push_str(" Look before you answer about the project's files, and read a file before you change it.");
+        }
+        // Told up front, or the model learns of a prompt only from a refusal it then argues with.
+        let asks: Vec<&str> = ["write_file", "edit_file", crate::command::NAME, crate::command::BACKGROUND]
+            .into_iter()
+            .filter(|n| policy(&chat.policies, n) == Policy::Ask)
+            .collect();
+        if !asks.is_empty() {
+            note.push_str(&format!(
+                " Calls to {} have to be approved before they run; one that is refused comes back saying why, and is \
+                 not to be retried as is.",
+                join_abilities(&asks)
+            ));
+        }
         system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
     }
     if !system.is_empty() {
@@ -1225,6 +1465,15 @@ fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Stor
         set_effort(&mut body, effort);
     }
     body
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_abilities(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The effort goes out twice, because servers read different fields for it. LM Studio's
