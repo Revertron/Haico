@@ -11,7 +11,7 @@ mod transcript;
 
 use crate::controller::{ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, UiCmd};
 use crate::llm::ModelInfo;
-use crate::store::{Config, Placement, Store};
+use crate::store::{Config, Folder, Placement, Store};
 use gpui_kit::component::{
     Icon, IconNamed, WindowExt as _,
     input::{InputEvent, InputState, TextareaState},
@@ -134,7 +134,11 @@ pub struct HaicoView {
     pub config: Config,
     pub version: &'static str,
     pub chats: Vec<ChatMeta>,
+    /// The sidebar's folders, by name.
+    pub folders: Vec<Folder>,
     pub chat: Option<OpenChat>,
+    /// The folder the next new chat goes into, when started from a folder's + menu.
+    pub new_in: Option<String>,
     pub opts: ChatOptions,
     pub models: HashMap<String, Models>,
     pub attachments: Vec<Thumb>,
@@ -261,7 +265,9 @@ impl HaicoView {
             config: Config::default(),
             version: "",
             chats: Vec::new(),
+            folders: Vec::new(),
             chat: None,
+            new_in: None,
             opts: ChatOptions::default(),
             models: HashMap::new(),
             attachments: Vec::new(),
@@ -295,9 +301,10 @@ impl HaicoView {
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Init { version, config, chats } => {
+            Event::Init { version, config, chats, folders } => {
                 self.version = version;
                 self.chats = chats;
+                self.folders = folders;
                 self.set_config(config, window, cx);
                 self.new_chat(window, cx);
                 self.run_checks(window, cx);
@@ -316,6 +323,7 @@ impl HaicoView {
                     chat.title = meta.title.clone().into();
                 }
             }
+            Event::Folders(folders) => self.folders = folders,
             Event::Chat { chat, turn } => self.show_chat(chat, turn, window, cx),
             Event::Msg { chat_id, index, msg, context_tokens } => {
                 let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) else { return };
@@ -384,7 +392,7 @@ impl HaicoView {
                 }
             }
             (None, Some(dir)) => {
-                let _ = self.core.send(Input::NewProject { dir: dir.into(), options: self.opts.clone() });
+                let _ = self.core.send(Input::NewProject { dir: dir.into(), options: self.opts.clone(), folder: None });
             }
             (None, None) => {
                 if let Some(text) = self.checks.send.take() {
@@ -488,6 +496,7 @@ impl HaicoView {
 
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat = None;
+        self.new_in = None;
         self.editing = None;
         let last = &self.config.last;
         self.opts = ChatOptions {
@@ -512,9 +521,15 @@ impl HaicoView {
         cx.notify();
     }
 
-    /// Asks for a folder; the controller makes the project and opens it.
-    pub fn new_project(&mut self) {
-        self.send(UiCmd::PickProject { options: self.opts.clone() });
+    /// A new chat that is filed in `folder` once sent.
+    pub fn new_chat_in(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_chat(window, cx);
+        self.new_in = Some(folder);
+    }
+
+    /// Asks for a directory; the controller makes the project, files it in `folder` and opens it.
+    pub fn new_project(&mut self, folder: Option<String>) {
+        self.send(UiCmd::PickProject { options: self.opts.clone(), folder });
     }
 
     /// Puts the question at the top of the view, for the answer to grow below it rather than
@@ -592,6 +607,7 @@ impl HaicoView {
             text,
             attachments: self.attachments.iter().map(|a| a.id).collect(),
             options: self.opts.clone(),
+            folder: self.chat.is_none().then(|| self.new_in.clone()).flatten(),
         });
         self.config.last = crate::store::Last {
             server: self.opts.server.clone(),
@@ -706,6 +722,13 @@ impl Render for HaicoView {
         let p = palette(cx);
         let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
         let project = self.chat.as_ref().and_then(|c| c.project.as_ref()).map(|d| d.display().to_string());
+        // Where a chat started from a folder's + menu will be filed.
+        let new_in = self
+            .new_in
+            .as_ref()
+            .filter(|_| self.chat.is_none())
+            .and_then(|id| self.folders.iter().find(|f| &f.id == id))
+            .map(|f| format!("in {}", f.name));
 
         h_flex_root()
             .id("haico")
@@ -715,7 +738,7 @@ impl Render for HaicoView {
             .bg(p.app)
             .text_color(p.text)
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.new_chat(window, cx)))
-            .on_action(cx.listener(|this, _: &NewProject, _, _| this.new_project()))
+            .on_action(cx.listener(|this, _: &NewProject, _, _| this.new_project(None)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(settings::Tab::Servers, window, cx)
             }))
@@ -752,8 +775,8 @@ impl Render for HaicoView {
                             })
                             .when(project.is_some(), |d| d.child(icon(Mdi::CodeBlockBraces, 18.).text_color(p.text_2)))
                             .child(div().font_weight(FontWeight::MEDIUM).truncate().max_w(relative(0.6)).child(title))
-                            .when_some(project, |d, dir| {
-                                d.child(div().min_w_0().truncate().text_size(px(12.5)).text_color(p.muted).child(dir))
+                            .when_some(project.or(new_in), |d, note| {
+                                d.child(div().min_w_0().truncate().text_size(px(12.5)).text_color(p.muted).child(note))
                             })
                             .when_some(self.chat.as_ref().map(|c| c.id.clone()), |d, id| {
                                 d.child(sidebar::chat_menu("chat-menu".into(), id, cx))

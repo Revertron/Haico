@@ -1,5 +1,6 @@
-//! Config (`config.toml`) and chats (`chats/<id>.json`) in the app's data directory. A chat's
-//! images are files in `chats/<id>/`, and its messages name them.
+//! Config (`config.toml`), chats (`chats/<id>.json`) and the sidebar's folders
+//! (`folders.json`) in the app's data directory. A chat's images are files in `chats/<id>/`,
+//! and its messages name them.
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -239,10 +240,23 @@ pub struct Chat {
     /// The folder of a project, where its file tools work; None for a plain chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    /// The id of the sidebar folder the chat is filed in (`Folder`); None when unfiled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub messages: Vec<Message>,
     /// Tokens the last exchange occupied, for the context meter.
     #[serde(default)]
     pub context_tokens: Option<u64>,
+}
+
+/// A sidebar folder that chats and projects are filed in. Only a label: deleting one leaves
+/// its chats alone unless asked to delete them too.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -295,6 +309,21 @@ impl Store {
 
     pub fn save_placement(&self, placement: &Placement) -> Result<()> {
         write_atomic(&self.dir.join("window.toml"), toml::to_string_pretty(placement)?.as_bytes())
+    }
+
+    pub fn load_folders(&self) -> Vec<Folder> {
+        let path = self.dir.join("folders.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                eprintln!("{}: {e}; no folders", path.display());
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn save_folders(&self, folders: &[Folder]) -> Result<()> {
+        write_atomic(&self.dir.join("folders.json"), &serde_json::to_vec_pretty(folders)?)
     }
 
     pub fn load_chats(&self) -> Vec<Chat> {

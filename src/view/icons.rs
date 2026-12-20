@@ -44,6 +44,8 @@ mdi! {
     FilePlus => "file-plus-outline",
     FileSearch => "file-search-outline",
     Folder => "folder-outline",
+    FolderOpen => "folder-open-outline",
+    FolderPlus => "folder-plus-outline",
     FolderSearch => "folder-search-outline",
     Lightbulb => "lightbulb-outline",
     Magnify => "magnify",

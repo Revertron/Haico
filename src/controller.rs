@@ -8,7 +8,7 @@
 use crate::files;
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
-use crate::store::{Chat, Config, Message, Role, Stats, Store, ToolCall, now_ms};
+use crate::store::{Chat, Config, Folder, Message, Role, Stats, Store, ToolCall, now_ms};
 use crate::tools::{self, WebTools};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,8 @@ pub enum UiCmd {
     OpenChat { id: String },
     DeleteChat { id: String },
     RenameChat { id: String, title: String },
-    Send { chat_id: Option<String>, text: String, attachments: Vec<u64>, options: ChatOptions },
+    /// `folder` files a new chat; a message to an existing chat leaves it where it is.
+    Send { chat_id: Option<String>, text: String, attachments: Vec<u64>, options: ChatOptions, folder: Option<String> },
     Stop { chat_id: String },
     Regenerate { chat_id: String, options: ChatOptions },
     EditLast { chat_id: String, text: String, options: ChatOptions },
@@ -37,8 +38,17 @@ pub enum UiCmd {
     SaveSettings { config: Config },
     SetTheme { theme: String },
     PickImages,
-    /// Asks for a folder and makes a project of it, starting with these options.
-    PickProject { options: ChatOptions },
+    /// Asks for a directory and makes a project of it, starting with these options and filed
+    /// in `folder`.
+    PickProject { options: ChatOptions, folder: Option<String> },
+    /// Makes a folder, and files `with_chat` in it (its "Move to folder › New folder…").
+    CreateFolder { name: String, with_chat: Option<String> },
+    RenameFolder { id: String, name: String },
+    /// Removes a folder; its chats and projects go with it or are unfiled.
+    DeleteFolder { id: String, with_contents: bool },
+    SetFolderCollapsed { id: String, collapsed: bool },
+    /// Files a chat or project in a folder, or unfiles it with None.
+    MoveChat { id: String, folder: Option<String> },
     RemoveAttachment { id: u64 },
     ExportChat { id: String },
 }
@@ -55,9 +65,10 @@ pub struct ChatOptions {
 
 /// What the view is told.
 pub enum Event {
-    Init { version: &'static str, config: Config, chats: Vec<ChatMeta> },
+    Init { version: &'static str, config: Config, chats: Vec<ChatMeta>, folders: Vec<Folder> },
     Config(Config),
     Chats(Vec<ChatMeta>),
+    Folders(Vec<Folder>),
     /// A chat to show in full; `turn` when a reply has just started in it.
     Chat { chat: ChatView, turn: bool },
     /// One message of a chat changed: the one being written, or one just finished.
@@ -79,6 +90,8 @@ pub struct ChatMeta {
     pub updated: u64,
     pub busy: bool,
     pub project: Option<PathBuf>,
+    /// The sidebar folder's id; None when unfiled.
+    pub folder: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,8 +156,8 @@ pub enum Input {
     Title { chat_id: String, title: String },
     Models { server: String, result: Result<Vec<ModelInfo>, String> },
     Attach(Vec<PathBuf>),
-    /// A folder to make a project of.
-    NewProject { dir: PathBuf, options: ChatOptions },
+    /// A directory to make a project of, and the sidebar folder to file it in.
+    NewProject { dir: PathBuf, options: ChatOptions, folder: Option<String> },
 }
 
 /// An image waiting in the composer; it gets a file in the chat's folder when sent.
@@ -167,6 +180,8 @@ pub struct Controller {
     store: Store,
     config: Config,
     chats: Vec<Chat>,
+    /// The sidebar's folders, by name.
+    folders: Vec<Folder>,
     turns: HashMap<String, Turn>,
     /// New chats still to be named: the first message and the options it went with. Asked
     /// only once the reply is done, so the request neither races the model's loading nor
@@ -186,10 +201,13 @@ impl Controller {
     pub fn new(store: Store, events: UnboundedSender<Event>, tx: UnboundedSender<Input>) -> Controller {
         let config = store.load_config();
         let chats = store.load_chats();
+        let mut folders = store.load_folders();
+        sort_folders(&mut folders);
         Controller {
             store,
             config,
             chats,
+            folders,
             turns: HashMap::new(),
             untitled: HashMap::new(),
             dirty: HashSet::new(),
@@ -236,7 +254,7 @@ impl Controller {
         match input {
             Input::Ui(cmd) => self.handle_ui(cmd),
             Input::Attach(paths) => self.attach(paths),
-            Input::NewProject { dir, options } => self.new_project(dir, options),
+            Input::NewProject { dir, options, folder } => self.new_project(dir, options, folder),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
             Input::Round { chat_id, reply, stats } => {
@@ -298,6 +316,7 @@ impl Controller {
                 version: env!("CARGO_PKG_VERSION"),
                 config: self.config.clone(),
                 chats: self.chat_list(),
+                folders: self.folders.clone(),
             }),
             UiCmd::OpenChat { id } => {
                 if let Some(chat) = self.chats.iter().find(|c| c.id == id) {
@@ -305,14 +324,54 @@ impl Controller {
                 }
             }
             UiCmd::DeleteChat { id } => {
-                if let Some(turn) = self.turns.remove(&id) {
-                    turn.task.abort();
+                self.delete_chat(&id);
+                self.emit_chat_list();
+            }
+            UiCmd::CreateFolder { name, with_chat } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return;
                 }
-                self.untitled.remove(&id);
-                self.chats.retain(|c| c.id != id);
-                if let Err(e) = self.store.delete_chat(&id) {
-                    self.toast(format!("{e:#}"));
+                let id = format!("{:x}", now_ms());
+                self.folders.push(Folder { id: id.clone(), name, collapsed: false });
+                self.save_folders();
+                if let Some(chat_id) = with_chat {
+                    self.move_chat(&chat_id, Some(id));
+                    self.emit_chat_list();
                 }
+            }
+            UiCmd::RenameFolder { id, name } => {
+                let name = name.trim().to_string();
+                if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id).filter(|_| !name.is_empty()) {
+                    folder.name = name;
+                    self.save_folders();
+                }
+            }
+            UiCmd::DeleteFolder { id, with_contents } => {
+                let filed: Vec<String> =
+                    self.chats.iter().filter(|c| c.folder.as_deref() == Some(id.as_str())).map(|c| c.id.clone()).collect();
+                for chat_id in filed {
+                    if with_contents {
+                        self.delete_chat(&chat_id);
+                    } else {
+                        self.move_chat(&chat_id, None);
+                    }
+                }
+                self.folders.retain(|f| f.id != id);
+                self.save_folders();
+                self.emit_chat_list();
+            }
+            UiCmd::SetFolderCollapsed { id, collapsed } => {
+                if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) {
+                    folder.collapsed = collapsed;
+                    // The view has already drawn it; only kept for the next start.
+                    if let Err(e) = self.store.save_folders(&self.folders) {
+                        self.toast(format!("Saving folders failed: {e:#}"));
+                    }
+                }
+            }
+            UiCmd::MoveChat { id, folder } => {
+                self.move_chat(&id, folder);
                 self.emit_chat_list();
             }
             UiCmd::RenameChat { id, title } => {
@@ -328,7 +387,9 @@ impl Controller {
                     self.emit_chat_list();
                 }
             }
-            UiCmd::Send { chat_id, text, attachments, options } => self.send(chat_id, text, attachments, options),
+            UiCmd::Send { chat_id, text, attachments, options, folder } => {
+                self.send(chat_id, text, attachments, options, folder)
+            }
             UiCmd::Stop { chat_id } => {
                 if let Some(turn) = self.turns.remove(&chat_id) {
                     turn.task.abort();
@@ -425,12 +486,12 @@ impl Controller {
                     }
                 });
             }
-            UiCmd::PickProject { options } => {
+            UiCmd::PickProject { options, folder } => {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let picked = rfd::AsyncFileDialog::new().set_title("Open a folder as a project").pick_folder().await;
                     if let Some(dir) = picked {
-                        let _ = tx.send(Input::NewProject { dir: dir.path().to_path_buf(), options });
+                        let _ = tx.send(Input::NewProject { dir: dir.path().to_path_buf(), options, folder });
                     }
                 });
             }
@@ -443,6 +504,34 @@ impl Controller {
         if let Err(e) = self.store.save_chat(chat) {
             self.toast(format!("Saving the chat failed: {e:#}"));
         }
+    }
+
+    fn delete_chat(&mut self, id: &str) {
+        if let Some(turn) = self.turns.remove(id) {
+            turn.task.abort();
+        }
+        self.untitled.remove(id);
+        self.chats.retain(|c| c.id != id);
+        if let Err(e) = self.store.delete_chat(id) {
+            self.toast(format!("{e:#}"));
+        }
+    }
+
+    fn move_chat(&mut self, id: &str, folder: Option<String>) {
+        let folder = folder.filter(|f| self.folders.iter().any(|x| &x.id == f));
+        if let Some(chat) = self.chat(id).filter(|c| c.folder != folder) {
+            chat.folder = folder;
+            let chat = chat.clone();
+            self.save(&chat);
+        }
+    }
+
+    fn save_folders(&mut self) {
+        sort_folders(&mut self.folders);
+        if let Err(e) = self.store.save_folders(&self.folders) {
+            self.toast(format!("Saving folders failed: {e:#}"));
+        }
+        self.emit(Event::Folders(self.folders.clone()));
     }
 
     fn save_config(&self) {
@@ -476,7 +565,14 @@ impl Controller {
         }
     }
 
-    fn send(&mut self, chat_id: Option<String>, text: String, attachment_ids: Vec<u64>, options: ChatOptions) {
+    fn send(
+        &mut self,
+        chat_id: Option<String>,
+        text: String,
+        attachment_ids: Vec<u64>,
+        options: ChatOptions,
+        folder: Option<String>,
+    ) {
         let mut attachments = Vec::new();
         for id in &attachment_ids {
             if let Some(pos) = self.attachments.iter().position(|(i, _)| i == id) {
@@ -508,6 +604,7 @@ impl Controller {
                     tools: options.tools.clone(),
                     web: None,
                     project: None,
+                    folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
                     messages: Vec::new(),
                     context_tokens: None,
                 };
@@ -530,7 +627,7 @@ impl Controller {
 
     /// Makes a project of a folder and opens it. Unlike a chat it exists before its first
     /// message, named after the folder, which is also why it isn't titled by the model.
-    fn new_project(&mut self, dir: PathBuf, options: ChatOptions) {
+    fn new_project(&mut self, dir: PathBuf, options: ChatOptions, folder: Option<String>) {
         if !dir.is_dir() {
             self.toast(format!("{} is not a folder", dir.display()));
             return;
@@ -550,6 +647,7 @@ impl Controller {
             tools: options.tools,
             web: None,
             project: Some(dir),
+            folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
             messages: Vec::new(),
             context_tokens: None,
         };
@@ -814,6 +912,8 @@ impl Controller {
                 updated: c.updated,
                 busy: self.turns.contains_key(&c.id),
                 project: c.project.clone(),
+                // One whose folder is gone shows unfiled rather than nowhere.
+                folder: c.folder.clone().filter(|f| self.folders.iter().any(|x| &x.id == f)),
             })
             .collect()
     }
@@ -999,6 +1099,11 @@ fn today() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Folders show by name, case aside.
+fn sort_folders(folders: &mut [Folder]) {
+    folders.sort_by_cached_key(|f| f.name.to_lowercase());
 }
 
 fn fallback_title(text: &str) -> String {

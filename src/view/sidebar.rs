@@ -1,8 +1,11 @@
-//! The sidebar: new chat or project, search, the chats and projects by day, settings and theme.
+//! The sidebar: new chat or project, search, the folders, the unfiled chats and projects by
+//! day, settings and theme. Chats and projects are filed by their menu or by dragging a row
+//! onto a folder, and unfiled by dragging it onto the day groups.
 
 use super::{HaicoView, Mdi, Palette, icon, icon_btn, pulse, settings};
-use crate::controller::UiCmd;
-use crate::store::now_ms;
+use crate::controller::{ChatMeta, UiCmd};
+use crate::store::{Folder, now_ms};
+use std::rc::Rc;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
     button::{Button, ButtonVariant, ButtonVariants as _},
@@ -59,7 +62,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                     nav_item("new-project", Mdi::CodeBlockBraces, &p)
                         .child(div().flex_1().child("New project"))
                         .child(div().text_size(px(11.5)).text_color(p.faint).child("Ctrl Shift N"))
-                        .on_click(cx.listener(|this, _, _, _| this.new_project())),
+                        .on_click(cx.listener(|this, _, _, _| this.new_project(None))),
                 )
                 .child(
                     div()
@@ -112,71 +115,223 @@ fn nav_item(id: &'static str, name: Mdi, p: &Palette) -> Stateful<Div> {
         .child(icon(name, 18.).text_color(p.text_2))
 }
 
+/// A chat or project being dragged onto a folder, or out of one.
+#[derive(Clone)]
+pub struct DraggedChat {
+    id: String,
+    title: SharedString,
+    project: bool,
+    folder: Option<String>,
+}
+
+impl Render for DraggedChat {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = super::palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(32.))
+            .px(px(10.))
+            .max_w(px(240.))
+            .rounded(px(4.5))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.border_strong)
+            .text_color(p.text)
+            .child(icon(if self.project { Mdi::CodeBlockBraces } else { Mdi::Message }, 16.).flex_none())
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+    }
+}
+
 fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     let query = view.filter.trim();
+    let matches = |c: &&ChatMeta| query.is_empty() || c.title.to_lowercase().contains(query);
     let mut list = div().id("chat-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
-    let shown: Vec<_> = view.chats.iter().filter(|c| query.is_empty() || c.title.to_lowercase().contains(query)).collect();
-    if shown.is_empty() {
-        let text = if query.is_empty() { "No chats yet." } else { "No chats match." };
-        return list.child(div().p(px(10.)).text_size(px(13.)).text_color(p.muted).child(text));
-    }
-    let today = start_of_today();
-    let mut group = "";
-    for chat in shown {
-        let label = day_group(chat.updated, today);
-        if label != group {
-            group = label;
-            list = list.child(
-                div().text_size(px(12.5)).text_color(p.muted).pt(px(12.)).px(px(10.)).pb(px(4.)).child(label),
-            );
-        }
-        let active = view.chat.as_ref().is_some_and(|c| c.id == chat.id);
-        let id = chat.id.clone();
-        let row = SharedString::from(format!("chat-row-{}", chat.id));
-        let look = if chat.project.is_some() { Mdi::CodeBlockBraces } else { Mdi::Message };
-        let folder = chat.project.as_ref().map(|d| d.display().to_string());
+    let any_match = view.chats.iter().any(|c| matches(&c));
+
+    if query.is_empty() {
         list = list.child(
             div()
-                .id(SharedString::from(format!("chat-{}", chat.id)))
-                .when_some(folder, |d, folder| {
-                    d.tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(folder.clone()).build(window, cx)
-                    })
-                })
-                .group(row.clone())
-                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(34.))
+                .h(px(30.))
                 .pl(px(10.))
-                .pr(px(4.))
-                .rounded(px(4.5))
-                .cursor_pointer()
-                .text_color(p.text_2)
-                .hover(move |s| s.bg(p.hover).text_color(p.text))
-                .when(active, |d| d.bg(p.active).text_color(p.text).font_weight(FontWeight::MEDIUM))
-                .on_click(cx.listener(move |this, _, _, _| this.open_chat(id.clone())))
-                .child(icon(look, 16.).flex_none().mr(px(8.)))
-                .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
-                .when(chat.busy, |d| {
-                    let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(p.accent_text);
-                    d.child(pulse(dot, SharedString::from(format!("busy-{}", chat.id)), 0.))
-                })
+                .pr(px(2.))
+                .text_size(px(12.5))
+                .text_color(p.muted)
+                .child(div().flex_1().child("Folders"))
                 .child(
-                    div()
-                        .flex_none()
-                        .opacity(0.)
-                        .group_hover(row, |s| s.opacity(1.))
-                        .child(chat_menu(format!("chat-more-{}", chat.id), chat.id.clone(), cx)),
+                    icon_btn("new-folder", Mdi::FolderPlus, 16., &p)
+                        .size(px(26.))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New folder").build(window, cx))
+                        .on_click(cx.listener(|_, _, window, cx| new_folder(None, window, cx))),
                 ),
         );
     }
-    list
+    for folder in &view.folders {
+        let inside: Vec<&ChatMeta> =
+            view.chats.iter().filter(|c| c.folder.as_deref() == Some(folder.id.as_str())).filter(matches).collect();
+        // While searching, a folder shows only for what matched in it, opened.
+        if !query.is_empty() && inside.is_empty() {
+            continue;
+        }
+        let open = !folder.collapsed || !query.is_empty();
+        let busy = inside.iter().any(|c| c.busy);
+        let id = folder.id.clone();
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .rounded(px(4.5))
+            .drag_over::<DraggedChat>({
+                let id = id.clone();
+                move |s, d, _, _| if d.folder.as_deref() == Some(id.as_str()) { s } else { s.bg(p.active) }
+            })
+            .on_drop(cx.listener(move |this, d: &DraggedChat, _, _| {
+                this.send(UiCmd::MoveChat { id: d.id.clone(), folder: Some(id.clone()) });
+            }))
+            .child(folder_row(folder, open, busy && !open, &p, cx));
+        if open {
+            for chat in &inside {
+                block = block.child(chat_row(view, chat, true, &p, cx));
+            }
+            if inside.is_empty() {
+                block = block.child(div().h(px(28.)).pl(px(36.)).text_size(px(12.5)).text_color(p.faint).child("Empty"));
+            }
+        }
+        list = list.child(block);
+    }
+
+    // The unfiled ones by day; dropping a filed one here takes it out of its folder. It grows
+    // to the bottom, so there is room to drop even when nothing is unfiled, but never shrinks
+    // below its rows, or the list around it would have nothing taller than itself to scroll.
+    let mut unfiled = div()
+        .flex()
+        .flex_col()
+        .flex_grow(1.)
+        .flex_shrink_0()
+        .min_h(px(48.))
+        .mt(px(4.))
+        .rounded(px(4.5))
+        .drag_over::<DraggedChat>(move |s, d, _, _| if d.folder.is_some() { s.bg(p.active) } else { s })
+        .on_drop(cx.listener(|this, d: &DraggedChat, _, _| {
+            this.send(UiCmd::MoveChat { id: d.id.clone(), folder: None });
+        }));
+    if !any_match {
+        let text = if query.is_empty() { "No chats yet." } else { "No chats match." };
+        unfiled = unfiled.child(div().p(px(10.)).text_size(px(13.)).text_color(p.muted).child(text));
+    }
+    let today = start_of_today();
+    let mut group = "";
+    for chat in view.chats.iter().filter(|c| c.folder.is_none()).filter(matches) {
+        let label = day_group(chat.updated, today);
+        if label != group {
+            group = label;
+            unfiled = unfiled.child(
+                div().text_size(px(12.5)).text_color(p.muted).pt(px(12.)).px(px(10.)).pb(px(4.)).child(label),
+            );
+        }
+        unfiled = unfiled.child(chat_row(view, chat, false, &p, cx));
+    }
+    list.child(unfiled)
 }
 
-/// The "…" button with a chat's actions: rename, export, delete.
+fn folder_row(folder: &Folder, open: bool, busy: bool, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let row = SharedString::from(format!("folder-row-{}", folder.id));
+    let id = folder.id.clone();
+    div()
+        .id(SharedString::from(format!("folder-{}", folder.id)))
+        .group(row.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(34.))
+        .pl(px(10.))
+        .pr(px(4.))
+        .rounded(px(4.5))
+        .cursor_pointer()
+        .text_color(p.text_2)
+        .hover(move |s| s.bg(p.hover).text_color(p.text))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(folder) = this.folders.iter_mut().find(|f| f.id == id) {
+                folder.collapsed = !folder.collapsed;
+                let collapsed = folder.collapsed;
+                this.send(UiCmd::SetFolderCollapsed { id: id.clone(), collapsed });
+                cx.notify();
+            }
+        }))
+        .child(icon(if open { Mdi::FolderOpen } else { Mdi::Folder }, 16.).flex_none().mr(px(8.)))
+        .child(div().flex_1().min_w_0().truncate().child(folder.name.clone()))
+        // Something inside is working, out of sight.
+        .when(busy, |d| {
+            let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(p.accent_text);
+            d.child(pulse(dot, SharedString::from(format!("folder-busy-{}", folder.id)), 0.))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .opacity(0.)
+                .group_hover(row, |s| s.opacity(1.))
+                .child(folder_new_menu(folder.id.clone(), cx))
+                .child(folder_menu(folder.id.clone(), cx)),
+        )
+}
+
+fn chat_row(view: &HaicoView, chat: &ChatMeta, filed: bool, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let active = view.chat.as_ref().is_some_and(|c| c.id == chat.id);
+    let id = chat.id.clone();
+    let row = SharedString::from(format!("chat-row-{}", chat.id));
+    let look = if chat.project.is_some() { Mdi::CodeBlockBraces } else { Mdi::Message };
+    let dir = chat.project.as_ref().map(|d| d.display().to_string());
+    let dragged = DraggedChat {
+        id: chat.id.clone(),
+        title: chat.title.clone().into(),
+        project: chat.project.is_some(),
+        folder: chat.folder.clone(),
+    };
+    div()
+        .id(SharedString::from(format!("chat-{}", chat.id)))
+        .when_some(dir, |d, dir| {
+            d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(dir.clone()).build(window, cx))
+        })
+        .group(row.clone())
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(34.))
+        // Filed ones sit under their folder's name.
+        .pl(px(if filed { 34. } else { 10. }))
+        .pr(px(4.))
+        .rounded(px(4.5))
+        .cursor_pointer()
+        .text_color(p.text_2)
+        .hover(move |s| s.bg(p.hover).text_color(p.text))
+        .when(active, |d| d.bg(p.active).text_color(p.text).font_weight(FontWeight::MEDIUM))
+        .on_click(cx.listener(move |this, _, _, _| this.open_chat(id.clone())))
+        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+        .child(icon(look, 16.).flex_none().mr(px(8.)))
+        .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
+        .when(chat.busy, |d| {
+            let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(p.accent_text);
+            d.child(pulse(dot, SharedString::from(format!("busy-{}", chat.id)), 0.))
+        })
+        .child(
+            div()
+                .flex_none()
+                .opacity(0.)
+                .group_hover(row, |s| s.opacity(1.))
+                .child(chat_menu(format!("chat-more-{}", chat.id), chat.id.clone(), cx)),
+        )
+}
+
+/// The "…" button with a chat's actions: rename, move to a folder, export, delete.
 pub fn chat_menu(id: String, chat_id: String, cx: &mut Context<HaicoView>) -> impl IntoElement + use<> {
     let view = cx.entity().downgrade();
     let danger = super::palette(cx).danger;
@@ -185,12 +340,42 @@ pub fn chat_menu(id: String, chat_id: String, cx: &mut Context<HaicoView>) -> im
         .xsmall()
         .icon(Icon::new(Mdi::Dots))
         .tooltip("More")
-        .dropdown_menu(move |menu, _, _| {
-            let (v1, v2, v3) = (view.clone(), view.clone(), view.clone());
-            let (c1, c2, c3) = (chat_id.clone(), chat_id.clone(), chat_id.clone());
+        .dropdown_menu(move |menu, window, cx| {
+            // Read when the menu opens, so it lists the folders as they are now.
+            let (folders, current) = match view.upgrade() {
+                Some(v) => {
+                    let v = v.read(cx);
+                    (v.folders.clone(), v.chats.iter().find(|c| c.id == chat_id).and_then(|c| c.folder.clone()))
+                }
+                None => (Vec::new(), None),
+            };
+            let (v1, v2, v3, v4) = (view.clone(), view.clone(), view.clone(), view.clone());
+            let (c1, c2, c3, c4) = (chat_id.clone(), chat_id.clone(), chat_id.clone(), chat_id.clone());
             menu.item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
                 _ = v1.update(cx, |this, cx| rename_chat(this, &c1, window, cx));
             }))
+            .submenu_with_icon(Some(Icon::new(Mdi::Folder)), "Move to folder", window, cx, move |mut sub, _, _| {
+                let pick = |folder: Option<String>| {
+                    let (view, id) = (v4.clone(), c4.clone());
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        _ = view.update(cx, |this, _| this.send(UiCmd::MoveChat { id: id.clone(), folder: folder.clone() }));
+                    }
+                };
+                sub = sub.item(PopupMenuItem::new("No folder").checked(current.is_none()).on_click(pick(None)));
+                if !folders.is_empty() {
+                    sub = sub.separator();
+                }
+                for folder in &folders {
+                    let checked = current.as_deref() == Some(folder.id.as_str());
+                    sub = sub.item(PopupMenuItem::new(folder.name.clone()).checked(checked).on_click(pick(Some(folder.id.clone()))));
+                }
+                let (view, id) = (v4.clone(), c4.clone());
+                sub.separator().item(PopupMenuItem::new("New folder…").icon(Icon::new(Mdi::FolderPlus)).on_click(
+                    move |_, window, cx| {
+                        _ = view.update(cx, |_, cx| new_folder(Some(id.clone()), window, cx));
+                    },
+                ))
+            })
             .item(PopupMenuItem::new("Export as Markdown").icon(Icon::new(Mdi::Export)).on_click(move |_, _, cx| {
                 _ = v2.update(cx, |this, _| this.send(UiCmd::ExportChat { id: c2.clone() }));
             }))
@@ -205,24 +390,93 @@ pub fn chat_menu(id: String, chat_id: String, cx: &mut Context<HaicoView>) -> im
         })
 }
 
-fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Context<HaicoView>) {
-    let Some(chat) = view.chats.iter().find(|c| c.id == id) else { return };
-    let heading = if chat.project.is_some() { "Rename project" } else { "Rename chat" };
-    let input = cx.new(|cx| InputState::new(window, cx).default_value(chat.title.clone()));
+/// A folder's "+" button: a new chat or project filed in it.
+fn folder_new_menu(folder: String, cx: &mut Context<HaicoView>) -> impl IntoElement + use<> {
+    let view = cx.entity().downgrade();
+    Button::new(SharedString::from(format!("folder-new-{folder}")))
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(Mdi::Plus))
+        .tooltip("New in this folder")
+        .dropdown_menu(move |menu, _, _| {
+            let (v1, v2) = (view.clone(), view.clone());
+            let (f1, f2) = (folder.clone(), folder.clone());
+            menu.item(PopupMenuItem::new("New chat here").icon(Icon::new(Mdi::SquareEdit)).on_click(move |_, window, cx| {
+                _ = v1.update(cx, |this, cx| this.new_chat_in(f1.clone(), window, cx));
+            }))
+            .item(PopupMenuItem::new("New project here").icon(Icon::new(Mdi::CodeBlockBraces)).on_click(move |_, _, cx| {
+                _ = v2.update(cx, |this, _| this.new_project(Some(f2.clone())));
+            }))
+        })
+}
+
+/// A folder's "…" button: rename, delete.
+fn folder_menu(folder: String, cx: &mut Context<HaicoView>) -> impl IntoElement + use<> {
+    let view = cx.entity().downgrade();
+    let danger = super::palette(cx).danger;
+    Button::new(SharedString::from(format!("folder-more-{folder}")))
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(Mdi::Dots))
+        .tooltip("More")
+        .dropdown_menu(move |menu, _, _| {
+            let (v1, v2) = (view.clone(), view.clone());
+            let (f1, f2) = (folder.clone(), folder.clone());
+            menu.item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
+                _ = v1.update(cx, |this, cx| {
+                    let Some(name) = this.folders.iter().find(|f| f.id == f1).map(|f| f.name.clone()) else { return };
+                    let id = f1.clone();
+                    name_dialog("Rename folder", name, "Rename", window, cx, move |this, name| {
+                        this.send(UiCmd::RenameFolder { id: id.clone(), name })
+                    });
+                });
+            }))
+            .separator()
+            .item(
+                PopupMenuItem::element(|_, cx| div().text_color(super::palette(cx).danger).child("Delete"))
+                    .icon(Icon::new(Mdi::Trash).text_color(danger))
+                    .on_click(move |_, window, cx| {
+                        _ = v2.update(cx, |this, cx| delete_folder(this, &f2, window, cx));
+                    }),
+            )
+        })
+}
+
+/// Asks for a new folder's name; `with_chat` is filed in it once made.
+fn new_folder(with_chat: Option<String>, window: &mut Window, cx: &mut Context<HaicoView>) {
+    name_dialog("New folder", String::new(), "Create", window, cx, move |this, name| {
+        this.send(UiCmd::CreateFolder { name, with_chat: with_chat.clone() })
+    });
+}
+
+/// A dialog asking for a name, for renaming a chat or a folder or naming a new folder.
+fn name_dialog(
+    heading: &'static str,
+    initial: String,
+    ok: &'static str,
+    window: &mut Window,
+    cx: &mut Context<HaicoView>,
+    on_commit: impl Fn(&mut HaicoView, String) + 'static,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
     let app = cx.entity().downgrade();
-    let id = id.to_string();
+    let on_commit = Rc::new(on_commit);
     let commit = {
-        let (input, app, id) = (input.clone(), app.clone(), id.clone());
+        let (input, on_commit) = (input.clone(), on_commit.clone());
         move |window: &mut Window, cx: &mut App| {
-            let title = input.read(cx).value().to_string();
-            _ = app.update(cx, |this, _| this.send(UiCmd::RenameChat { id: id.clone(), title }));
+            let name = input.read(cx).value().to_string();
+            _ = app.update(cx, |this, _| on_commit(this, name));
             window.close_dialog(cx);
         }
     };
-    let on_enter = commit.clone();
-    cx.subscribe_in(&input, window, move |_, _, event: &InputEvent, window, cx| {
+    // Enter is heard while the view is already being updated, so it commits through `this`:
+    // going through `app.update` there, as the button does, panicked on a nested update and
+    // closed the app whenever Enter confirmed a rename.
+    cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| {
         if let InputEvent::PressEnter { .. } = event {
-            on_enter(window, cx);
+            let name = input.read(cx).value().to_string();
+            on_commit(this, name);
+            window.close_dialog(cx);
         }
     })
     .detach();
@@ -238,8 +492,17 @@ fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Con
                     .justify_end()
                     .gap_2()
                     .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("rename").primary().label("Rename").on_click(move |_, window, cx| commit(window, cx))),
+                    .child(Button::new("ok").primary().label(ok).on_click(move |_, window, cx| commit(window, cx))),
             )
+    });
+}
+
+fn rename_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Context<HaicoView>) {
+    let Some(chat) = view.chats.iter().find(|c| c.id == id) else { return };
+    let heading = if chat.project.is_some() { "Rename project" } else { "Rename chat" };
+    let id = id.to_string();
+    name_dialog(heading, chat.title.clone(), "Rename", window, cx, move |this, title| {
+        this.send(UiCmd::RenameChat { id: id.clone(), title })
     });
 }
 
@@ -271,6 +534,68 @@ fn delete_chat(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Con
                 });
                 true
             })
+    });
+}
+
+/// Deleting a folder that holds something asks whether that goes too or is kept, unfiled.
+fn delete_folder(view: &mut HaicoView, id: &str, window: &mut Window, cx: &mut Context<HaicoView>) {
+    let Some(folder) = view.folders.iter().find(|f| f.id == id) else { return };
+    let name = folder.name.clone();
+    let inside: Vec<&ChatMeta> = view.chats.iter().filter(|c| c.folder.as_deref() == Some(id)).collect();
+    let ids: Vec<String> = inside.iter().map(|c| c.id.clone()).collect();
+    let app = cx.entity().downgrade();
+    let id = id.to_string();
+    if inside.is_empty() {
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, id) = (app.clone(), id.clone());
+            alert
+                .title("Delete folder?")
+                .description(format!("The folder “{name}” will be deleted."))
+                .confirm()
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    _ = app.update(cx, |this, _| this.send(UiCmd::DeleteFolder { id: id.clone(), with_contents: false }));
+                    true
+                })
+        });
+        return;
+    }
+    let projects = inside.iter().filter(|c| c.project.is_some()).count();
+    let chats = inside.len() - projects;
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let holds = match (chats, projects) {
+        (c, 0) => count(c, "chat"),
+        (0, p) => count(p, "project"),
+        (c, p) => format!("{} and {}", count(c, "chat"), count(p, "project")),
+    };
+    let (them, keep) = if inside.len() == 1 { ("it", "Keep it") } else { ("them", "Keep them") };
+    let mut text = format!("“{name}” holds {holds}. Keep {them}, out of the folder, or delete {them} too?");
+    if projects > 0 {
+        text.push_str(" Deleting a project never touches its files on disk.");
+    }
+    window.open_dialog(cx, move |dialog, _, _| {
+        let (keep_app, keep_id) = (app.clone(), id.clone());
+        let (all_app, all_id, all_ids) = (app.clone(), id.clone(), ids.clone());
+        dialog.title("Delete folder?").w(px(480.)).child(div().child(text.clone())).footer(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                .child(Button::new("keep").label(keep).on_click(move |_, window, cx| {
+                    _ = keep_app.update(cx, |this, _| this.send(UiCmd::DeleteFolder { id: keep_id.clone(), with_contents: false }));
+                    window.close_dialog(cx);
+                }))
+                .child(Button::new("delete-all").danger().label("Delete all").on_click(move |_, window, cx| {
+                    _ = all_app.update(cx, |this, cx| {
+                        this.send(UiCmd::DeleteFolder { id: all_id.clone(), with_contents: true });
+                        if this.chat.as_ref().is_some_and(|c| all_ids.contains(&c.id)) {
+                            this.new_chat(window, cx);
+                        }
+                    });
+                    window.close_dialog(cx);
+                })),
+        )
     });
 }
 
