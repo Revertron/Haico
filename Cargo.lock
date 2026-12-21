@@ -3314,6 +3314,7 @@ dependencies = [
  "ratex-parser",
  "ratex-render",
  "ratex-types",
+ "raw-window-handle",
  "regex",
  "reqwest 0.13.5",
  "rfd",

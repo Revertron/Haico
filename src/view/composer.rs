@@ -1,6 +1,6 @@
 //! The composer under the transcript, with its option chips, and the status bar under it.
 
-use super::{HaicoView, Mdi, Palette, format_tokens, icon, icon_btn, settings, transcript::COLUMN};
+use super::{HaicoView, Mdi, Palette, format_tokens, icon, icon_btn, settings, transcript::{COLUMN, SIDE}};
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::store::{Mode, Policy, ServerKind, policy};
@@ -48,15 +48,18 @@ const POLICIES: [(Policy, &str); 3] = [(Policy::Allow, "Allow"), (Policy::Ask, "
 /// line is its own element and a whole new file would be thousands of them each frame.
 const DIFF_LINES_SHOWN: usize = 1500;
 
+/// How far the composer reaches past the messages' column on each side.
+const OVERHANG: f32 = 4.;
+
 /// A model list longer than this gets a search field.
 const MODEL_SEARCH_FROM: usize = 8;
 
 pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
-    div().w_full().flex().justify_center().px(px(32.)).pb(px(10.)).flex_none().child(
+    div().w_full().flex().justify_center().px(px(SIDE - OVERHANG)).pb(px(6.)).flex_none().child(
         div()
             .w_full()
-            .max_w(px(COLUMN - 64.))
+            .max_w(px(COLUMN + 2. * OVERHANG))
             .flex()
             .flex_col()
             .when_some(view.approval().cloned(), |d, approval| d.child(approval_panel(view, approval, &p, cx)))
@@ -76,16 +79,16 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                     .when(!view.attachments.is_empty(), |d| d.child(attachments(view, &p, cx)))
                     .child(
                         div()
-                            .px(px(18.))
-                            .pt(px(14.))
-                            .pb(px(6.))
+                            // Only a little: the textarea brings its own padding (10 by 8).
+                            .px(px(2.))
+                            .pt(px(2.))
                             // Captured before the textarea's own paste, which only inserts text.
                             .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Paste, _, cx| {
                                 if this.paste(cx) {
                                     cx.stop_propagation();
                                 }
                             }))
-                            .child(Textarea::new(&view.composer).appearance(false)),
+                            .child(Textarea::new(&view.composer).appearance(false).text_base()),
                     )
                     .child(bar(view, &p, cx)),
             )
@@ -94,7 +97,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
 }
 
 fn attachments(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
-    div().flex().flex_wrap().gap(px(8.)).pt(px(12.)).px(px(14.)).children(view.attachments.iter().map(|a| {
+    div().flex().flex_wrap().gap(px(8.)).pt(px(10.)).px(px(12.)).children(view.attachments.iter().map(|a| {
         let id = a.id;
         let name = a.name.clone();
         div()
@@ -137,7 +140,7 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
     let empty = view.composer.read(cx).value().trim().is_empty() && view.attachments.is_empty();
     let send = div()
         .id("send")
-        .size(px(34.))
+        .size(px(30.))
         .ml(px(4.))
         .rounded(px(5.5))
         .flex()
@@ -162,13 +165,10 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         .flex()
         .items_center()
         .gap(px(4.))
-        .pt(px(6.))
-        .pb(px(8.))
-        .pl(px(10.))
-        .pr(px(8.))
+        .pb(px(6.))
+        .px(px(6.))
         .child(
-            icon_btn("attach", Mdi::Paperclip, 19., &p)
-                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Attach images").build(window, cx))
+            icon_btn("attach", Mdi::Paperclip, 19., "Attach images", &p)
                 .on_click(cx.listener(|this, _, _, _| this.send(UiCmd::PickImages))),
         )
         .child(expert_menu(view, cx))
@@ -662,8 +662,8 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         .flex()
         .items_center()
         .gap(px(14.))
-        .h(px(30.))
-        .pt(px(7.))
+        .h(px(26.))
+        .pt(px(4.))
         .text_size(px(12.5))
         .text_color(p.muted)
         .child(server)

@@ -42,8 +42,11 @@ regex = "1.13"
 similar = "3.2.1"
 
 [target.'cfg(windows)'.dependencies]
-# A job object that kills a project's commands and background jobs when the app exits.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# The window's HWND, for coloring its title bar; the version GPUI uses.
+raw-window-handle = "0.6"
+# A job object that kills a project's commands and background jobs when the app exits, and
+# the title bar's dark mode (Dwm).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.

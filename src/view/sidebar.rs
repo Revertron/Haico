@@ -10,12 +10,23 @@ use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     WindowExt as _,
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 const MS_PER_DAY: u64 = 86_400_000;
+
+/// The room around the sidebar.
+const SIDE: f32 = 6.;
+/// The height of a sidebar row, and the room at its sides.
+const ROW: f32 = 28.;
+const ROW_PAD: f32 = 8.;
+/// The room the chat list leaves for its scrollbar.
+const SCROLLBAR: f32 = 12.;
+/// Where a row's text starts: past its padding, its icon and the gap after that.
+const ROW_TEXT: f32 = ROW_PAD + 16. + 8.;
 
 pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
@@ -25,23 +36,19 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         .h_full()
         .flex()
         .flex_col()
-        .pt(px(10.))
-        .pb(px(10.))
-        .pl(px(12.))
-        .pr(px(10.))
+        .p(px(SIDE))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .h(px(40.))
-                .pl(px(6.))
-                .pr(px(4.))
-                .mb(px(6.))
-                .child(icon(Mdi::Chat, 22.).text_color(p.accent_text))
+                .h(px(32.))
+                .pl(px(ROW_PAD))
+                .mb(px(2.))
+                .child(icon(Mdi::Chat, 20.).text_color(p.accent_text))
                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Haico"))
                 .child(div().flex_1())
-                .child(icon_btn("collapse", Mdi::DockLeft, 18., &p).on_click(cx.listener(|this, _, _, cx| {
+                .child(icon_btn("collapse", Mdi::DockLeft, 18., "Hide sidebar", &p).on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_open = false;
                     cx.notify();
                 }))),
@@ -50,8 +57,6 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
-                .mb(px(14.))
                 .child(
                     nav_item("new-chat", Mdi::SquareEdit, &p)
                         .child(div().flex_1().child("New chat"))
@@ -68,13 +73,14 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .h(px(36.))
-                        .px(px(10.))
+                        .gap(px(8.))
+                        .h(px(ROW))
+                        .px(px(ROW_PAD))
                         .rounded(px(4.5))
                         .hover(move |s| s.bg(p.hover))
-                        .child(icon(Mdi::Magnify, 18.).text_color(p.text_2))
-                        .child(div().flex_1().child(Input::new(&view.search).appearance(false).small())),
+                        .child(icon(Mdi::Magnify, 16.).text_color(p.text_2))
+                        // Without its own padding, so the text lines up with the rows around it.
+                        .child(div().flex_1().child(Input::new(&view.search).appearance(false).small().px_0())),
                 ),
         )
         .child(chat_list(view, &p, cx))
@@ -85,8 +91,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                 .gap(px(4.))
                 .border_t_1()
                 .border_color(p.border)
-                .pt(px(8.))
-                .mt(px(8.))
+                .pt(px(4.))
                 .child(
                     nav_item("open-settings", Mdi::Cog, &p)
                         .flex_1()
@@ -106,13 +111,13 @@ fn nav_item(id: &'static str, name: Mdi, p: &Palette) -> Stateful<Div> {
         .id(id)
         .flex()
         .items_center()
-        .gap(px(10.))
-        .h(px(36.))
-        .px(px(10.))
+        .gap(px(8.))
+        .h(px(ROW))
+        .px(px(ROW_PAD))
         .rounded(px(4.5))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .child(icon(name, 18.).text_color(p.text_2))
+        .child(icon(name, 16.).text_color(p.text_2))
 }
 
 /// A chat or project being dragged onto a folder, or out of one.
@@ -131,8 +136,8 @@ impl Render for DraggedChat {
             .flex()
             .items_center()
             .gap(px(8.))
-            .h(px(32.))
-            .px(px(10.))
+            .h(px(ROW))
+            .px(px(ROW_PAD))
             .max_w(px(240.))
             .rounded(px(4.5))
             .bg(p.panel)
@@ -148,7 +153,14 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
     let p = *p;
     let query = view.filter.trim();
     let matches = |c: &&ChatMeta| query.is_empty() || c.title.to_lowercase().contains(query);
-    let mut list = div().id("chat-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
+    let mut list = div()
+        .id("chat-list")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(&view.sidebar_scroll)
+        .flex()
+        .flex_col()
+        .pr(px(SCROLLBAR));
     let any_match = view.chats.iter().any(|c| matches(&c));
 
     if query.is_empty() {
@@ -157,16 +169,15 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(30.))
-                .pl(px(10.))
+                .h(px(26.))
+                .pl(px(ROW_PAD))
                 .pr(px(2.))
                 .text_size(px(12.5))
                 .text_color(p.muted)
                 .child(div().flex_1().child("Folders"))
                 .child(
-                    icon_btn("new-folder", Mdi::FolderPlus, 16., &p)
-                        .size(px(26.))
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New folder").build(window, cx))
+                    icon_btn("new-folder", Mdi::FolderPlus, 16., "New folder", &p)
+                        .size(px(24.))
                         .on_click(cx.listener(|_, _, window, cx| new_folder(None, window, cx))),
                 ),
         );
@@ -199,7 +210,7 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
                 block = block.child(chat_row(view, chat, true, &p, cx));
             }
             if inside.is_empty() {
-                block = block.child(div().h(px(28.)).pl(px(36.)).text_size(px(12.5)).text_color(p.faint).child("Empty"));
+                block = block.child(div().h(px(24.)).pl(px(ROW_TEXT)).text_size(px(12.5)).text_color(p.faint).child("Empty"));
             }
         }
         list = list.child(block);
@@ -214,7 +225,6 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
         .flex_grow(1.)
         .flex_shrink_0()
         .min_h(px(48.))
-        .mt(px(4.))
         .rounded(px(4.5))
         .drag_over::<DraggedChat>(move |s, d, _, _| if d.folder.is_some() { s.bg(p.active) } else { s })
         .on_drop(cx.listener(|this, d: &DraggedChat, _, _| {
@@ -222,7 +232,7 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
         }));
     if !any_match {
         let text = if query.is_empty() { "No chats yet." } else { "No chats match." };
-        unfiled = unfiled.child(div().p(px(10.)).text_size(px(13.)).text_color(p.muted).child(text));
+        unfiled = unfiled.child(div().p(px(ROW_PAD)).text_size(px(13.)).text_color(p.muted).child(text));
     }
     let today = start_of_today();
     let mut group = "";
@@ -231,17 +241,34 @@ fn chat_list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
         if label != group {
             group = label;
             unfiled = unfiled.child(
-                div().text_size(px(12.5)).text_color(p.muted).pt(px(12.)).px(px(10.)).pb(px(4.)).child(label),
+                div().text_size(px(12.5)).text_color(p.muted).pt(px(8.)).px(px(ROW_PAD)).pb(px(2.)).child(label),
             );
         }
         unfiled = unfiled.child(chat_row(view, chat, false, &p, cx));
     }
-    list.child(unfiled)
+    // Rows go right up to what is above and below the list, a line marking the edge while some
+    // are scrolled past it.
+    let scrolled = view.sidebar_scroll.offset().y < px(0.);
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        // Into the sidebar's own margin, so the scrollbar runs along its edge.
+        .mr(px(-SIDE))
+        .child(list.child(unfiled))
+        .when(scrolled, |d| d.child(div().absolute().top_0().left_0().right(px(SIDE)).h(px(1.)).bg(p.border)))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(Scrollbar::vertical(&view.sidebar_scroll).id("chat-list-scrollbar").mode(ScrollbarMode::Always)),
+        )
 }
 
 fn folder_row(folder: &Folder, open: bool, busy: bool, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     let row = SharedString::from(format!("folder-row-{}", folder.id));
+    let (view, menu_id) = (cx.entity().downgrade(), folder.id.clone());
     let id = folder.id.clone();
     div()
         .id(SharedString::from(format!("folder-{}", folder.id)))
@@ -249,8 +276,8 @@ fn folder_row(folder: &Folder, open: bool, busy: bool, p: &Palette, cx: &mut Con
         .flex()
         .flex_none()
         .items_center()
-        .h(px(34.))
-        .pl(px(10.))
+        .h(px(ROW))
+        .pl(px(ROW_PAD))
         .pr(px(4.))
         .rounded(px(4.5))
         .cursor_pointer()
@@ -277,16 +304,16 @@ fn folder_row(folder: &Folder, open: bool, busy: bool, p: &Palette, cx: &mut Con
                 .flex_none()
                 .opacity(0.)
                 .group_hover(row, |s| s.opacity(1.))
-                .child(folder_new_menu(folder.id.clone(), cx))
-                .child(folder_menu(folder.id.clone(), cx)),
+                .child(folder_new_menu(folder.id.clone(), cx)),
         )
+        .context_menu(move |menu, _, cx| folder_actions(menu, &view, &menu_id, cx))
 }
 
 fn chat_row(view: &HaicoView, chat: &ChatMeta, filed: bool, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     let active = view.chat.as_ref().is_some_and(|c| c.id == chat.id);
     let id = chat.id.clone();
-    let row = SharedString::from(format!("chat-row-{}", chat.id));
+    let (menu_view, menu_id) = (cx.entity().downgrade(), chat.id.clone());
     let look = if chat.project.is_some() { Mdi::CodeBlockBraces } else { Mdi::Message };
     let dir = chat.project.as_ref().map(|d| d.display().to_string());
     let dragged = DraggedChat {
@@ -300,96 +327,106 @@ fn chat_row(view: &HaicoView, chat: &ChatMeta, filed: bool, p: &Palette, cx: &mu
         .when_some(dir, |d, dir| {
             d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(dir.clone()).build(window, cx))
         })
-        .group(row.clone())
         .relative()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(34.))
+        .h(px(ROW))
         // Filed ones sit under their folder's name.
-        .pl(px(if filed { 34. } else { 10. }))
-        .pr(px(4.))
+        .pl(px(if filed { ROW_TEXT } else { ROW_PAD }))
+        .pr(px(ROW_PAD))
         .rounded(px(4.5))
         .cursor_pointer()
         .text_color(p.text_2)
         .hover(move |s| s.bg(p.hover).text_color(p.text))
-        .when(active, |d| d.bg(p.active).text_color(p.text).font_weight(FontWeight::MEDIUM))
+        .when(active, |d| d.bg(p.active).text_color(p.text))
         .on_click(cx.listener(move |this, _, _, _| this.open_chat(id.clone())))
         .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
         .child(icon(look, 16.).flex_none().mr(px(8.)))
-        .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
+        // Bold on the title only: the context menu is the row's child and would inherit it.
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(chat.title.clone()),
+        )
         .when(chat.busy, |d| {
             // A chat waiting for an answer about a tool call says so wherever it is.
             let asking = view.approvals.contains_key(&chat.id);
-            let dot = div().flex_none().size(px(8.)).mr(px(8.)).rounded_full().bg(if asking { p.warn } else { p.accent_text });
+            let dot = div().flex_none().size(px(8.)).ml(px(8.)).rounded_full().bg(if asking { p.warn } else { p.accent_text });
             d.child(pulse(dot, SharedString::from(format!("busy-{}", chat.id)), 0.))
         })
-        .child(
-            div()
-                .flex_none()
-                .opacity(0.)
-                .group_hover(row, |s| s.opacity(1.))
-                .child(chat_menu(format!("chat-more-{}", chat.id), chat.id.clone(), cx)),
-        )
+        .context_menu(move |menu, window, cx| chat_actions(menu, &menu_view, &menu_id, window, cx))
 }
 
-/// The "…" button with a chat's actions: rename, move to a folder, export, delete.
+/// The "…" button in the chat's header, with the menu its sidebar row opens on a right click.
 pub fn chat_menu(id: String, chat_id: String, cx: &mut Context<HaicoView>) -> impl IntoElement + use<> {
     let view = cx.entity().downgrade();
-    let danger = super::palette(cx).danger;
     Button::new(SharedString::from(id))
         .ghost()
         .xsmall()
         .icon(Icon::new(Mdi::Dots))
         .tooltip("More")
-        .dropdown_menu(move |menu, window, cx| {
-            // Read when the menu opens, so it lists the folders as they are now.
-            let (folders, current) = match view.upgrade() {
-                Some(v) => {
-                    let v = v.read(cx);
-                    (v.folders.clone(), v.chats.iter().find(|c| c.id == chat_id).and_then(|c| c.folder.clone()))
-                }
-                None => (Vec::new(), None),
-            };
-            let (v1, v2, v3, v4) = (view.clone(), view.clone(), view.clone(), view.clone());
-            let (c1, c2, c3, c4) = (chat_id.clone(), chat_id.clone(), chat_id.clone(), chat_id.clone());
-            menu.item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
-                _ = v1.update(cx, |this, cx| rename_chat(this, &c1, window, cx));
-            }))
-            .submenu_with_icon(Some(Icon::new(Mdi::Folder)), "Move to folder", window, cx, move |mut sub, _, _| {
-                let pick = |folder: Option<String>| {
-                    let (view, id) = (v4.clone(), c4.clone());
-                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                        _ = view.update(cx, |this, _| this.send(UiCmd::MoveChat { id: id.clone(), folder: folder.clone() }));
-                    }
-                };
-                sub = sub.item(PopupMenuItem::new("No folder").checked(current.is_none()).on_click(pick(None)));
-                if !folders.is_empty() {
-                    sub = sub.separator();
-                }
-                for folder in &folders {
-                    let checked = current.as_deref() == Some(folder.id.as_str());
-                    sub = sub.item(PopupMenuItem::new(folder.name.clone()).checked(checked).on_click(pick(Some(folder.id.clone()))));
-                }
-                let (view, id) = (v4.clone(), c4.clone());
-                sub.separator().item(PopupMenuItem::new("New folder…").icon(Icon::new(Mdi::FolderPlus)).on_click(
-                    move |_, window, cx| {
-                        _ = view.update(cx, |_, cx| new_folder(Some(id.clone()), window, cx));
-                    },
-                ))
-            })
-            .item(PopupMenuItem::new("Export as Markdown").icon(Icon::new(Mdi::Export)).on_click(move |_, _, cx| {
-                _ = v2.update(cx, |this, _| this.send(UiCmd::ExportChat { id: c2.clone() }));
-            }))
-            .separator()
-            .item(
-                PopupMenuItem::element(|_, cx| div().text_color(super::palette(cx).danger).child("Delete"))
-                    .icon(Icon::new(Mdi::Trash).text_color(danger))
-                    .on_click(move |_, window, cx| {
-                        _ = v3.update(cx, |this, cx| delete_chat(this, &c3, window, cx));
-                    }),
-            )
-        })
+        .dropdown_menu(move |menu, window, cx| chat_actions(menu, &view, &chat_id, window, cx))
+}
+
+/// A chat's actions: rename, move to a folder, export, delete.
+fn chat_actions(
+    menu: PopupMenu,
+    view: &WeakEntity<HaicoView>,
+    chat_id: &str,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let danger = super::palette(cx).danger;
+    // Read when the menu opens, so it lists the folders as they are now.
+    let (folders, current) = match view.upgrade() {
+        Some(v) => {
+            let v = v.read(cx);
+            (v.folders.clone(), v.chats.iter().find(|c| c.id == chat_id).and_then(|c| c.folder.clone()))
+        }
+        None => (Vec::new(), None),
+    };
+    let (v1, v2, v3, v4) = (view.clone(), view.clone(), view.clone(), view.clone());
+    let (c1, c2, c3, c4) = (chat_id.to_string(), chat_id.to_string(), chat_id.to_string(), chat_id.to_string());
+    menu.item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
+        _ = v1.update(cx, |this, cx| rename_chat(this, &c1, window, cx));
+    }))
+    .submenu_with_icon(Some(Icon::new(Mdi::Folder)), "Move to folder", window, cx, move |mut sub, _, _| {
+        let pick = |folder: Option<String>| {
+            let (view, id) = (v4.clone(), c4.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                _ = view.update(cx, |this, _| this.send(UiCmd::MoveChat { id: id.clone(), folder: folder.clone() }));
+            }
+        };
+        sub = sub.item(PopupMenuItem::new("No folder").checked(current.is_none()).on_click(pick(None)));
+        if !folders.is_empty() {
+            sub = sub.separator();
+        }
+        for folder in &folders {
+            let checked = current.as_deref() == Some(folder.id.as_str());
+            sub = sub.item(PopupMenuItem::new(folder.name.clone()).checked(checked).on_click(pick(Some(folder.id.clone()))));
+        }
+        let (view, id) = (v4.clone(), c4.clone());
+        sub.separator().item(PopupMenuItem::new("New folder…").icon(Icon::new(Mdi::FolderPlus)).on_click(
+            move |_, window, cx| {
+                _ = view.update(cx, |_, cx| new_folder(Some(id.clone()), window, cx));
+            },
+        ))
+    })
+    .item(PopupMenuItem::new("Export as Markdown").icon(Icon::new(Mdi::Export)).on_click(move |_, _, cx| {
+        _ = v2.update(cx, |this, _| this.send(UiCmd::ExportChat { id: c2.clone() }));
+    }))
+    .separator()
+    .item(
+        PopupMenuItem::element(|_, cx| div().text_color(super::palette(cx).danger).child("Delete"))
+            .icon(Icon::new(Mdi::Trash).text_color(danger))
+            .on_click(move |_, window, cx| {
+                _ = v3.update(cx, |this, cx| delete_chat(this, &c3, window, cx));
+            }),
+    )
 }
 
 /// A folder's "+" button: a new chat or project filed in it.
@@ -400,48 +437,44 @@ fn folder_new_menu(folder: String, cx: &mut Context<HaicoView>) -> impl IntoElem
         .xsmall()
         .icon(Icon::new(Mdi::Plus))
         .tooltip("New in this folder")
-        .dropdown_menu(move |menu, _, _| {
-            let (v1, v2) = (view.clone(), view.clone());
-            let (f1, f2) = (folder.clone(), folder.clone());
-            menu.item(PopupMenuItem::new("New chat here").icon(Icon::new(Mdi::SquareEdit)).on_click(move |_, window, cx| {
-                _ = v1.update(cx, |this, cx| this.new_chat_in(f1.clone(), window, cx));
-            }))
-            .item(PopupMenuItem::new("New project here").icon(Icon::new(Mdi::CodeBlockBraces)).on_click(move |_, _, cx| {
-                _ = v2.update(cx, |this, _| this.new_project(Some(f2.clone())));
-            }))
-        })
+        .dropdown_menu(move |menu, _, _| new_in_folder(menu, &view, &folder))
 }
 
-/// A folder's "…" button: rename, delete.
-fn folder_menu(folder: String, cx: &mut Context<HaicoView>) -> impl IntoElement + use<> {
-    let view = cx.entity().downgrade();
+fn new_in_folder(menu: PopupMenu, view: &WeakEntity<HaicoView>, folder: &str) -> PopupMenu {
+    let (v1, v2) = (view.clone(), view.clone());
+    let (f1, f2) = (folder.to_string(), folder.to_string());
+    menu.item(PopupMenuItem::new("New chat here").icon(Icon::new(Mdi::SquareEdit)).on_click(move |_, window, cx| {
+        _ = v1.update(cx, |this, cx| this.new_chat_in(f1.clone(), window, cx));
+    }))
+    .item(PopupMenuItem::new("New project here").icon(Icon::new(Mdi::CodeBlockBraces)).on_click(move |_, _, cx| {
+        _ = v2.update(cx, |this, _| this.new_project(Some(f2.clone())));
+    }))
+}
+
+/// What a right click on a folder offers: a new chat or project in it, rename, delete.
+fn folder_actions(menu: PopupMenu, view: &WeakEntity<HaicoView>, folder: &str, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let danger = super::palette(cx).danger;
-    Button::new(SharedString::from(format!("folder-more-{folder}")))
-        .ghost()
-        .xsmall()
-        .icon(Icon::new(Mdi::Dots))
-        .tooltip("More")
-        .dropdown_menu(move |menu, _, _| {
-            let (v1, v2) = (view.clone(), view.clone());
-            let (f1, f2) = (folder.clone(), folder.clone());
-            menu.item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
-                _ = v1.update(cx, |this, cx| {
-                    let Some(name) = this.folders.iter().find(|f| f.id == f1).map(|f| f.name.clone()) else { return };
-                    let id = f1.clone();
-                    name_dialog("Rename folder", name, "Rename", window, cx, move |this, name| {
-                        this.send(UiCmd::RenameFolder { id: id.clone(), name })
-                    });
+    let (v1, v2) = (view.clone(), view.clone());
+    let (f1, f2) = (folder.to_string(), folder.to_string());
+    new_in_folder(menu, view, folder)
+        .separator()
+        .item(PopupMenuItem::new("Rename").icon(Icon::new(Mdi::Pencil)).on_click(move |_, window, cx| {
+            _ = v1.update(cx, |this, cx| {
+                let Some(name) = this.folders.iter().find(|f| f.id == f1).map(|f| f.name.clone()) else { return };
+                let id = f1.clone();
+                name_dialog("Rename folder", name, "Rename", window, cx, move |this, name| {
+                    this.send(UiCmd::RenameFolder { id: id.clone(), name })
                 });
-            }))
-            .separator()
-            .item(
-                PopupMenuItem::element(|_, cx| div().text_color(super::palette(cx).danger).child("Delete"))
-                    .icon(Icon::new(Mdi::Trash).text_color(danger))
-                    .on_click(move |_, window, cx| {
-                        _ = v2.update(cx, |this, cx| delete_folder(this, &f2, window, cx));
-                    }),
-            )
-        })
+            });
+        }))
+        .separator()
+        .item(
+            PopupMenuItem::element(|_, cx| div().text_color(super::palette(cx).danger).child("Delete"))
+                .icon(Icon::new(Mdi::Trash).text_color(danger))
+                .on_click(move |_, window, cx| {
+                    _ = v2.update(cx, |this, cx| delete_folder(this, &f2, window, cx));
+                }),
+        )
 }
 
 /// Asks for a new folder's name; `with_chat` is filed in it once made.
@@ -606,6 +639,7 @@ fn theme_button(view: &HaicoView, _: &Palette, cx: &mut Context<HaicoView>) -> i
     let app = cx.entity().downgrade();
     Button::new("theme")
         .ghost()
+        .small()
         .icon(Icon::new(Mdi::ThemeLightDark))
         .tooltip("Theme")
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {

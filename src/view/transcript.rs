@@ -19,9 +19,9 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-/// The transcript's column, as wide as the composer's.
-pub const COLUMN: f32 = 864.;
-const SIDE: f32 = 36.;
+/// The widest the messages' column gets, and the room kept at its sides.
+pub const COLUMN: f32 = 792.;
+pub const SIDE: f32 = 24.;
 
 /// What every row needs to draw itself.
 struct Rows {
@@ -125,8 +125,16 @@ fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
     // A reply that used tools spans several messages; they read as one.
     let after_step = ix > 0 && m.role == Role::Assistant && rows.messages.get(ix - 1).is_some_and(|m| is_step(m));
     let (mut top, bottom) = match m.role {
-        Role::User => (18., 4.),
-        Role::Assistant => (if after_step { 0. } else { 18. }, if is_step(m) { 0. } else { 26. }),
+        Role::User => (18., 0.),
+        Role::Assistant => (
+            match ix.checked_sub(1).and_then(|i| rows.messages.get(i)) {
+                _ if after_step => 0.,
+                // The question's row of buttons, there even while hidden, is room enough.
+                Some(prev) if prev.role == Role::User => 4.,
+                _ => 18.,
+            },
+            if is_step(m) { 0. } else { 26. },
+        ),
     };
     if ix == 0 {
         top += 8.;
@@ -142,7 +150,7 @@ fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
         .px(px(SIDE))
         .pt(px(top))
         .pb(px(bottom))
-        .child(div().w_full().max_w(px(COLUMN - 2. * SIDE)).child(body))
+        .child(div().w_full().max_w(px(COLUMN)).child(body))
         .into_any_element()
 }
 
@@ -180,7 +188,7 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
     actions = actions.child(copy_btn(format!("copy-{ix}"), m.text.clone(), &p));
     if rows.last_user == Some(ix) && !rows.busy {
         let (view, text) = (rows.view.clone(), m.text.clone());
-        actions = actions.child(icon_btn(SharedString::from(format!("edit-{ix}")), Mdi::Pencil, 16., &p).on_click(
+        actions = actions.child(icon_btn(SharedString::from(format!("edit-{ix}")), Mdi::Pencil, 16., "Edit", &p).on_click(
             move |_, window, cx| {
                 _ = view.update(cx, |this, cx| this.start_edit(ix, &text, window, cx));
             },
@@ -204,16 +212,16 @@ fn edit_box(rows: &Rows) -> impl IntoElement {
         .border_1()
         .border_color(p.border_strong)
         .rounded(px(7.))
-        .px(px(12.))
-        .py(px(10.))
         .bg(p.panel)
-        .child(Textarea::new(&rows.edit_input).appearance(false))
+        // The textarea brings its own padding.
+        .child(Textarea::new(&rows.edit_input).appearance(false).text_base())
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap(px(6.))
-                .mt(px(6.))
+                .px(px(8.))
+                .pb(px(8.))
                 .child(Button::new("edit-cancel").small().label("Cancel").on_click(move |_, _, cx| {
                     _ = cancel_view.update(cx, |this, cx| this.cancel_edit(cx));
                 }))
@@ -306,7 +314,7 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
     // A message that called tools is a step of the reply; the actions go under its end.
     if !m.streaming && (m.tools.is_empty() || m.stopped || m.error.is_some()) {
         let last = ix + 1 == rows.messages.len();
-        let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(8.));
+        let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(12.));
         actions = actions.child(copy_btn(format!("copy-{ix}"), m.text.clone(), &p));
         if last && !rows.busy {
             actions = actions.child(regenerate_btn(rows, ix));
@@ -351,9 +359,14 @@ fn caret(open: bool) -> Icon {
     icon(if open { Mdi::ChevronDown } else { Mdi::ChevronRight }, 15.).flex_none()
 }
 
+/// The room above a message's tool chips: more under text, which they would stick to otherwise.
+fn chips_top(m: &MessageView) -> f32 {
+    if m.text.trim().is_empty() && m.error.is_none() { 2. } else { 10. }
+}
+
 fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement {
     let p = rows.p;
-    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(2.)).mb(px(if m.stopped { 10. } else { 4. }));
+    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(chips_top(m))).mb(px(if m.stopped { 10. } else { 4. }));
     for (i, call) in m.tools.iter().enumerate() {
         let (look, doing, done) = tool_look(&call.name);
         let tool_key = format!("{key}:tool{i}");
@@ -472,7 +485,7 @@ fn tool_look(name: &str) -> (Mdi, &str, &str) {
 /// about once known and how much of it has come, so a long one (a whole file) visibly moves.
 fn drafting(rows: &Rows, ix: usize, m: &MessageView) -> impl IntoElement {
     let p = rows.p;
-    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(2.)).mb(px(4.));
+    let mut list = div().flex().flex_col().gap(px(2.)).mt(px(chips_top(m))).mb(px(4.));
     for (i, draft) in m.drafting.iter().enumerate() {
         let look = if draft.name.is_empty() { Mdi::Creation } else { tool_look(&draft.name).0 };
         let verb = div().flex_none().text_color(p.text_2).child("Generating tool call…");
@@ -508,19 +521,19 @@ fn typing(p: &Palette) -> impl IntoElement {
 }
 
 fn copy_btn(id: String, text: String, p: &Palette) -> Stateful<Div> {
-    icon_btn(SharedString::from(id), Mdi::Copy, 16., p).on_click(move |_, window, cx| HaicoView::copy(&text, window, cx))
+    icon_btn(SharedString::from(id), Mdi::Copy, 16., "Copy", p).on_click(move |_, window, cx| HaicoView::copy(&text, window, cx))
 }
 
 fn regenerate_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
     let view = rows.view.clone();
-    icon_btn(SharedString::from(format!("regen-{ix}")), Mdi::Refresh, 16., &rows.p).on_click(move |_, _, cx| {
+    icon_btn(SharedString::from(format!("regen-{ix}")), Mdi::Refresh, 16., "Regenerate", &rows.p).on_click(move |_, _, cx| {
         _ = view.update(cx, |this, _| this.regenerate());
     })
 }
 
 fn delete_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
     let view = rows.view.clone();
-    icon_btn(SharedString::from(format!("delete-{ix}")), Mdi::Trash, 16., &rows.p).on_click(move |_, _, cx| {
+    icon_btn(SharedString::from(format!("delete-{ix}")), Mdi::Trash, 16., "Delete", &rows.p).on_click(move |_, _, cx| {
         _ = view.update(cx, |this, _| this.delete_message(ix));
     })
 }
@@ -535,7 +548,7 @@ fn markdown(id: String, text: &str) -> TextView {
         .image_source(|_| ImageSource::Resource(Resource::Embedded(SharedString::default())))
         .code_block_actions(|block, _, _| {
             let code = block.code();
-            Button::new("code-copy").ghost().xsmall().icon(Icon::new(Mdi::Copy)).on_click(
+            Button::new("code-copy").ghost().xsmall().icon(Icon::new(Mdi::Copy)).tooltip("Copy code").on_click(
                 move |_, window, cx| HaicoView::copy(&code, window, cx),
             )
         })

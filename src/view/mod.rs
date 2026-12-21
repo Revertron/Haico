@@ -32,6 +32,9 @@ actions!(haico, [NewChat, NewProject, OpenSettings, StopReply]);
 const WINDOW_SIZE: (f32, f32) = (1180., 780.);
 const WINDOW_MIN: (f32, f32) = (640., 420.);
 
+/// The height of the line under the chat's title, which fades downward like a shadow.
+const HEADER_LINE: f32 = 4.;
+
 /// The room under the last message, when no question is pinned or the answer has outgrown it.
 const SPACER_MIN: Pixels = px(24.);
 /// Rows laid out past the visible ones, so a scroll shows measured rows.
@@ -148,6 +151,7 @@ pub struct HaicoView {
     /// collapsed.
     pub open: HashSet<String>,
     pub sidebar_open: bool,
+    pub sidebar_scroll: ScrollHandle,
     /// The user message being edited in place.
     pub editing: Option<usize>,
     pub focus: FocusHandle,
@@ -248,6 +252,10 @@ impl HaicoView {
                 if this.config.theme == "system" {
                     palette::apply("system", window, cx);
                 }
+                // GPUI sets the title bar to Windows' new theme right after this returns, so
+                // Haico's own is put back once that is done.
+                cx.spawn_in(window, async move |_, cx| cx.update(|window, cx| palette::title_bar(window, cx)))
+                    .detach_and_log_err(cx);
             }),
         ];
 
@@ -286,6 +294,7 @@ impl HaicoView {
             filter: String::new(),
             open: HashSet::new(),
             sidebar_open: true,
+            sidebar_scroll: ScrollHandle::new(),
             editing: None,
             focus: cx.focus_handle(),
             composer,
@@ -842,24 +851,20 @@ impl Render for HaicoView {
                 v_flex_root()
                     .flex_1()
                     .min_w_0()
-                    .m(px(8.))
-                    .when(self.sidebar_open, |d| d.ml_0())
+                    .h_full()
                     .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded(px(7.))
+                    .when(self.sidebar_open, |d| d.border_l_1().border_color(p.border))
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(px(52.))
+                            .h(px(40.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .pl(px(18.))
-                            .pr(px(14.))
+                            .px(px(12.))
                             .when(!self.sidebar_open, |d| {
-                                d.child(icon_btn("expand", Mdi::DockLeft, 18., &p).on_click(cx.listener(
+                                d.child(icon_btn("expand", Mdi::DockLeft, 18., "Show sidebar", &p).on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.sidebar_open = true;
                                         cx.notify();
@@ -875,7 +880,21 @@ impl Render for HaicoView {
                                 d.child(sidebar::chat_menu("chat-menu".into(), id, cx))
                             }),
                     )
-                    .child(transcript::render(self, &p, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(transcript::render(self, &p, cx))
+                            // The line under the header, over the messages that scroll under it.
+                            .child(div().absolute().top_0().left_0().right_0().h(px(HEADER_LINE)).bg(linear_gradient(
+                                180.,
+                                linear_color_stop(p.header_line, 0.),
+                                linear_color_stop(p.header_line.opacity(0.1), 1.),
+                            ))),
+                    )
                     .child(composer::render(self, &p, cx)),
             )
     }
@@ -894,8 +913,8 @@ pub fn icon(name: impl IconNamed, size: f32) -> Icon {
     Icon::new(name).size(px(size))
 }
 
-/// A square, borderless button showing one icon.
-pub fn icon_btn(id: impl Into<ElementId>, name: Mdi, size: f32, p: &Palette) -> Stateful<Div> {
+/// A square, borderless button showing one icon; `tip` says what it does.
+pub fn icon_btn(id: impl Into<ElementId>, name: Mdi, size: f32, tip: &'static str, p: &Palette) -> Stateful<Div> {
     let hover = (p.hover, p.text);
     div()
         .id(id)
@@ -908,6 +927,7 @@ pub fn icon_btn(id: impl Into<ElementId>, name: Mdi, size: f32, p: &Palette) -> 
         .text_color(p.muted)
         .cursor_pointer()
         .hover(move |s| s.bg(hover.0).text_color(hover.1))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
         .child(icon(name, size))
 }
 

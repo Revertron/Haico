@@ -30,6 +30,8 @@ pub struct Palette {
     pub plus: Hsla,
     pub warn: Hsla,
     pub shadow: Hsla,
+    /// The line under the chat's title at its strongest, darker than the panel in both themes.
+    pub header_line: Hsla,
 }
 
 fn light() -> Palette {
@@ -55,32 +57,34 @@ fn light() -> Palette {
         plus: rgb(0x2e9d5b).into(),
         warn: rgb(0xd69a1e).into(),
         shadow: rgba(0x141e1914).into(),
+        header_line: rgb(0xd6d9d7).into(),
     }
 }
 
 fn dark() -> Palette {
     Palette {
-        app: rgb(0x161817).into(),
-        bg: rgb(0x1d201f).into(),
-        panel: rgb(0x232625).into(),
+        app: rgb(0x1f2221).into(),
+        bg: rgb(0x272b29).into(),
+        panel: rgb(0x2f3331).into(),
         text: rgb(0xe6e9e7).into(),
         text_2: rgb(0xbcc2bf).into(),
-        muted: rgb(0x8a918d).into(),
-        faint: rgb(0x5c625f).into(),
-        border: rgb(0x2d312f).into(),
-        border_strong: rgb(0x3a3f3c).into(),
-        hover: rgb(0x282c2a).into(),
-        active: rgb(0x2f3431).into(),
-        soft: rgb(0x222624).into(),
-        bubble: rgb(0x2a2e2c).into(),
+        muted: rgb(0x979e9a).into(),
+        faint: rgb(0x707773).into(),
+        border: rgb(0x393e3b).into(),
+        border_strong: rgb(0x4a504d).into(),
+        hover: rgb(0x353a38).into(),
+        active: rgb(0x3f4542).into(),
+        soft: rgb(0x2c302e).into(),
+        bubble: rgb(0x373c39).into(),
         accent: rgb(0x2f8a57).into(),
         accent_hover: rgb(0x38a066).into(),
         accent_text: rgb(0x5cc68a).into(),
-        accent_soft: rgb(0x1f3a2b).into(),
+        accent_soft: rgb(0x264735).into(),
         danger: rgb(0xef6b62).into(),
         plus: rgb(0x5cc68a).into(),
         warn: rgb(0xd69a1e).into(),
         shadow: rgba(0x00000040).into(),
+        header_line: rgb(0x181b1a).into(),
     }
 }
 
@@ -110,4 +114,29 @@ pub fn apply(setting: &str, window: &mut Window, cx: &mut App) {
         },
     };
     Theme::change(mode, Some(window), cx);
+    title_bar(window, cx);
 }
+
+/// Makes the window's title bar dark or light with the theme. GPUI only has it follow Windows,
+/// so a light Haico on a dark Windows had a black title bar.
+#[cfg(windows)]
+pub fn title_bar(window: &Window, cx: &App) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let dark = i32::from(Theme::global(cx).is_dark());
+    // Windows builds without the attribute refuse it, and keep the title bar they had.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn title_bar(_: &Window, _: &App) {}

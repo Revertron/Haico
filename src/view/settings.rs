@@ -82,7 +82,7 @@ impl Settings {
             server_token: cx.new(|cx| InputState::new(window, cx).placeholder("None").masked(true)),
             expert_name: input("", window, cx),
             expert_prompt: cx.new(|cx| {
-                TextareaState::new(window, cx).placeholder("You are a helpful assistant.").auto_grow(6, 12)
+                TextareaState::new(window, cx).placeholder("You are a helpful assistant.").auto_grow(6, 10)
             }),
             temperature: input("Server default", window, cx),
             top_p: input("Server default", window, cx),
@@ -205,7 +205,8 @@ pub fn open(settings: Entity<Settings>, window: &mut Window, cx: &mut App) {
         let save = settings.clone();
         dialog
             .title("Settings")
-            .w(px(820.))
+            .w(px(760.))
+            .p(px(12.))
             .child(settings.clone())
             .footer(
                 h_flex()
@@ -225,13 +226,12 @@ impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let tabs = div()
-            .w(px(170.))
+            .w(px(136.))
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .py(px(12.))
-            .px(px(10.))
+            .py(px(8.))
+            .pr(px(8.))
             .border_r_1()
             .border_color(p.border)
             .children(TABS.iter().map(|&(tab, label, look)| {
@@ -250,7 +250,7 @@ impl Render for Settings {
         };
         div()
             .flex()
-            .h(px(500.))
+            .h(px(470.))
             .border_t_1()
             .border_color(p.border)
             .child(tabs)
@@ -367,7 +367,7 @@ impl Settings {
                 )
                 .child(note("Empty fields leave the setting to the server, so its own per-model settings apply.", p))
                 .when(removable, |d| {
-                    d.child(div().flex().justify_end().mt(px(10.)).child(
+                    d.child(div().flex().justify_end().mt(px(4.)).child(
                         Button::new("remove-expert").small().label("Remove expert").on_click(cx.listener(
                             |this, _, window, cx| {
                                 if this.expert < this.draft.experts.len() {
@@ -454,16 +454,17 @@ impl Settings {
     }
 }
 
+/// A tab's fields. The room on the right is for a focused field's ring, which the pane clips.
 fn form() -> Div {
-    div().flex_1().min_w_0().flex().flex_col().px(px(22.)).py(px(16.))
+    div().flex_1().min_w_0().flex().flex_col().pl(px(14.)).pr(px(4.)).py(px(8.))
 }
 
 fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .mb(px(14.))
+        .gap(px(4.))
+        .mb(px(10.))
         .child(div().text_size(px(12.5)).text_color(p.text_2).font_weight(FontWeight::MEDIUM).child(label.to_string()))
         .child(input)
         .when_some(hint, |d, hint| d.child(div().text_size(px(12.)).text_color(p.muted).child(hint.to_string())))
@@ -481,15 +482,15 @@ fn nav(id: String, look: Option<(Mdi, Hsla)>, label: String, active: bool, p: &P
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(10.))
-        .h(px(34.))
-        .px(px(10.))
+        .gap(px(8.))
+        .h(px(28.))
+        .px(px(8.))
         .rounded(px(4.5))
         .text_size(px(14.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .when(active, |d| d.bg(p.active).font_weight(FontWeight::MEDIUM))
-        .when_some(look, |d, (look, color)| d.child(icon(look, 18.).text_color(color)))
+        .when_some(look, |d, (look, color)| d.child(icon(look, 16.).text_color(color)))
         .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
@@ -506,13 +507,11 @@ fn list_col(
     let accent = p.accent_text;
     div()
         .id("list-col")
-        .w(px(190.))
+        .w(px(176.))
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(2.))
-        .py(px(12.))
-        .px(px(10.))
+        .p(px(8.))
         .border_r_1()
         .border_color(p.border)
         .overflow_y_scroll()
@@ -549,8 +548,8 @@ fn segmented(
     let p = *p;
     div()
         .flex()
-        .gap(px(3.))
-        .p(px(3.))
+        .gap(px(2.))
+        .p(px(2.))
         .bg(p.soft)
         .border_1()
         .border_color(p.border)
@@ -560,7 +559,7 @@ fn segmented(
             div()
                 .id(SharedString::from(format!("{id}-{v}")))
                 .flex_1()
-                .h(px(30.))
+                .h(px(26.))
                 .flex()
                 .items_center()
                 .justify_center()
