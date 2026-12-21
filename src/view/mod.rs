@@ -780,6 +780,33 @@ impl HaicoView {
         // Other files are refused by the controller, which says why.
         let _ = self.core.send(Input::Attach(if images.is_empty() { paths.paths().to_vec() } else { images }));
     }
+
+    /// Ctrl+V in the composer: attaches a pasted image, or files copied in Explorer.
+    /// Returns false to let the text paste go on.
+    pub fn paste(&mut self, cx: &mut App) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        // Text wins when both are there: Excel and Word put a picture of the copied cells or
+        // text beside it, and that picture is not what the user meant to paste.
+        if item.entries().iter().any(|e| matches!(e, ClipboardEntry::String(s) if !s.text().trim().is_empty())) {
+            return false;
+        }
+        for entry in item.entries() {
+            match entry {
+                // A model can't see an SVG; its markup, if any came along, pastes as text.
+                ClipboardEntry::Image(image) if image.format != ImageFormat::Svg => {
+                    let ext = image.format.extension().to_string();
+                    let _ = self.core.send(Input::Paste { ext, bytes: image.bytes.clone() });
+                    return true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.drop_files(paths);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 impl Render for HaicoView {

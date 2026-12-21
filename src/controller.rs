@@ -175,6 +175,8 @@ pub enum Input {
     Title { chat_id: String, title: String },
     Models { server: String, result: Result<Vec<ModelInfo>, String> },
     Attach(Vec<PathBuf>),
+    /// An image pasted from the clipboard, as bytes in the format its extension names.
+    Paste { ext: String, bytes: Vec<u8> },
     /// A directory to make a project of, and the sidebar folder to file it in.
     NewProject { dir: PathBuf, options: ChatOptions, folder: Option<String> },
     /// A call that waits for the user, and where their answer goes.
@@ -297,6 +299,7 @@ impl Controller {
         match input {
             Input::Ui(cmd) => self.handle_ui(cmd),
             Input::Attach(paths) => self.attach(paths),
+            Input::Paste { ext, bytes } => self.paste(ext, bytes),
             Input::NewProject { dir, options, folder } => self.new_project(dir, options, folder),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
@@ -682,7 +685,6 @@ impl Controller {
     }
 
     fn attach(&mut self, paths: Vec<PathBuf>) {
-        let limit = self.config.max_image_mb.saturating_mul(1024 * 1024);
         for path in paths {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -691,19 +693,44 @@ impl Controller {
                 continue;
             }
             match std::fs::read(&path) {
-                Ok(bytes) if bytes.len() as u64 > limit => {
-                    self.toast(format!("{name} is larger than {} MB", self.config.max_image_mb));
-                }
-                Ok(bytes) => {
-                    let bytes = Arc::new(bytes);
-                    let id = self.next_attachment;
-                    self.next_attachment += 1;
-                    self.emit(Event::Attachment { id, name: name.clone(), ext: ext.clone(), bytes: bytes.clone() });
-                    self.attachments.push((id, Attachment { name, ext, bytes }));
-                }
+                Ok(bytes) => self.add_attachment(name, ext, bytes),
                 Err(e) => self.toast(format!("{name}: {e}")),
             }
         }
+    }
+
+    /// A pasted image. Formats servers don't take are converted to PNG first, off this thread:
+    /// a screenshot arrives as an uncompressed bitmap, and encoding a large one would hold up
+    /// the replies streaming meanwhile.
+    fn paste(&mut self, ext: String, bytes: Vec<u8>) {
+        if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            self.add_attachment(format!("Pasted image.{ext}"), ext, bytes);
+            return;
+        }
+        let (tx, events) = (self.tx.clone(), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let png = image::load_from_memory(&bytes).and_then(|image| {
+                let mut png = Vec::new();
+                image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+                Ok(png)
+            });
+            match png {
+                Ok(png) => drop(tx.send(Input::Paste { ext: "png".into(), bytes: png })),
+                Err(e) => drop(events.send(Event::Toast(format!("The pasted {ext} image can't be read: {e}")))),
+            }
+        });
+    }
+
+    fn add_attachment(&mut self, name: String, ext: String, bytes: Vec<u8>) {
+        if bytes.len() as u64 > self.config.max_image_mb.saturating_mul(1024 * 1024) {
+            self.toast(format!("{name} is larger than {} MB", self.config.max_image_mb));
+            return;
+        }
+        let bytes = Arc::new(bytes);
+        let id = self.next_attachment;
+        self.next_attachment += 1;
+        self.emit(Event::Attachment { id, name: name.clone(), ext: ext.clone(), bytes: bytes.clone() });
+        self.attachments.push((id, Attachment { name, ext, bytes }));
     }
 
     fn send(

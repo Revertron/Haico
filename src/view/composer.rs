@@ -74,7 +74,19 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                         inset: false,
                     }])
                     .when(!view.attachments.is_empty(), |d| d.child(attachments(view, &p, cx)))
-                    .child(div().px(px(18.)).pt(px(14.)).pb(px(6.)).child(Textarea::new(&view.composer).appearance(false)))
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .pt(px(14.))
+                            .pb(px(6.))
+                            // Captured before the textarea's own paste, which only inserts text.
+                            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Paste, _, cx| {
+                                if this.paste(cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(Textarea::new(&view.composer).appearance(false)),
+                    )
                     .child(bar(view, &p, cx)),
             )
             .child(status_bar(view, &p, cx)),
