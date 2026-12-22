@@ -13,7 +13,7 @@ Pick a model and start typing. Replies stream in as they're written, with proper
 A few things that make everyday use nicer:
 
 - **Switch freely** between servers and models, even in the middle of a conversation. With LM Studio, Haico shows friendly model names, which ones are loaded, and how much of the context window you've used.
-- **Experts** are saved presets: a system prompt plus optional settings like temperature. Make one for coding, one for translation, one for whatever you do often.
+- **Experts** are saved presets: a system prompt plus optional sampling settings (temperature, top P, top K, min P, penalties, seed). Make one for coding, one for translation, one for whatever you do often.
 - **Show it pictures.** Attach an image, paste a screenshot or just drop a file onto the window, if the model can see.
 - **Let it look things up.** The web tools are off until you allow them in the **Manual** / **Auto** menu at the bottom of the message box; then the model can search the web and read pages before answering. Searches go through DuckDuckGo out of the box; you can switch to your own SearxNG or to TinyFish in Settings.
 - **Work on a project.** Point Haico at a folder and the model can look through its files, edit them and run commands there. Reading is allowed from the start; edits and commands wait for your approval, or, in Auto mode, for a safety check by the model itself. You can set each tool to Allow, Ask or Deny. It follows the project's `AGENTS.md` or `CLAUDE.md`, keeps a task list you can watch, and can ask you when a decision is yours. A project can hold as many chats as you like, and they can work at the same time. Type **@** to name a file or folder: its contents go along with your message.

@@ -9,6 +9,7 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -32,6 +33,80 @@ const TABS: [(Tab, &str, Mdi); 5] = [
 /// The largest image to attach when the field is left empty or unreadable, in MB.
 const DEFAULT_IMAGE_MB: u64 = 20;
 
+/// A number of the expert's that goes out with its requests; left empty, it is the server's to
+/// choose.
+struct Knob {
+    label: &'static str,
+    hint: &'static str,
+    get: fn(&Expert) -> Option<String>,
+    set: fn(&mut Expert, &str),
+}
+
+/// In rows of `KNOBS_IN_ROW`.
+const SAMPLING: [Knob; 9] = [
+    Knob {
+        label: "Temperature",
+        hint: "0 to 2",
+        get: |x| x.temperature.map(|n| n.to_string()),
+        set: |x, v| x.temperature = decimal(v),
+    },
+    Knob {
+        label: "Top P",
+        hint: "0 to 1, 1 is off",
+        get: |x| x.top_p.map(|n| n.to_string()),
+        set: |x, v| x.top_p = decimal(v),
+    },
+    Knob {
+        label: "Top K",
+        hint: "Tokens, 0 is off",
+        get: |x| x.top_k.map(|n| n.to_string()),
+        set: |x, v| x.top_k = v.trim().parse().ok(),
+    },
+    Knob {
+        label: "Min P",
+        hint: "0 to 1, 0 is off",
+        get: |x| x.min_p.map(|n| n.to_string()),
+        set: |x, v| x.min_p = decimal(v),
+    },
+    Knob {
+        label: "Repeat penalty",
+        hint: "1 is off",
+        get: |x| x.repeat_penalty.map(|n| n.to_string()),
+        set: |x, v| x.repeat_penalty = decimal(v),
+    },
+    Knob {
+        label: "Presence penalty",
+        hint: "-2 to 2, 0 is off",
+        get: |x| x.presence_penalty.map(|n| n.to_string()),
+        set: |x, v| x.presence_penalty = decimal(v),
+    },
+    Knob {
+        label: "Frequency penalty",
+        hint: "-2 to 2, 0 is off",
+        get: |x| x.frequency_penalty.map(|n| n.to_string()),
+        set: |x, v| x.frequency_penalty = decimal(v),
+    },
+    Knob {
+        label: "Seed",
+        hint: "Any whole number",
+        get: |x| x.seed.map(|n| n.to_string()),
+        set: |x, v| x.seed = v.trim().parse().ok(),
+    },
+    Knob {
+        label: "Max tokens",
+        hint: "Thinking included",
+        get: |x| x.max_tokens.map(|n| n.to_string()),
+        set: |x, v| x.max_tokens = v.trim().parse().ok(),
+    },
+];
+const KNOBS_IN_ROW: usize = 3;
+
+/// Reads a number written with a point or a comma. "nan" and "inf" parse as numbers in Rust,
+/// but JSON has no such values.
+fn decimal(text: &str) -> Option<f64> {
+    text.trim().replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite())
+}
+
 enum Probe {
     Idle,
     Testing,
@@ -46,9 +121,8 @@ struct Fields {
     server_token: Entity<InputState>,
     expert_name: Entity<InputState>,
     expert_prompt: Entity<TextareaState>,
-    temperature: Entity<InputState>,
-    top_p: Entity<InputState>,
-    max_tokens: Entity<InputState>,
+    /// One for each of `SAMPLING`.
+    sampling: Vec<Entity<InputState>>,
     searxng_url: Entity<InputState>,
     tinyfish_key: Entity<InputState>,
     image_mb: Entity<InputState>,
@@ -62,6 +136,7 @@ pub struct Settings {
     server: usize,
     expert: usize,
     probe: Probe,
+    expert_scroll: ScrollHandle,
     fields: Fields,
     app: WeakEntity<HaicoView>,
     _subscriptions: Vec<Subscription>,
@@ -88,9 +163,7 @@ impl Settings {
             expert_prompt: cx.new(|cx| {
                 TextareaState::new(window, cx).placeholder("You are a helpful assistant.").auto_grow(6, 10)
             }),
-            temperature: input("Server default", window, cx),
-            top_p: input("Server default", window, cx),
-            max_tokens: input("Server default", window, cx),
+            sampling: SAMPLING.iter().map(|_| input("Server default", window, cx)).collect(),
             searxng_url: input("https://searx.example.org", window, cx),
             tinyfish_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
@@ -113,9 +186,6 @@ impl Settings {
         watch(&fields.server_url, |s, v| s.with_server(|x| x.url = v));
         watch(&fields.server_token, |s, v| s.with_server(|x| x.token = v));
         watch(&fields.expert_name, |s, v| s.with_expert(|x| x.name = v));
-        watch(&fields.temperature, |s, v| s.with_expert(|x| x.temperature = v.trim().parse().ok()));
-        watch(&fields.top_p, |s, v| s.with_expert(|x| x.top_p = v.trim().parse().ok()));
-        watch(&fields.max_tokens, |s, v| s.with_expert(|x| x.max_tokens = v.trim().parse().ok()));
         watch(&fields.searxng_url, |s, v| s.draft.search.searxng_url = v);
         watch(&fields.tinyfish_key, |s, v| s.draft.search.tinyfish_key = v);
         watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
@@ -123,6 +193,15 @@ impl Settings {
         watch(&fields.compact_at, |s, v| {
             s.draft.compact_at = v.trim().trim_end_matches('%').parse().map_or(DEFAULT_COMPACT_AT, |n: u64| n.min(100))
         });
+        for (knob, state) in SAMPLING.iter().zip(&fields.sampling) {
+            subscriptions.push(cx.subscribe(state, |this: &mut Settings, state, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    let value = state.read(cx).value().to_string();
+                    this.with_expert(|x| (knob.set)(x, &value));
+                    cx.notify();
+                }
+            }));
+        }
         subscriptions.push(cx.subscribe(&fields.expert_prompt, |this: &mut Settings, state, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let value = state.read(cx).value().to_string();
@@ -138,6 +217,7 @@ impl Settings {
             server,
             expert,
             probe: Probe::Idle,
+            expert_scroll: ScrollHandle::new(),
             fields,
             app,
             _subscriptions: subscriptions,
@@ -166,21 +246,26 @@ impl Settings {
         let set = |state: &Entity<InputState>, value: String, window: &mut Window, cx: &mut Context<Self>| {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         };
-        let number = |n: Option<String>| n.unwrap_or_default();
         set(&f.server_name, server.as_ref().map(|s| s.name.clone()).unwrap_or_default(), window, cx);
         set(&f.server_url, server.as_ref().map(|s| s.url.clone()).unwrap_or_default(), window, cx);
         set(&f.server_token, server.as_ref().map(|s| s.token.clone()).unwrap_or_default(), window, cx);
         set(&f.expert_name, expert.as_ref().map(|x| x.name.clone()).unwrap_or_default(), window, cx);
         let prompt = expert.as_ref().map(|x| x.system_prompt.clone()).unwrap_or_default();
         f.expert_prompt.update(cx, |s, cx| s.set_value(prompt, window, cx));
-        set(&f.temperature, number(expert.as_ref().and_then(|x| x.temperature).map(|n| n.to_string())), window, cx);
-        set(&f.top_p, number(expert.as_ref().and_then(|x| x.top_p).map(|n| n.to_string())), window, cx);
-        set(&f.max_tokens, number(expert.as_ref().and_then(|x| x.max_tokens).map(|n| n.to_string())), window, cx);
+        for (knob, state) in SAMPLING.iter().zip(&f.sampling) {
+            set(state, expert.as_ref().and_then(knob.get).unwrap_or_default(), window, cx);
+        }
         set(&f.searxng_url, self.draft.search.searxng_url.clone(), window, cx);
         set(&f.tinyfish_key, self.draft.search.tinyfish_key.clone(), window, cx);
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
+    }
+
+    /// Whether a sampling field holds text that isn't the number it takes.
+    fn unreadable(&self, knob: &Knob, state: &Entity<InputState>, cx: &App) -> bool {
+        !state.read(cx).value().trim().is_empty()
+            && self.draft.experts.get(self.expert).is_some_and(|x| (knob.get)(x).is_none())
     }
 
     pub fn probe_result(&mut self, result: Result<usize, String>, cx: &mut Context<Self>) {
@@ -189,7 +274,7 @@ impl Settings {
     }
 
     /// Checks the draft and hands it to the controller; false when it can't be saved yet.
-    fn save(&mut self, window: &mut Window, cx: &mut App) -> bool {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let names_ok = |names: Vec<&str>| {
             names.iter().enumerate().all(|(i, n)| !n.trim().is_empty() && !names[..i].iter().any(|m| m.trim() == n.trim()))
         };
@@ -197,6 +282,12 @@ impl Settings {
             || !names_ok(self.draft.experts.iter().map(|x| x.name.as_str()).collect())
         {
             window.push_notification("Names must be filled in and unique", cx);
+            return false;
+        }
+        if let Some((knob, _)) = SAMPLING.iter().zip(&self.fields.sampling).find(|(k, s)| self.unreadable(k, s, cx)) {
+            window.push_notification(format!("{} has a value it can't take: correct it or clear it", knob.label), cx);
+            self.tab = Tab::Experts;
+            cx.notify();
             return false;
         }
         for s in &mut self.draft.servers {
@@ -357,42 +448,62 @@ impl Settings {
         let list = list_col(&names, self.expert, "Add expert", p, cx, |this, i| this.expert = i, |this| {
             this.draft.experts.push(Expert {
                 name: "New expert".into(),
-                system_prompt: String::new(),
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
+                ..Default::default()
             });
             this.expert = this.draft.experts.len() - 1;
-        });
+        })
+        .into_any_element();
         let f = &self.fields;
+        let knobs: Vec<_> = SAMPLING.iter().zip(&f.sampling).collect();
         let removable = self.draft.experts.len() > 1;
+        // Taller than the pane, so it scrolls; the bar takes the room on the right.
+        let form = form()
+            .pr(px(16.))
+            .child(field("Name", Input::new(&f.expert_name), None, p))
+            .child(field("System prompt", Textarea::new(&f.expert_prompt), None, p))
+            .children(knobs.chunks(KNOBS_IN_ROW).map(|row| {
+                div().flex().gap(px(12.)).children(row.iter().map(|&(knob, state)| {
+                    let input = field(knob.label, Input::new(state), None, p).mb(px(4.));
+                    let (hint, color) =
+                        if self.unreadable(knob, state, cx) { ("Not a valid value", p.danger) } else { (knob.hint, p.muted) };
+                    let hint = div().mb(px(10.)).text_size(px(12.)).text_color(color).child(hint);
+                    div().flex_1().min_w_0().child(input).child(hint)
+                }))
+            }))
+            .child(note(
+                "Empty fields leave the setting to the server, so its own per-model settings apply. Not every server \
+                 knows every setting: some ignore those they don't know, some refuse the request. With a seed set, Regenerate \
+                 tends to write the same reply again.",
+                p,
+            ))
+            .when(removable, |d| {
+                d.child(div().flex().justify_end().mt(px(4.)).child(
+                    Button::new("remove-expert").small().label("Remove expert").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            if this.expert < this.draft.experts.len() {
+                                this.draft.experts.remove(this.expert);
+                                this.expert = this.expert.saturating_sub(1);
+                                this.load_fields(window, cx);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ))
+            });
         div().flex().flex_1().min_w_0().child(list).child(
-            form()
-                .child(field("Name", Input::new(&f.expert_name), None, p))
-                .child(field("System prompt", Textarea::new(&f.expert_prompt), None, p))
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div().id("expert-form").size_full().overflow_y_scroll().track_scroll(&self.expert_scroll).child(form),
+                )
                 .child(
                     div()
-                        .flex()
-                        .gap(px(12.))
-                        .child(div().flex_1().child(field("Temperature", Input::new(&f.temperature), None, p)))
-                        .child(div().flex_1().child(field("Top P", Input::new(&f.top_p), None, p)))
-                        .child(div().flex_1().child(field("Max tokens", Input::new(&f.max_tokens), None, p))),
-                )
-                .child(note("Empty fields leave the setting to the server, so its own per-model settings apply.", p))
-                .when(removable, |d| {
-                    d.child(div().flex().justify_end().mt(px(4.)).child(
-                        Button::new("remove-expert").small().label("Remove expert").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                if this.expert < this.draft.experts.len() {
-                                    this.draft.experts.remove(this.expert);
-                                    this.expert = this.expert.saturating_sub(1);
-                                    this.load_fields(window, cx);
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    ))
-                }),
+                        .absolute()
+                        .inset_0()
+                        .child(Scrollbar::vertical(&self.expert_scroll).id("expert-scrollbar").mode(ScrollbarMode::Always)),
+                ),
         )
     }
 
@@ -507,7 +618,7 @@ fn form() -> Div {
     div().flex_1().min_w_0().flex().flex_col().pl(px(14.)).pr(px(4.)).py(px(8.))
 }
 
-fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) -> impl IntoElement {
+fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -624,4 +735,26 @@ fn segmented(
                     cx.notify();
                 }))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    // By name: GPUI brings a `test` macro of its own, which would take the place of the usual one.
+    use super::{Expert, SAMPLING, decimal};
+
+    #[test]
+    fn each_sampling_field_reads_and_shows_its_own_number() {
+        for (i, knob) in SAMPLING.iter().enumerate() {
+            let mut x = Expert::default();
+            (knob.set)(&mut x, " 1 ");
+            let filled: Vec<_> = SAMPLING.iter().map(|k| (k.get)(&x)).collect();
+            let expected: Vec<_> = (0..SAMPLING.len()).map(|n| (n == i).then(|| "1".to_string())).collect();
+            assert_eq!(filled, expected, "{}", knob.label);
+            for bad in ["", "abc", "nan", "inf"] {
+                (knob.set)(&mut x, bad);
+                assert_eq!((knob.get)(&x), None, "{} from {bad:?}", knob.label);
+            }
+        }
+        assert_eq!(decimal("0,7"), Some(0.7));
+    }
 }

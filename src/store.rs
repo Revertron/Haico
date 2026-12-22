@@ -74,7 +74,7 @@ pub struct Server {
     pub kind: ServerKind,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Expert {
     pub name: String,
     #[serde(default)]
@@ -83,6 +83,19 @@ pub struct Expert {
     pub temperature: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
+    /// Signed, as `seed` is: some servers take -1, for no limit here and for a random seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
 }
@@ -174,9 +187,7 @@ impl Default for Config {
             experts: vec![Expert {
                 name: "Assistant".into(),
                 system_prompt: "You are a helpful assistant. Answer concisely and use Markdown where it helps.".into(),
-                temperature: None,
-                top_p: None,
-                max_tokens: None,
+                ..Default::default()
             }],
         }
     }

@@ -48,17 +48,32 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
     let mut body = model_fields(chat);
     body["messages"] = json!(messages);
     if let Some(e) = expert {
-        if let Some(t) = e.temperature {
-            body["temperature"] = json!(t);
-        }
-        if let Some(p) = e.top_p {
-            body["top_p"] = json!(p);
-        }
-        if let Some(n) = e.max_tokens {
-            body["max_tokens"] = json!(n);
-        }
+        set_sampling(&mut body, e);
     }
     body
+}
+
+/// Only what the expert sets goes out; the rest is the server's to choose. The repeat penalty
+/// goes out twice, as servers name it differently: LM Studio and llama.cpp read
+/// `repeat_penalty`, vLLM and OpenRouter `repetition_penalty`.
+fn set_sampling(body: &mut Value, e: &Expert) {
+    let fields = [
+        ("temperature", e.temperature.map(Value::from)),
+        ("top_p", e.top_p.map(Value::from)),
+        ("top_k", e.top_k.map(Value::from)),
+        ("min_p", e.min_p.map(Value::from)),
+        ("repeat_penalty", e.repeat_penalty.map(Value::from)),
+        ("repetition_penalty", e.repeat_penalty.map(Value::from)),
+        ("presence_penalty", e.presence_penalty.map(Value::from)),
+        ("frequency_penalty", e.frequency_penalty.map(Value::from)),
+        ("seed", e.seed.map(Value::from)),
+        ("max_tokens", e.max_tokens.map(Value::from)),
+    ];
+    for (name, value) in fields {
+        if let Some(value) = value {
+            body[name] = value;
+        }
+    }
 }
 
 /// The fields that say which model answers and how hard it thinks.
@@ -131,6 +146,21 @@ mod tests {
             note: note.map(str::to_string),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_the_sampling_an_expert_sets_is_sent() {
+        let sent = |e: Expert| {
+            let mut body = body(&Chat::default(), "", Some(&e), &Store::at(std::env::temp_dir()));
+            body.as_object_mut().unwrap().remove("messages");
+            body
+        };
+        assert_eq!(sent(Expert::default()), json!({}));
+        let set = Expert { top_k: Some(40), min_p: Some(0.05), repeat_penalty: Some(1.1), seed: Some(0), ..Default::default() };
+        assert_eq!(
+            sent(set),
+            json!({ "top_k": 40, "min_p": 0.05, "repeat_penalty": 1.1, "repetition_penalty": 1.1, "seed": 0 })
+        );
     }
 
     #[test]
