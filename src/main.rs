@@ -10,6 +10,7 @@ mod files;
 mod gate;
 mod llm;
 mod markdown;
+mod mcp;
 mod mention;
 mod permissions;
 mod project;

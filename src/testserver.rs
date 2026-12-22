@@ -171,3 +171,44 @@ pub fn serve_by(answers: impl Fn(&Value) -> Say + Send + Sync + 'static) -> (Ser
     });
     (Served { url, asked }, most)
 }
+
+/// An MCP server at a URL with these tools, which answers a call with what `answer` gives for the
+/// tool's name and arguments. `asked` gets every message it is sent.
+pub fn serve_mcp(tools: Value, answer: impl Fn(&str, &Value) -> Value + Send + 'static) -> Served {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let body = request_body(&mut stream);
+            let result = match body["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "test", "version": "1" },
+                }),
+                Some("tools/list") => json!({ "tools": tools }),
+                Some("tools/call") => {
+                    answer(body["params"]["name"].as_str().unwrap_or_default(), &body["params"]["arguments"])
+                }
+                _ => Value::Null,
+            };
+            let (status, text) = match (body.is_null(), &body["id"]) {
+                // The stream it could send messages of its own on, which it has none of.
+                (true, _) => ("405 Method Not Allowed", String::new()),
+                (_, Value::Null) => ("202 Accepted", String::new()),
+                (_, id) => ("200 OK", json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()),
+            };
+            if !body.is_null() {
+                log.lock().unwrap().push(body);
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    Served { url, asked }
+}

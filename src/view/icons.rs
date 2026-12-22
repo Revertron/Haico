@@ -65,6 +65,7 @@ mdi! {
     Message => "message-outline",
     Paperclip => "paperclip",
     Pencil => "pencil-outline",
+    Plug => "power-plug-outline",
     Plus => "plus",
     Refresh => "refresh",
     Server => "server-outline",

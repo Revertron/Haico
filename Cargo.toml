@@ -1,6 +1,6 @@
 [package]
 name = "haico_agent"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by GPUI."
 
@@ -28,6 +28,15 @@ scraper = "0.29"
 ego-tree = "0.11"
 html2text = "0.17.1"
 dom_smoothie = "0.20.0"
+# The client side of MCP: servers that run as a child process, and ones at a URL.
+rmcp = { version = "3.12.1", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+# rmcp starts servers through this; named for the wrappers it applies: a job object, so that
+# the node `npx` starts dies with it, and no console window.
+process-wrap = { version = "11", features = ["tokio1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"

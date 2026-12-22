@@ -4,7 +4,8 @@ use super::{HaicoView, Mdi, OpenChat, Palette, format_tokens, icon, icon_btn, me
 use crate::agent;
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
-use crate::store::{Mode, Policy, ServerKind, Status, policy};
+use crate::mcp;
+use crate::store::{Mode, Policy, Role, ServerKind, Status, policy};
 use crate::tasks::{self, Question};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -46,6 +47,8 @@ const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 9] = [
 ];
 
 const POLICIES: [(Policy, &str); 3] = [(Policy::Allow, "Allow"), (Policy::Ask, "Ask"), (Policy::Deny, "Deny")];
+/// The same for MCP servers and their tools, which are not there at all until switched on.
+const MCP_POLICIES: [(Policy, &str); 3] = [(Policy::Allow, "Allow"), (Policy::Ask, "Ask"), (Policy::Deny, "Off")];
 
 /// Diff lines the approval panel colors; the rest of a longer one is only counted, since every
 /// line is its own element and a whole new file would be thousands of them each frame.
@@ -66,6 +69,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             .flex()
             .flex_col()
             .when(view.chat.as_ref().is_some_and(|c| c.compacting), |d| d.child(compacting_strip(&p)))
+            .children(mcp_strip(view, &p))
             .when_some(view.chat.as_ref().filter(|c| shows_todos(c)), |d, chat| {
                 d.child(todo_panel(chat, view.todos_open, &p, cx))
             })
@@ -186,6 +190,7 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         )
         .child(expert_menu(view, cx))
         .child(access_menu(view, &p, cx))
+        .child(mcp_menu(view, &p, cx))
         .child(div().flex_1())
         .when(effort_shown(view), |d| d.child(effort_menu(view, &p, cx)))
         // The one that gives way: beside the changes panel a long model name pushed Send out of
@@ -202,15 +207,30 @@ fn strip(p: &Palette) -> Div {
 }
 
 fn compacting_strip(p: &Palette) -> impl IntoElement {
-    let text = div().text_size(px(13.)).text_color(p.text_2).child("Summarizing older messages to free the context…");
+    busy_strip("compacting", Mdi::Collapse, "Summarizing older messages to free the context…".into(), p)
+}
+
+/// What a turn waits for before it can ask the model.
+fn busy_strip(id: &'static str, look: Mdi, text: String, p: &Palette) -> impl IntoElement {
+    let text = div().min_w_0().truncate().text_size(px(13.)).text_color(p.text_2).child(text);
     strip(p).child(
         div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(icon(Mdi::Collapse, 16.).text_color(p.muted))
-            .child(super::pulse(text, "compacting", 0.)),
+            .child(icon(look, 16.).flex_none().text_color(p.muted))
+            .child(super::pulse(text, id, 0.)),
     )
+}
+
+/// Shown while a turn waits for its MCP servers: the first time, one can take a minute to come.
+fn mcp_strip(view: &HaicoView, p: &Palette) -> Option<impl IntoElement> {
+    // Later in a turn it is only a server switched on meanwhile, which nothing waits for.
+    let asked = view.chat.as_ref()?.messages.last().is_some_and(|m| m.role == Role::User);
+    let starting = |s: &&mcp::McpServer| view.mcp_status(&s.key()).is_some_and(|s| s.state == mcp::State::Starting);
+    let names: Vec<&str> = view.mcp_on().filter(starting).map(|s| s.name.as_str()).collect();
+    (view.busy() && asked && !names.is_empty())
+        .then(|| busy_strip("mcp-starting", Mdi::Plug, format!("Starting MCP servers: {}…", names.join(", ")), p))
 }
 
 /// A list with everything done goes away once the turn is over.
@@ -577,6 +597,162 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
     })
 }
 
+/// The MCP servers, and which of them this chat has on. The button counts those.
+fn mcp_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let on = view.mcp_on().count();
+    let failed = |s: &mcp::McpServer| matches!(view.mcp_status(&s.key()), Some(mcp::Status { state: mcp::State::Failed(_), .. }));
+    let color = if view.mcp_on().any(failed) { p.danger } else { p.accent_text };
+    let trigger = Button::new("mcp")
+        .ghost()
+        .small()
+        .icon(Icon::new(Mdi::Plug))
+        .tooltip("MCP servers: tools from other programs")
+        .when(on > 0, |b| b.label(on.to_string()).text_color(color));
+    let app = cx.entity().downgrade();
+    Popover::new("mcp-menu").trigger(trigger).content(move |_, window, cx| {
+        let p = super::palette(cx);
+        let popover = cx.entity();
+        let Some(view) = app.upgrade() else { return div() };
+        let this = view.read(cx);
+        let mut list = div().w(px(440.)).flex().flex_col().child(menu_label("MCP servers in this chat", &p));
+        if this.config.mcp_servers.is_empty() {
+            let text = "None yet. An MCP server gives the model tools from another program: a database, a browser, an issue tracker.";
+            list = list.child(menu_note(text, false, &p));
+        }
+        for server in &this.config.mcp_servers {
+            list = list.child(mcp_server(this, server, &view.downgrade(), &p));
+        }
+        let app = view.downgrade();
+        let settings = menu_row("mcp-settings".into(), Some(Mdi::Cog), "Set up MCP servers…", "", &p);
+        let list = list.child(menu_sep(&p)).child(settings.on_click(move |_, window, cx| {
+            // Closed first, as in the access menu.
+            popover.update(cx, |s, cx| s.dismiss(window, cx));
+            _ = app.update(cx, |this, cx| this.open_settings(settings::Tab::Mcp, window, cx));
+        }));
+        let room = window.viewport_size().height - px(48.);
+        div().child(div().id("mcp-list").max_h(room).overflow_y_scroll().child(list))
+    })
+}
+
+/// A server in the menu; it opens on its tools, which can each be set apart from it.
+fn mcp_server(view: &HaicoView, server: &mcp::McpServer, weak: &WeakEntity<HaicoView>, p: &Palette) -> impl IntoElement + use<> {
+    let p = *p;
+    let key = server.key();
+    let policies = &view.opts.policies;
+    let value = policy(policies, &key);
+    let on = value != Policy::Deny;
+    let homeless = server.per_project() && view.project_dir().is_none();
+    let status = view.mcp_status(&key).filter(|_| on && !homeless);
+    let tools = status.map(|s| s.tools.as_slice()).unwrap_or_default();
+    let pick = |key: String| {
+        let weak = weak.clone();
+        move |value: Policy| {
+            let (weak, key) = (weak.clone(), key.clone());
+            move |cx: &mut App| {
+                _ = weak.update(cx, |this, cx| this.set_mcp(&key, value, cx));
+            }
+        }
+    };
+    let sub = match status.map(|s| &s.state) {
+        _ if homeless => "Works in projects only".to_string(),
+        _ if !on => String::new(),
+        None => "Starts with your next message".into(),
+        Some(mcp::State::Starting) => "Starting…".into(),
+        Some(mcp::State::Failed(_)) => "Failed".into(),
+        Some(mcp::State::Ready) => {
+            let given: Vec<_> = tools.iter().filter(|t| policy(policies, &t.name) != Policy::Deny).collect();
+            let tokens: u64 = given.iter().map(|t| t.tokens).sum();
+            let count = match given.len() {
+                n if n == tools.len() => format!("{n} tool{}", if n == 1 { "" } else { "s" }),
+                n => format!("{n} of {} tools", tools.len()),
+            };
+            // They go out with every request, which a small context window feels.
+            format!("{count} · about {} tokens", format_tokens(tokens))
+        }
+    };
+    let error = status.and_then(|s| if let mcp::State::Failed(why) = &s.state { Some(why.clone()) } else { None });
+    let open_key = format!("mcp:{key}");
+    let open = view.open.contains(&open_key) && !tools.is_empty();
+    let (toggle, again) = (weak.clone(), weak.clone());
+    let again_key = key.clone();
+    let name = div()
+        .id(SharedString::from(format!("mcp-name-{key}")))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().min_w_0().truncate().child(server.name.clone()))
+                .when(!tools.is_empty(), |d| {
+                    d.child(icon(if open { Mdi::ChevronDown } else { Mdi::ChevronRight }, 15.).flex_none().text_color(p.muted))
+                }),
+        )
+        .when(!sub.is_empty(), |d| {
+            let color = if error.is_some() { p.danger } else { p.muted };
+            d.child(div().text_size(px(12.)).text_color(color).truncate().child(sub))
+        })
+        .when(!tools.is_empty(), |d| {
+            d.cursor_pointer().on_click(move |_, _, cx| {
+                _ = toggle.update(cx, |this, cx| {
+                    if !this.open.remove(&open_key) {
+                        this.open.insert(open_key.clone());
+                    }
+                    cx.notify();
+                });
+            })
+        });
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(10.))
+        .py(px(5.))
+        .child(icon(Mdi::Plug, 17.).flex_none().text_color(p.text_2))
+        .child(name)
+        .when(status.is_some_and(|s| s.state != mcp::State::Starting), |d| {
+            let button = icon_btn(SharedString::from(format!("mcp-again-{key}")), Mdi::Refresh, 15., "Start it again", &p);
+            d.child(button.size(px(24.)).on_click(move |_, _, cx| {
+                _ = again.update(cx, |this, _| this.start_mcp(again_key.clone(), true));
+            }))
+        })
+        .child(segmented(&key, &MCP_POLICIES, value, px(24.), &p, pick(key.clone())));
+    let rows = tools.iter().filter(|_| open).map(|tool| {
+        let about = tool.about.split_whitespace().collect::<Vec<_>>().join(" ");
+        let full = SharedString::from(if about.is_empty() { tool.own.clone() } else { about.clone() });
+        div()
+            .id(SharedString::from(format!("mcp-tool-{}", tool.name)))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pl(px(37.))
+            .pr(px(10.))
+            .py(px(3.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("mcp-about-{}", tool.name)))
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+                    .child(div().truncate().child(tool.own.clone()))
+                    .when(!about.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(p.muted).truncate().child(about))),
+            )
+            .child(segmented(&tool.name, &MCP_POLICIES, policy(policies, &tool.name), px(22.), &p, pick(tool.name.clone())))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .child(head)
+        .when_some(error, |d, why| {
+            d.child(div().pl(px(37.)).pr(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(p.danger).child(why))
+        })
+        .children(rows)
+}
+
 /// A row of the access menu: what the tool is, then its control.
 fn tool_row(look: Mdi, label: &str, sub: &str, p: &Palette) -> Div {
     div()
@@ -599,13 +775,13 @@ fn tool_row(look: Mdi, label: &str, sub: &str, p: &Palette) -> Div {
 
 /// A row of buttons of which one is on; `pick` is called with the one clicked.
 fn segmented<T: Copy + PartialEq + 'static, F: Fn(&mut App) + 'static>(
-    id: &'static str,
+    id: &str,
     options: &[(T, &'static str)],
     value: T,
     height: Pixels,
     p: &Palette,
     pick: impl Fn(T) -> F,
-) -> impl IntoElement {
+) -> Div {
     let p = *p;
     div()
         .flex()

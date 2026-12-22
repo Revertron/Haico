@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::store::{Server, ServerKind};
-use crate::testserver::{Say, Served, serve, serve_by};
+use crate::testserver::{Say, Served, serve, serve_by, serve_mcp};
 use std::path::Path;
 
 /// A running controller, driven the way the view drives it.
@@ -36,6 +36,10 @@ impl App {
 
     fn project(&self) -> PathBuf {
         self.dir.join("project")
+    }
+
+    fn store(&self) -> Store {
+        Store::at(self.dir.join("data"))
     }
 
     fn ui(&self, cmd: UiCmd) {
@@ -647,4 +651,110 @@ fn serve_by_loop() -> (Served, Arc<std::sync::Mutex<usize>>) {
             _ => Say::Calls(vec![("sub_agent", json!({ "title": "a", "task": "a" }))]),
         }
     })
+}
+
+/// An MCP server "db" that reads and writes, set up in the config.
+fn database() -> (Served, McpServer) {
+    let tool = |name: &str, reads: bool| {
+        json!({ "name": name, "description": format!("Does {name}"), "inputSchema": { "type": "object" },
+                "annotations": { "readOnlyHint": reads } })
+    };
+    let served = serve_mcp(json!([tool("query", true), tool("drop", false), tool("dump", true)]), |name, args| {
+        json!({ "content": [{ "type": "text", "text": format!("{name} of {}", args["table"].as_str().unwrap_or("nothing")) }] })
+    });
+    let server = McpServer { name: "db".into(), kind: mcp::McpKind::Http, url: served.url.clone(), ..Default::default() };
+    (served, server)
+}
+
+/// The names of the tools request `n` offers.
+fn offered(served: &Served, n: usize) -> Vec<String> {
+    let asked = served.asked.lock().unwrap();
+    let tools = asked[n]["tools"].as_array().into_iter().flatten();
+    tools.map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn an_mcp_server_that_is_on_lends_the_model_its_tools() {
+    let call = Say::Calls(vec![("mcp__db__query", json!({ "table": "users" })), ("mcp__db__drop", json!({ "table": "users" }))]);
+    let served = serve(vec![Say::Text("nothing to use"), call, Say::Text("done")]);
+    let (db, server) = database();
+    let mut app = App::start("mcp", &served, |c| c.mcp_servers = vec![server]);
+    let chat = app.open_project().await;
+    // Off until it is switched on: not offered, and not even started.
+    app.say(&chat, "look");
+    app.idle().await;
+    assert!(offered(&served, 0).iter().all(|n| !n.starts_with("mcp__")) && db.count() == 0);
+
+    for (name, policy) in [("mcp__db", Policy::Allow), ("mcp__db__drop", Policy::Ask), ("mcp__db__dump", Policy::Deny)] {
+        app.options.policies.insert(name.into(), policy);
+    }
+    app.say(&chat, "look again");
+    let approval = app.until(|e| if let Event::Approval { approval: Some(a), .. } = e { Some(a.clone()) } else { None }).await;
+    assert_eq!((approval.title.as_str(), approval.allow_all.as_str()), ("Use db · drop?", "Allow all 'db · drop' calls"));
+    app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::Reject(String::new()) });
+    app.idle().await;
+
+    let tools = offered(&served, 1);
+    assert_eq!(tools.iter().filter(|n| n.starts_with("mcp__")).collect::<Vec<_>>(), ["mcp__db__query", "mcp__db__drop"]);
+    let last = served.messages(2);
+    assert!(last[last.len() - 2].starts_with("tool: query of users"), "{last:?}");
+    assert!(last[last.len() - 1].contains("Permission denied"), "{last:?}");
+    let called: Vec<_> = db.asked.lock().unwrap().iter().filter(|m| m["method"] == "tools/call").cloned().collect();
+    assert_eq!(called.len(), 1, "a refused call never reaches the server");
+}
+
+#[tokio::test]
+async fn a_turn_goes_on_without_an_mcp_server_that_does_not_start() {
+    let served = serve(vec![Say::Text("done")]);
+    let gone = McpServer { name: "gone".into(), command: "no-such-program-here".into(), ..Default::default() };
+    // On here from a project's chat, it is left alone where there is no project, without a word.
+    let placed = McpServer { name: "placed".into(), command: "x".into(), dir: "${workspaceFolder}".into(), ..Default::default() };
+    let mut app = App::start("mcp-gone", &served, |c| c.mcp_servers = vec![placed, gone]);
+    app.options.policies.extend(["mcp__gone", "mcp__placed"].map(|k| (k.to_string(), Policy::Allow)));
+    app.send(None, "hello", Place::Unfiled);
+    let told = app.until(|e| if let Event::Toast(text) = e { Some(text.clone()) } else { None }).await;
+    assert!(told.contains("“gone” didn't start"), "{told}");
+    app.idle().await;
+    assert_eq!(served.count(), 1);
+}
+
+#[tokio::test]
+async fn a_changed_mcp_server_is_started_anew_and_a_removed_one_is_gone() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two"), Say::Text("three")]);
+    let ((first, server), (second, other)) = (database(), database());
+    let mut app = App::start("mcp-changed", &served, |c| c.mcp_servers = vec![server]);
+    app.options.policies.insert("mcp__db".into(), Policy::Allow);
+    let chat = app.open_project().await;
+    let started = |s: &Served| s.asked.lock().unwrap().iter().filter(|m| m["method"] == "initialize").count();
+    app.say(&chat, "a");
+    app.idle().await;
+    assert_eq!((started(&first), started(&second)), (1, 0));
+    let mut config = app.store().load_config();
+    config.mcp_servers = vec![other];
+    app.ui(UiCmd::SaveSettings { config: config.clone() });
+    app.say(&chat, "b");
+    app.idle().await;
+    assert_eq!((started(&first), started(&second)), (1, 1));
+    config.mcp_servers.clear();
+    app.ui(UiCmd::SaveSettings { config });
+    app.say(&chat, "c");
+    app.idle().await;
+    assert!(offered(&served, 1).iter().any(|n| n == "mcp__db__query"));
+    assert!(offered(&served, 2).iter().all(|n| !n.starts_with("mcp__")));
+}
+
+#[tokio::test]
+async fn a_sub_agent_gets_only_the_mcp_tools_that_read() {
+    let task = Say::Calls(vec![("sub_agent", json!({ "title": "t", "task": "count the users" }))]);
+    let use_it = Say::Calls(vec![("mcp__db__query", json!({ "table": "users" }))]);
+    let served = serve(vec![task, use_it, Say::Text("two users"), Say::Text("done")]);
+    let (_db, server) = database();
+    let mut app = App::start("mcp-agent", &served, |c| c.mcp_servers = vec![server]);
+    app.options.policies.insert("mcp__db".into(), Policy::Allow);
+    let chat = app.open_project().await;
+    app.say(&chat, "how many users");
+    app.idle().await;
+    let lent: Vec<_> = offered(&served, 1).into_iter().filter(|n| n.starts_with("mcp__")).collect();
+    assert_eq!(lent, ["mcp__db__query", "mcp__db__dump"]);
+    assert!(served.messages(2).last().unwrap().starts_with("tool: query of users"));
 }

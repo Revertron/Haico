@@ -7,6 +7,7 @@ use super::{HaicoView, Mdi, Palette, changes, composer, duration_text, icon, ico
 use crate::agent;
 use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
+use crate::mcp;
 use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -17,6 +18,7 @@ use gpui_kit::component::{
     text::{MarkdownExtensions, TextView},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -713,8 +715,12 @@ fn verdict_line(verdict: &Verdict, p: &Palette) -> impl IntoElement {
 }
 
 /// A tool's icon and its verbs while running and once done.
-fn tool_look(name: &str) -> (Mdi, &str, &str) {
-    match name {
+fn tool_look(name: &str) -> (Mdi, Cow<'static, str>, Cow<'static, str>) {
+    // Nobody but the server knows its verbs.
+    if let Some(tool) = mcp::shown(name) {
+        return (Mdi::Plug, tool.clone().into(), tool.into());
+    }
+    let (look, doing, done) = match name {
         "run_command" => (Mdi::Console, "Running", "Ran"),
         "run_background" => (Mdi::Console, "Starting", "Started"),
         "background_output" => (Mdi::Console, "Reading the output of", "Read the output of"),
@@ -732,8 +738,9 @@ fn tool_look(name: &str) -> (Mdi, &str, &str) {
         "todo_write" => (Mdi::ListChecks, "Updating the task list", "Updated the task list"),
         "ask_user" => (Mdi::Help, "Asking", "Asked"),
         agent::NAME => (Mdi::Robot, "Starting", "Started"),
-        other => (Mdi::Web, other, other),
-    }
+        other => return (Mdi::Web, other.to_string().into(), other.to_string().into()),
+    };
+    (look, doing.into(), done.into())
 }
 
 /// The tool calls the model is still writing out: a pulsing chip each, with what the call is

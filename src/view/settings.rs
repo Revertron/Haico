@@ -3,6 +3,7 @@
 
 use super::{HaicoView, Mdi, Palette, icon, palette};
 use crate::controller::ChatOptions;
+use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
 use gpui_kit::component::{
@@ -12,20 +13,23 @@ use gpui_kit::component::{
     scroll::{Scrollbar, ScrollbarMode},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Servers,
     Experts,
     Web,
+    Mcp,
     Projects,
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 5] = [
+const TABS: [(Tab, &str, Mdi); 6] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
+    (Tab::Mcp, "MCP", Mdi::Plug),
     (Tab::Projects, "Projects", Mdi::CodeBlockBraces),
     (Tab::General, "General", Mdi::Cog),
 ];
@@ -110,7 +114,22 @@ fn decimal(text: &str) -> Option<f64> {
 enum Probe {
     Idle,
     Testing,
-    Done(Result<usize, String>),
+    Done(Result<String, String>),
+}
+
+/// The lines of a field that holds a name and a value on each, or the first line that doesn't.
+fn pairs(text: &str, between: char) -> Result<BTreeMap<String, String>, String> {
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines
+        .map(|line| match line.split_once(between) {
+            Some((name, value)) if !name.trim().is_empty() => Ok((name.trim().to_string(), value.trim().to_string())),
+            _ => Err(line.to_string()),
+        })
+        .collect()
+}
+
+fn pair_lines(pairs: &BTreeMap<String, String>, between: &str) -> String {
+    pairs.iter().map(|(name, value)| format!("{name}{between}{value}")).collect::<Vec<_>>().join("\n")
 }
 
 /// The text fields of the dialog. They are made once; picking another server or expert loads
@@ -125,6 +144,16 @@ struct Fields {
     sampling: Vec<Entity<InputState>>,
     searxng_url: Entity<InputState>,
     tinyfish_key: Entity<InputState>,
+    mcp_name: Entity<InputState>,
+    mcp_command: Entity<InputState>,
+    mcp_args: Entity<TextareaState>,
+    mcp_env: Entity<TextareaState>,
+    mcp_dir: Entity<InputState>,
+    mcp_url: Entity<InputState>,
+    mcp_headers: Entity<TextareaState>,
+    mcp_start: Entity<InputState>,
+    mcp_call: Entity<InputState>,
+    mcp_max: Entity<InputState>,
     image_mb: Entity<InputState>,
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
@@ -135,8 +164,10 @@ pub struct Settings {
     tab: Tab,
     server: usize,
     expert: usize,
+    mcp: usize,
     probe: Probe,
     expert_scroll: ScrollHandle,
+    mcp_scroll: ScrollHandle,
     fields: Fields,
     app: WeakEntity<HaicoView>,
     _subscriptions: Vec<Subscription>,
@@ -155,6 +186,10 @@ impl Settings {
             let placeholder = placeholder.to_string();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
+        let lines = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 6))
+        };
         let fields = Fields {
             server_name: input("", window, cx),
             server_url: input("http://localhost:1234", window, cx),
@@ -166,6 +201,16 @@ impl Settings {
             sampling: SAMPLING.iter().map(|_| input("Server default", window, cx)).collect(),
             searxng_url: input("https://searx.example.org", window, cx),
             tinyfish_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            mcp_name: input("", window, cx),
+            mcp_command: input("npx", window, cx),
+            mcp_args: lines("-y\n@modelcontextprotocol/server-everything", window, cx),
+            mcp_env: lines("API_KEY=…", window, cx),
+            mcp_dir: input("Your home folder", window, cx),
+            mcp_url: input("https://example.org/mcp", window, cx),
+            mcp_headers: lines("Authorization: Bearer …", window, cx),
+            mcp_start: input(&DEFAULT_START_SECS.to_string(), window, cx),
+            mcp_call: input("0", window, cx),
+            mcp_max: input(&DEFAULT_MAX_KB.to_string(), window, cx),
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
@@ -188,6 +233,13 @@ impl Settings {
         watch(&fields.expert_name, |s, v| s.with_expert(|x| x.name = v));
         watch(&fields.searxng_url, |s, v| s.draft.search.searxng_url = v);
         watch(&fields.tinyfish_key, |s, v| s.draft.search.tinyfish_key = v);
+        watch(&fields.mcp_name, |s, v| s.with_mcp(|x| x.name = v));
+        watch(&fields.mcp_command, |s, v| s.with_mcp(|x| x.command = v));
+        watch(&fields.mcp_dir, |s, v| s.with_mcp(|x| x.dir = v));
+        watch(&fields.mcp_url, |s, v| s.with_mcp(|x| x.url = v));
+        watch(&fields.mcp_start, |s, v| s.with_mcp(|x| x.start_secs = v.trim().parse().unwrap_or(DEFAULT_START_SECS)));
+        watch(&fields.mcp_call, |s, v| s.with_mcp(|x| x.call_secs = v.trim().parse().unwrap_or(0)));
+        watch(&fields.mcp_max, |s, v| s.with_mcp(|x| x.max_kb = v.trim().parse().unwrap_or(DEFAULT_MAX_KB)));
         watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
         watch(&fields.loop_limit, |s, v| s.draft.loop_limit = v.trim().parse().unwrap_or(DEFAULT_LOOP_LIMIT));
         watch(&fields.compact_at, |s, v| {
@@ -202,12 +254,31 @@ impl Settings {
                 }
             }));
         }
-        subscriptions.push(cx.subscribe(&fields.expert_prompt, |this: &mut Settings, state, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                let value = state.read(cx).value().to_string();
-                this.with_expert(|x| x.system_prompt = value);
+        let mut watch_lines = |state: &Entity<TextareaState>, write: fn(&mut Settings, String)| {
+            subscriptions.push(cx.subscribe(state, move |this: &mut Settings, state, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    let value = state.read(cx).value().to_string();
+                    write(this, value);
+                    cx.notify();
+                }
+            }));
+        };
+        watch_lines(&fields.expert_prompt, |s, v| s.with_expert(|x| x.system_prompt = v));
+        watch_lines(&fields.mcp_args, |s, v| {
+            let args = v.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+            s.with_mcp(|x| x.args = args)
+        });
+        // What can't be read stays in the field, which says so (`bad_line`).
+        watch_lines(&fields.mcp_env, |s, v| {
+            if let Ok(env) = pairs(&v, '=') {
+                s.with_mcp(|x| x.env = env)
             }
-        }));
+        });
+        watch_lines(&fields.mcp_headers, |s, v| {
+            if let Ok(headers) = pairs(&v, ':') {
+                s.with_mcp(|x| x.headers = headers)
+            }
+        });
 
         let server = config.servers.iter().position(|s| s.name == opts.server).unwrap_or(0);
         let expert = config.experts.iter().position(|x| x.name == opts.expert).unwrap_or(0);
@@ -216,8 +287,10 @@ impl Settings {
             tab,
             server,
             expert,
+            mcp: 0,
             probe: Probe::Idle,
             expert_scroll: ScrollHandle::new(),
+            mcp_scroll: ScrollHandle::new(),
             fields,
             app,
             _subscriptions: subscriptions,
@@ -236,6 +309,47 @@ impl Settings {
         if let Some(expert) = self.draft.experts.get_mut(self.expert) {
             edit(expert);
         }
+    }
+
+    fn with_mcp(&mut self, edit: impl FnOnce(&mut McpServer)) {
+        if let Some(server) = self.draft.mcp_servers.get_mut(self.mcp) {
+            edit(server);
+        }
+    }
+
+    /// The first line of the shown MCP server's environment or headers that can't be read.
+    fn bad_line(&self, cx: &App) -> Option<String> {
+        let server = self.draft.mcp_servers.get(self.mcp)?;
+        let read = |state: &Entity<TextareaState>, between| pairs(&state.read(cx).value(), between).err();
+        match server.kind {
+            McpKind::Command => read(&self.fields.mcp_env, '='),
+            McpKind::Http => read(&self.fields.mcp_headers, ':'),
+        }
+    }
+
+    /// Adds the servers whose JSON is on the clipboard.
+    fn paste_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        if text.trim().is_empty() {
+            return window.push_notification("Copy the server's JSON first, from its instructions", cx);
+        }
+        let servers = match mcp::from_json(&text) {
+            Ok(servers) => servers,
+            Err(why) => return window.push_notification(why, cx),
+        };
+        self.mcp = self.draft.mcp_servers.len();
+        for mut server in servers {
+            let (name, taken) = (server.name.clone(), |key: String| self.draft.mcp_servers.iter().any(|s| s.key() == key));
+            let mut n = 2;
+            while taken(server.key()) {
+                server.name = format!("{name}-{n}");
+                n += 1;
+            }
+            self.draft.mcp_servers.push(server);
+        }
+        self.probe = Probe::Idle;
+        self.load_fields(window, cx);
+        cx.notify();
     }
 
     /// Puts the selected server's and expert's values, and the rest, into the fields.
@@ -257,6 +371,17 @@ impl Settings {
         }
         set(&f.searxng_url, self.draft.search.searxng_url.clone(), window, cx);
         set(&f.tinyfish_key, self.draft.search.tinyfish_key.clone(), window, cx);
+        let mcp = self.draft.mcp_servers.get(self.mcp).cloned().unwrap_or_default();
+        set(&f.mcp_name, mcp.name, window, cx);
+        set(&f.mcp_command, mcp.command, window, cx);
+        set(&f.mcp_dir, mcp.dir, window, cx);
+        set(&f.mcp_url, mcp.url, window, cx);
+        set(&f.mcp_start, mcp.start_secs.to_string(), window, cx);
+        set(&f.mcp_call, mcp.call_secs.to_string(), window, cx);
+        set(&f.mcp_max, mcp.max_kb.to_string(), window, cx);
+        f.mcp_args.update(cx, |s, cx| s.set_value(mcp.args.join("\n"), window, cx));
+        f.mcp_env.update(cx, |s, cx| s.set_value(pair_lines(&mcp.env, "="), window, cx));
+        f.mcp_headers.update(cx, |s, cx| s.set_value(pair_lines(&mcp.headers, ": "), window, cx));
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
@@ -268,8 +393,10 @@ impl Settings {
             && self.draft.experts.get(self.expert).is_some_and(|x| (knob.get)(x).is_none())
     }
 
-    pub fn probe_result(&mut self, result: Result<usize, String>, cx: &mut Context<Self>) {
+    pub fn probe_result(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
         self.probe = Probe::Done(result);
+        // It comes in at the end of the form, and can take several lines.
+        self.mcp_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -289,6 +416,25 @@ impl Settings {
             self.tab = Tab::Experts;
             cx.notify();
             return false;
+        }
+        // The model and the chats know an MCP server by its key, which can be the same for two names.
+        let keys: Vec<String> = self.draft.mcp_servers.iter().map(McpServer::key).collect();
+        let keyless = self.draft.mcp_servers.iter().any(|s| mcp::slug(&s.name).is_empty());
+        if keyless || !names_ok(keys.iter().map(String::as_str).collect()) {
+            let text = "Each MCP server needs a name of its own, told apart by its letters a to z, digits and hyphens";
+            window.push_notification(text, cx);
+            self.tab = Tab::Mcp;
+            cx.notify();
+            return false;
+        }
+        if let Some(line) = self.bad_line(cx) {
+            window.push_notification(format!("This line has no name and value: {line}"), cx);
+            self.tab = Tab::Mcp;
+            cx.notify();
+            return false;
+        }
+        for s in &mut self.draft.mcp_servers {
+            s.name = s.name.trim().to_string();
         }
         for s in &mut self.draft.servers {
             s.name = s.name.trim().to_string();
@@ -349,6 +495,7 @@ impl Render for Settings {
             Tab::Servers => self.servers(&p, cx).into_any_element(),
             Tab::Experts => self.experts(&p, cx).into_any_element(),
             Tab::Web => self.web(&p, cx).into_any_element(),
+            Tab::Mcp => self.mcp(&p, cx).into_any_element(),
             Tab::Projects => self.projects(&p, cx).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
@@ -387,12 +534,7 @@ impl Settings {
         } else {
             "Works with llama.cpp, Ollama, vLLM, OpenRouter, OpenAI and others."
         };
-        let probe = match &self.probe {
-            Probe::Idle => None,
-            Probe::Testing => Some(("Testing…".to_string(), p.muted)),
-            Probe::Done(Ok(n)) => Some((format!("Connected · {n} model{}", if *n == 1 { "" } else { "s" }), p.plus)),
-            Probe::Done(Err(e)) => Some((e.clone(), p.danger)),
-        };
+        let probe = self.probe_line(p);
         let f = &self.fields;
         div().flex().flex_1().min_w_0().child(list).child(
             form()
@@ -424,9 +566,7 @@ impl Settings {
                                 cx.notify();
                             }
                         })))
-                        .when_some(probe, |d, (text, color)| {
-                            d.child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(color).child(text))
-                        })
+                        .children(probe)
                         .child(div().flex_1())
                         .child(Button::new("remove-server").small().label("Remove server").on_click(cx.listener(
                             |this, _, window, cx| {
@@ -490,21 +630,124 @@ impl Settings {
                     )),
                 ))
             });
-        div().flex().flex_1().min_w_0().child(list).child(
-            div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div().id("expert-form").size_full().overflow_y_scroll().track_scroll(&self.expert_scroll).child(form),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(Scrollbar::vertical(&self.expert_scroll).id("expert-scrollbar").mode(ScrollbarMode::Always)),
+        div().flex().flex_1().min_w_0().child(list).child(scrolled("expert", &self.expert_scroll, form))
+    }
+
+    /// How the last test of a server went.
+    fn probe_line(&self, p: &Palette) -> Option<Div> {
+        let (text, color) = match &self.probe {
+            Probe::Idle => return None,
+            Probe::Testing => ("Testing…".to_string(), p.muted),
+            Probe::Done(Ok(found)) => (found.clone(), p.plus),
+            Probe::Done(Err(e)) => (e.clone(), p.danger),
+        };
+        Some(div().flex_1().min_w_0().text_size(px(12.5)).text_color(color).child(text))
+    }
+
+    fn mcp(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let names: Vec<String> = self.draft.mcp_servers.iter().map(|s| s.name.clone()).collect();
+        let list = list_col(&names, self.mcp, "Add server", p, cx, |this, i| this.mcp = i, |this| {
+            this.draft.mcp_servers.push(McpServer { name: "new-server".into(), ..Default::default() });
+            this.mcp = this.draft.mcp_servers.len() - 1;
+        })
+        .child(
+            nav("paste-mcp".into(), Some((Mdi::Copy, p.accent_text)), "Paste JSON".into(), false, p)
+                .text_color(p.accent_text)
+                .on_click(cx.listener(|this, _, window, cx| this.paste_mcp(window, cx))),
+        );
+        let row = div().flex().flex_1().min_w_0().child(list);
+        let Some(server) = self.draft.mcp_servers.get(self.mcp) else {
+            return row.child(form().child(note(
+                "An MCP server gives the model tools from another program: a database, a browser, an issue tracker. Most \
+                 come with a piece of JSON to add to other apps: copy it and click Paste JSON.",
+                p,
+            )));
+        };
+        let command = server.kind == McpKind::Command;
+        let f = &self.fields;
+        let bad = self.bad_line(cx).map(|line| format!("Not a name and a value: {line}"));
+        // A field of one name and value a line, which says when a line isn't.
+        let listed = |label: &str, state: &Entity<TextareaState>, hint: &str| match &bad {
+            Some(bad) => field(label, Textarea::new(state), None, p)
+                .child(div().text_size(px(12.)).text_color(p.danger).child(bad.clone())),
+            None => field(label, Textarea::new(state), Some(hint), p),
+        };
+        let vars = "One per line. ${NAME} is replaced by that environment variable, so a secret needn't be kept here.";
+        let limit = |label: &str, state: &Entity<InputState>, hint: &str| {
+            div().flex_1().min_w_0().child(field(label, Input::new(state), Some(hint), p))
+        };
+        let form = form()
+            .pr(px(16.))
+            .child(field("Name", Input::new(&f.mcp_name), Some("Chats remember by it whether they have the server on."), p))
+            .child(field(
+                "Type",
+                segmented(
+                    "mcp-kind",
+                    &[("command", "Program on this computer"), ("http", "Address (HTTP)")],
+                    if command { "command" } else { "http" },
+                    p,
+                    cx,
+                    |this, v| this.with_mcp(|s| s.kind = if v == "http" { McpKind::Http } else { McpKind::Command }),
                 ),
-        )
+                None,
+                p,
+            ))
+            .map(|d| match command {
+                true => d
+                    .child(field("Command", Input::new(&f.mcp_command), Some("The program alone; it runs with your rights."), p))
+                    .child(field("Arguments", Textarea::new(&f.mcp_args), Some("One per line, without quotes."), p))
+                    .child(listed("Environment variables", &f.mcp_env, vars))
+                    .child(field(
+                        "Folder it runs in",
+                        Input::new(&f.mcp_dir),
+                        Some(
+                            "${workspaceFolder} stands for the project's folder, in the other fields too. A server that names \
+                             it runs once for each project, and in projects only.",
+                        ),
+                        p,
+                    )),
+                false => d
+                    .child(field("URL", Input::new(&f.mcp_url), None, p))
+                    .child(listed("Headers", &f.mcp_headers, vars)),
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(limit("Time to start (s)", &f.mcp_start, "npx and uvx download first"))
+                    .child(limit("Time for a call (s)", &f.mcp_call, "0 is no limit"))
+                    .child(limit("Longest result (KB)", &f.mcp_max, "The rest is cut, 0 is no limit")),
+            )
+            .child(note("Switch it on for a chat with the plug under the message box.", p))
+            // Above the buttons: beside them a list of tools had no room, and ran out of the pane.
+            .children(self.probe_line(p).map(|d| d.flex_none().pb(px(4.))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .mt(px(4.))
+                    .child(Button::new("test-mcp").small().label("Test").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(server) = this.draft.mcp_servers.get(this.mcp).cloned() {
+                            this.probe = Probe::Testing;
+                            _ = this.app.update(cx, |app, _| app.probe_mcp(server));
+                            cx.notify();
+                        }
+                    })))
+                    .child(div().flex_1())
+                    .child(Button::new("remove-mcp").small().label("Remove server").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            if this.mcp < this.draft.mcp_servers.len() {
+                                this.draft.mcp_servers.remove(this.mcp);
+                                this.mcp = this.mcp.saturating_sub(1);
+                                this.probe = Probe::Idle;
+                                this.load_fields(window, cx);
+                                cx.notify();
+                            }
+                        },
+                    ))),
+            );
+        row.child(scrolled("mcp", &self.mcp_scroll, form))
     }
 
     fn web(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -618,6 +861,17 @@ fn form() -> Div {
     div().flex_1().min_w_0().flex().flex_col().pl(px(14.)).pr(px(4.)).py(px(8.))
 }
 
+/// A form taller than the pane, with its scrollbar.
+fn scrolled(id: &str, handle: &ScrollHandle, form: impl IntoElement) -> impl IntoElement {
+    let id = |part: &str| SharedString::from(format!("{id}-{part}"));
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .child(div().id(id("form")).size_full().overflow_y_scroll().track_scroll(handle).child(form))
+        .child(div().absolute().inset_0().child(Scrollbar::vertical(handle).id(id("scrollbar")).mode(ScrollbarMode::Always)))
+}
+
 fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) -> Div {
     div()
         .flex()
@@ -662,7 +916,7 @@ fn list_col(
     cx: &mut Context<Settings>,
     select: fn(&mut Settings, usize),
     add: fn(&mut Settings),
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let accent = p.accent_text;
     div()
         .id("list-col")
@@ -740,7 +994,17 @@ fn segmented(
 #[cfg(test)]
 mod tests {
     // By name: GPUI brings a `test` macro of its own, which would take the place of the usual one.
-    use super::{Expert, SAMPLING, decimal};
+    use super::{Expert, SAMPLING, decimal, pair_lines, pairs};
+
+    #[test]
+    fn names_and_values_are_read_a_line_each() {
+        let text = "KEY=a=b\n\n  OTHER = c ";
+        let read = pairs(text, '=').unwrap();
+        assert_eq!((read["KEY"].as_str(), read["OTHER"].as_str()), ("a=b", "c"));
+        assert_eq!(pairs(&pair_lines(&read, "="), '=').unwrap(), read);
+        assert_eq!(pairs("Authorization: Bearer x:y", ':').unwrap()["Authorization"], "Bearer x:y");
+        assert_eq!(pairs("A=1\nnothing", '=').unwrap_err(), "nothing");
+    }
 
     #[test]
     fn each_sampling_field_reads_and_shows_its_own_number() {

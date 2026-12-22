@@ -17,7 +17,8 @@ use crate::controller::{
 };
 use crate::gate::{Answer, Approval};
 use crate::llm::ModelInfo;
-use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project, Store, Todo};
+use crate::mcp::{self, McpServer};
+use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project, Store, Todo, policy};
 use crate::tasks::Question;
 use gpui_kit::component::{
     Icon, IconNamed, WindowExt as _,
@@ -183,6 +184,8 @@ pub struct HaicoView {
     named: bool,
     pub opts: ChatOptions,
     pub models: HashMap<String, Models>,
+    /// The MCP servers that were started, for any chat.
+    pub mcp: Vec<mcp::Status>,
     pub attachments: Vec<Thumb>,
     pub filter: String,
     /// Reasoning and tool sections opened by hand ("chat:index", "chat:index:toolN"); all start
@@ -354,6 +357,7 @@ impl HaicoView {
             named: false,
             opts: ChatOptions::default(),
             models: HashMap::new(),
+            mcp: Vec::new(),
             attachments: Vec::new(),
             filter: String::new(),
             open: HashSet::new(),
@@ -528,6 +532,17 @@ impl HaicoView {
             Event::AskUndo { chat_id, files, then } => changes::ask_undo(chat_id, files, then, window, cx),
             Event::Probe(result) => {
                 if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    let result = result.map(|n| format!("Connected · {n} model{}", if n == 1 { "" } else { "s" }));
+                    settings.update(cx, |s, cx| s.probe_result(result, cx));
+                }
+            }
+            Event::Mcp(servers) => self.mcp = servers,
+            Event::McpProbe(result) => {
+                if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    let result = result.map(|tools| match tools.len() {
+                        0 => "Connected, but it has no tools".to_string(),
+                        n => format!("Connected · {n} tool{}: {}", if n == 1 { "" } else { "s" }, tools.join(", ")),
+                    });
                     settings.update(cx, |s, cx| s.probe_result(result, cx));
                 }
             }
@@ -559,6 +574,7 @@ impl HaicoView {
             Some("experts") => Some(settings::Tab::Experts),
             Some("web") => Some(settings::Tab::Web),
             Some("projects") => Some(settings::Tab::Projects),
+            Some("mcp") => Some(settings::Tab::Mcp),
             Some("general") => Some(settings::Tab::General),
             _ => None,
         };
@@ -842,6 +858,38 @@ impl HaicoView {
         cx.notify();
     }
 
+    /// Sets the policy of an MCP server or one of its tools. A server that is switched on starts
+    /// right away, for its tools to be seen before the model gets them.
+    pub fn set_mcp(&mut self, key: &str, value: Policy, cx: &mut Context<Self>) {
+        self.set_policy(key, value, cx);
+        match mcp::split(key) {
+            // Set to what its server has, it goes on following it.
+            Some((server, _)) if policy(&self.opts.policies, server) == value => {
+                self.opts.policies.remove(key);
+                self.sync_access();
+            }
+            None if value != Policy::Deny => self.start_mcp(key.to_string(), false),
+            _ => {}
+        }
+    }
+
+    pub fn start_mcp(&self, server: String, again: bool) {
+        self.send(UiCmd::StartMcp { server, project: self.project_dir().cloned(), again });
+    }
+
+    /// The MCP servers this chat has on. One that works in a project's folder counts in a project
+    /// only.
+    pub fn mcp_on(&self) -> impl Iterator<Item = &McpServer> {
+        let project = self.project_dir().is_some();
+        let on = |s: &&McpServer| policy(&self.opts.policies, &s.key()) != Policy::Deny;
+        self.config.mcp_servers.iter().filter(on).filter(move |s| project || !s.per_project())
+    }
+
+    /// How a server is doing, as far as this chat is concerned; None when it wasn't started.
+    pub fn mcp_status(&self, key: &str) -> Option<&mcp::Status> {
+        self.mcp.iter().find(|s| s.key == key && (s.project.is_none() || s.project.as_ref() == self.project_dir()))
+    }
+
     fn sync_access(&self) {
         if let Some(chat) = &self.chat {
             self.send(UiCmd::SetAccess {
@@ -1004,6 +1052,10 @@ impl HaicoView {
 
     pub fn probe(&self, server: crate::store::Server) {
         self.send(UiCmd::ProbeServer { server });
+    }
+
+    pub fn probe_mcp(&self, server: McpServer) {
+        self.send(UiCmd::ProbeMcp { server, project: self.project_dir().cloned() });
     }
 
     pub fn copy(text: &str, window: &mut Window, cx: &mut App) {

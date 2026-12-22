@@ -2,6 +2,7 @@
 //! sidebar's folders (`folders.json`) in the app's data directory. A chat's images are files in
 //! `chats/<id>/`, and its messages name them.
 
+use crate::mcp::{self, McpServer};
 use crate::shell::ShellChoice;
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -43,11 +44,19 @@ pub fn default_policy(tool: &str) -> Policy {
         "todo_write" | "ask_user" => Policy::Allow,
         // What a sub-agent does is cleared call by call, and its writes as writes (`gate.rs`).
         "sub_agent" => Policy::Allow,
+        server if mcp::is_key(server) => Policy::Deny,
         _ => Policy::Ask,
     }
 }
 
 pub fn policy(policies: &Policies, tool: &str) -> Policy {
+    // An MCP tool goes by its server until it is set by itself, and is off with it.
+    if let Some((server, _)) = mcp::split(tool) {
+        return match policy(policies, server) {
+            Policy::Deny => Policy::Deny,
+            all => policies.get(tool).copied().unwrap_or(all),
+        };
+    }
     match policies.get(tool) {
         Some(policy) => *policy,
         // Until it is set by itself: a chat saved before the tool existed may have writing
@@ -177,6 +186,9 @@ pub struct Config {
     /// on the model counts (`Config::at_once`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sub_agents: Vec<AtOnce>,
+    /// The MCP servers a chat can switch on (`mcp.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
 }
 
 /// Kept per model as well as per server: on one LM Studio a sparse model does twice the work in
@@ -212,6 +224,7 @@ impl Default for Config {
                 ..Default::default()
             }],
             sub_agents: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }

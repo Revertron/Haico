@@ -11,6 +11,7 @@ use crate::files;
 use crate::gate::{Access, Answer, Approval, Gate, SharedAccess, Stage};
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
+use crate::mcp::{self, McpServer};
 use crate::mention;
 use crate::project;
 use crate::request;
@@ -111,6 +112,11 @@ pub enum UiCmd {
     SetAccess { chat_id: String, mode: Mode, policies: Policies },
     /// How many sub-agents a model runs at once; None goes by what its server says.
     SetAtOnce { server: String, model: String, at_once: Option<usize> },
+    /// Starts an MCP server, by its key, for this project or for a chat without one; `again` stops
+    /// it first.
+    StartMcp { server: String, project: Option<PathBuf>, again: bool },
+    /// Tries an MCP server that is being set up.
+    ProbeMcp { server: McpServer, project: Option<PathBuf> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -170,6 +176,10 @@ pub enum Event {
     Toast(String),
     /// The answer to `UiCmd::ProbeServer`: how many models the server listed.
     Probe(Result<usize, String>),
+    /// The MCP servers that were started, as they are now.
+    Mcp(Vec<mcp::Status>),
+    /// The answer to `UiCmd::ProbeMcp`: the names of its tools.
+    McpProbe(Result<Vec<String>, String>),
     /// A chat now waits for the user's answer about a call, or no longer does.
     Approval { chat_id: String, approval: Option<Approval> },
     /// The messages waiting in a chat.
@@ -411,6 +421,7 @@ pub struct Controller {
     events: UnboundedSender<Event>,
     tx: UnboundedSender<Input>,
     web: WebTools,
+    mcp: mcp::Hub,
     /// Context window by (server, model id), from the last model listing.
     context_lengths: HashMap<(String, String), u64>,
     /// The requests a model takes at once by (server, model id), where the server has said so.
@@ -426,6 +437,8 @@ impl Controller {
         let projects = store.load_projects(&mut chats);
         let mut folders = store.load_folders();
         sort_folders(&mut folders);
+        let mcp = mcp::Hub::new(events.clone());
+        mcp.configure(&config.mcp_servers);
         Controller {
             store,
             config,
@@ -449,6 +462,7 @@ impl Controller {
             events,
             tx,
             web: WebTools::new(),
+            mcp,
             context_lengths: HashMap::new(),
             parallel: HashMap::new(),
             slots: HashMap::new(),
@@ -937,6 +951,7 @@ impl Controller {
                 self.config = config;
                 self.save_config();
                 self.fit_slots();
+                self.mcp.configure(&self.config.mcp_servers);
                 self.emit(Event::Config(self.config.clone()));
             }
             UiCmd::SetTheme { theme } => {
@@ -1005,6 +1020,15 @@ impl Controller {
                 self.config.set_at_once(&server, &model, at_once);
                 self.save_config();
                 self.fit_slots();
+            }
+            UiCmd::StartMcp { server, project, again: true } => self.mcp.restart(&server, project.as_deref()),
+            // Why it can't be is in the menu it was asked from.
+            UiCmd::StartMcp { server, project, again: false } => drop(self.mcp.start(&server, project.as_deref())),
+            UiCmd::ProbeMcp { server, project } => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(Event::McpProbe(mcp::probe(server, project).await));
+                });
             }
             UiCmd::SetAccess { chat_id, mode, policies } => {
                 if let Some(access) = self.access.get(&chat_id) {
@@ -1605,6 +1629,11 @@ impl Controller {
             compact_at: self.config.compact_at,
         });
         let seen = self.seen.entry(chat_id.to_string()).or_default().clone();
+        // One that works in a project's folder may be on here from a project's chat, whose choices
+        // a new chat starts with.
+        let fits = |s: &&McpServer| chat.project.is_some() || !s.per_project();
+        let mcp_servers = self.config.mcp_servers.iter().filter(fits).map(McpServer::key);
+        let mcp_servers = mcp_servers.filter(|key| policy(&options.policies, key) != Policy::Deny).collect();
         let runner = Runner {
             tx: self.tx.clone(),
             store: self.store.clone(),
@@ -1620,6 +1649,7 @@ impl Controller {
                 model: chat.model.clone(),
                 project: chat.project.clone(),
                 seen: seen.clone(),
+                mcp: Default::default(),
                 agent: None,
             },
             web: self.web.clone(),
@@ -1633,8 +1663,11 @@ impl Controller {
                 shell: shell.clone(),
                 jobs: self.jobs.entry(chat_id.to_string()).or_default().clone(),
                 seen,
+                mcp: Default::default(),
             },
             helpers,
+            mcp_servers,
+            mcp: self.mcp.clone(),
             ask_git: chat.project.clone().filter(|_| chat.git.is_none()),
             loop_limit: self.config.loop_limit,
             only_compact,

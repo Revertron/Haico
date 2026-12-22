@@ -18,6 +18,7 @@ use crate::files::{self, APPEND, Record, WRITES, Written};
 use crate::gate::Gate;
 use crate::llm::{Client, Reply};
 use crate::markdown::split_think;
+use crate::mcp;
 use crate::project::{join, today};
 use crate::request;
 use crate::store::{Chat, DEFAULT_COMPACT_AT, Expert, Message, Server, Step, Store, ToolCall, fallback_title};
@@ -65,7 +66,7 @@ pub fn has_tools(enabled: &[String]) -> bool {
 
 /// The tool as the model is offered it. `at_once` is told so that a model whose helpers take
 /// turns doesn't split work up to save time.
-pub fn definition(at_once: usize, enabled: &[String]) -> Value {
+pub fn definition(at_once: usize, enabled: &[String], mcp: &[mcp::Tool]) -> Value {
     let on = |name: &str| enabled.iter().any(|n| n == name);
     let mut can: Vec<String> = Vec::new();
     if on("read_file") {
@@ -76,6 +77,10 @@ pub fn definition(at_once: usize, enabled: &[String]) -> Value {
     }
     if on("web_search") || on("web_get") || on("web_fetch") {
         can.push("look things up on the web".into());
+    }
+    let lent: Vec<String> = mcp.iter().filter(|t| t.read_only && on(&t.name)).map(|t| t.name.clone()).collect();
+    if !lent.is_empty() {
+        can.push(format!("use {}", join(&lent)));
     }
     let pace = match at_once {
         0 | 1 => "Sub-agents run one at a time here, so they save your context, not time.".to_string(),
@@ -332,9 +337,11 @@ pub struct Agent<'a> {
 }
 
 /// The chat's setup as a helper gets it. What it reads is its own: the chat's model has not seen
-/// those files, and must not replace one as if it had.
+/// those files, and must not replace one as if it had. Of the MCP tools it gets those that only
+/// read: what the others change, no `write_to` holds to a place.
 pub fn setup(of: &Setup, task: &Task) -> Setup {
-    let offered = |n: &&String| TOOLS.contains(&n.as_str()) && (task.may_write() || !WRITES.contains(&n.as_str()));
+    let reads = |n: &String| of.mcp.iter().any(|t| t.name == *n && t.read_only);
+    let offered = |n: &&String| reads(n) || TOOLS.contains(&n.as_str()) && (task.may_write() || !WRITES.contains(&n.as_str()));
     Setup {
         enabled: of.enabled.iter().filter(offered).cloned().collect(),
         search: of.search.clone(),
@@ -344,6 +351,7 @@ pub fn setup(of: &Setup, task: &Task) -> Setup {
         shell: of.shell.clone(),
         jobs: Default::default(),
         seen: Default::default(),
+        mcp: of.mcp.clone(),
     }
 }
 
@@ -381,7 +389,7 @@ impl Agent<'_> {
 
     async fn work(&self, record: Record, steps: &mut usize) -> Result<String, String> {
         let system = self.prompt();
-        let tools = tools::definitions(&self.setup.enabled, &self.setup.shell);
+        let tools = self.setup.definitions();
         let mut chat = self.helpers.chat.clone();
         chat.messages.push(Message::user(self.task.task.clone(), Vec::new()));
         let mut guard = LoopGuard::new(self.loop_limit);
@@ -658,10 +666,10 @@ mod tests {
     fn the_model_is_told_how_many_run_and_offered_writing_only_with_it() {
         let enabled = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let web = enabled(&["web_search", NAME]);
-        let one = definition(1, &web)["function"].clone();
+        let one = definition(1, &web, &[])["function"].clone();
         assert!(one["description"].as_str().unwrap().contains("one at a time"));
         assert!(one["parameters"]["properties"]["write_to"].is_null());
-        let four = definition(4, &enabled(&["read_file", "write_file"]))["function"].clone();
+        let four = definition(4, &enabled(&["read_file", "write_file"]), &[])["function"].clone();
         assert!(four["description"].as_str().unwrap().contains("Up to 4"));
         assert!(four["parameters"]["properties"]["write_to"].is_object());
         assert!(has_tools(&web) && !has_tools(&enabled(&["write_file", "todo_write"])));

@@ -16,6 +16,7 @@ A few things that make everyday use nicer:
 - **Experts** are saved presets: a system prompt plus optional sampling settings (temperature, top P, top K, min P, penalties, seed). Make one for coding, one for translation, one for whatever you do often.
 - **Show it pictures.** Attach an image, paste a screenshot or just drop a file onto the window, if the model can see.
 - **Let it look things up.** The web tools are off until you allow them in the **Manual** / **Auto** menu at the bottom of the message box; then the model can search the web and read pages before answering. Searches go through DuckDuckGo out of the box; you can switch to your own SearxNG or to TinyFish in Settings.
+- **Plug in more tools with MCP.** Add MCP servers in Settings, as a program on your computer or an HTTP address; the JSON from a server's instructions can be pasted as it is. Then switch them on with the plug under the message box, for each chat by itself: a server, or any one of its tools, can be set to Allow, Ask or Off. New chats in a project start with what its last chat had on. Haico uses the servers' tools (not their prompts or resources), and can't sign in to a server through the browser; one that takes a token gets it in a header.
 - **Split work between sub-agents.** The model can hand parts of a task to helpers that each start with an empty context and come back with a short report, so its own context stays small. It tells each one where to write its files; you approve that once per helper, and the files show up among the changes, where you can undo them. Helpers can't overwrite each other's files, but they can all add their findings to a shared one. How many run at the same time depends on the model: Haico goes by the slots LM Studio loaded it with, or by the number you set in the model menu.
 - **Work on a project.** Point Haico at a folder and the model can look through its files, edit them and run commands there. Reading is allowed from the start; edits and commands wait for your approval, or, in Auto mode, for a safety check by the model itself. You can set each tool to Allow, Ask or Deny. It follows the project's `AGENTS.md` or `CLAUDE.md`, keeps a task list you can watch, and can ask you when a decision is yours. A project can hold as many chats as you like, and they can work at the same time. Type **@** to name a file or folder: its contents go along with your message.
 - **See and undo what it changed.** Every reply that changed files says which, a side panel shows the whole diff, and one click puts the files back to how they were before that reply. (Files changed by commands it ran are not covered.)
@@ -40,7 +41,7 @@ Haico currently runs on Windows (it's tested on Windows 11). It's a single file,
 
 To use another server, open Settings and add it with its address and API key. Anything that offers an OpenAI-style `/v1/chat/completions` endpoint works.
 
-Your chats and settings live in `%APPDATA%\haico_agent`. API keys are kept there in plain text, so treat that folder accordingly.
+Your chats and settings live in `%APPDATA%\haico_agent`. API keys are kept there in plain text, and so are the variables and headers of MCP servers, so treat that folder accordingly.
 
 ## Building it yourself
 
@@ -70,6 +71,6 @@ To check the interface without clicking through it, set these environment variab
 - `HAICO_OPEN` opens a chat by its id, or the newest one with `first`. Add `HAICO_TOP=1` to start at the top of it.
 - `HAICO_PROJECT` opens a folder as a project and starts a chat in it.
 - `HAICO_SEND` sends a message.
-- `HAICO_SETTINGS` opens Settings on a tab: `servers`, `experts`, `web`, `projects` or `general`.
+- `HAICO_SETTINGS` opens Settings on a tab: `servers`, `experts`, `web`, `mcp`, `projects` or `general`.
 
 They work on your real chats. To keep those out of it, point `APPDATA` at another folder first.

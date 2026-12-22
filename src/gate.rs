@@ -92,6 +92,8 @@ pub struct Gate {
     pub project: Option<PathBuf>,
     /// What the model has read, which decides whether a write would go through.
     pub seen: SharedSeen,
+    /// The tools of the chat's MCP servers, for the reviewer to know what they do.
+    pub mcp: Arc<Vec<crate::mcp::Tool>>,
     /// None for the chat's own calls.
     pub agent: Option<ForAgent>,
 }
@@ -221,7 +223,10 @@ impl Gate {
         args: &Value,
         diff: Option<&str>,
     ) -> Result<Result<(), String>, String> {
-        let evidence = audit::evidence(tool, args, self.project.as_deref(), diff);
+        let mut evidence = audit::evidence(tool, args, self.project.as_deref(), diff);
+        if let Some(tool) = self.mcp.iter().find(|t| t.name == tool) {
+            evidence.push_str(&tool.for_reviewer());
+        }
         let remembered = self.access.lock().unwrap().reviews.get(&evidence);
         let verdict = match remembered {
             Some(reason) => audit::Verdict { allow: true, reason },
@@ -304,7 +309,7 @@ fn title(tool: &str, args: &Value, new_file: bool) -> String {
             // Where is in the detail: the title is cut to one line, and has to be read in full.
             _ => format!("Let sub-agent “{}” write files?", crate::agent::title(args)),
         },
-        other => format!("Use {other}?"),
+        other => format!("Use {}?", crate::mcp::shown(other).as_deref().unwrap_or(other)),
     }
 }
 
@@ -333,6 +338,7 @@ mod tests {
             model: "m".into(),
             project: Some(project()),
             seen: SharedSeen::default(),
+            mcp: Default::default(),
             agent: None,
         };
         (gate, rx)

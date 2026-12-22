@@ -35,7 +35,7 @@ pub const ALL: [&str; 3] = ["web_search", "web_get", "web_fetch"];
 /// The definitions of the enabled tools, in the OpenAI `tools` format. Each description only
 /// points at tools that are on: a model told to "read it with web_get" calls web_get whether
 /// it was offered or not.
-pub fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
+fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
     let on = |name: &str| enabled.iter().any(|n| n == name);
     let (get, fetch) = (on("web_get"), on("web_fetch"));
     let mut list = Vec::new();
@@ -125,6 +125,19 @@ pub struct Setup {
     pub jobs: command::SharedJobs,
     /// What the model has read of the project's files.
     pub seen: crate::seen::SharedSeen,
+    /// The tools of the chat's MCP servers; `enabled` names the ones that are on.
+    pub mcp: Arc<Vec<crate::mcp::Tool>>,
+}
+
+impl Setup {
+    /// The definitions of all the tools it has on, but for `sub_agent`.
+    pub fn definitions(&self) -> Value {
+        let mut list = definitions(&self.enabled, &self.shell);
+        if let Some(list) = list.as_array_mut() {
+            list.extend(self.mcp.iter().filter(|t| self.enabled.contains(&t.name)).map(|t| t.schema.clone()));
+        }
+        list
+    }
 }
 
 /// A project's command tools, which `call` runs in its folder.
@@ -177,6 +190,9 @@ pub fn label(name: &str, arguments: &str) -> String {
     if name == crate::agent::NAME {
         return crate::agent::title(&args);
     }
+    if crate::mcp::split(name).is_some() {
+        return crate::mcp::label(&args);
+    }
     let key = label_key(name);
     match args[key].as_str() {
         Some(value) => value.to_string(),
@@ -189,6 +205,10 @@ pub fn label(name: &str, arguments: &str) -> String {
 /// label's string once its closing quote has arrived. Models write the path or URL first, so
 /// it shows long before a big `content` is done.
 pub fn partial_label(name: &str, arguments: &str) -> Option<String> {
+    // Which of its arguments tell what an MCP call is about, nobody knows; which tool it is helps.
+    if let Some(tool) = crate::mcp::shown(name) {
+        return Some(tool);
+    }
     let key = format!("\"{}\"", label_key(name));
     let rest = arguments[arguments.find(&key)? + key.len()..].trim_start();
     let mut chars = rest.strip_prefix(':')?.trim_start().strip_prefix('"')?.chars();
@@ -250,6 +270,10 @@ impl WebTools {
                 command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
                 _ => files::call(root, name, &args, &setup.seen, record).await,
             };
+        }
+        if let Some(tool) = setup.mcp.iter().find(|t| t.name == name) {
+            // Boxed: rmcp's future is big enough to overflow the stack in a debug build.
+            return Box::pin(tool.call(args)).await;
         }
         let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
         match name {
@@ -625,7 +649,7 @@ fn blocked_reason(status: reqwest::StatusCode, headers: &reqwest::header::Header
     (!status.is_success()).then(|| format!("the server answered HTTP {status}"))
 }
 
-fn truncate_at_boundary(s: &str, max: usize) -> &str {
+pub fn truncate_at_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }

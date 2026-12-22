@@ -6,7 +6,8 @@ use crate::agent::{self, Agent, Claims, Helpers, Task};
 use crate::controller::Input;
 use crate::gate::{ForAgent, Gate};
 use crate::llm::{self, Chunk, Client};
-use crate::store::{Stats, Store, ToolCall};
+use crate::mcp;
+use crate::store::{Policy, Stats, Store, ToolCall, policy};
 use crate::tasks;
 use crate::tools::{self, WebTools};
 use serde_json::Value;
@@ -31,6 +32,10 @@ pub struct Runner {
     pub setup: tools::Setup,
     /// Set when the model is offered sub-agents.
     pub helpers: Option<Helpers>,
+    /// The MCP servers the chat has on, by key, and where they run. Their tools join `setup` once
+    /// they have started, which can take a while.
+    pub mcp_servers: Vec<String>,
+    pub mcp: mcp::Hub,
     /// The project's folder when its git state is still to be found out.
     pub ask_git: Option<std::path::PathBuf>,
     pub loop_limit: u64,
@@ -59,7 +64,7 @@ pub enum Next {
 }
 
 impl Runner {
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         if self.only_compact {
             if let Some(Next::Compact { at, body }) = self.next(Need::Compaction).await {
                 self.compact(at, body).await;
@@ -67,10 +72,23 @@ impl Runner {
             let _ = self.tx.send(Input::Freed { chat_id: self.chat_id.clone() });
             return;
         }
+        self.add_mcp_tools().await;
         let result = self.rounds().await;
         if let Some(result) = result {
             let _ = self.tx.send(Input::Done { chat_id: self.chat_id.clone(), result });
         }
+    }
+
+    async fn add_mcp_tools(&mut self) {
+        if self.mcp_servers.is_empty() {
+            return;
+        }
+        let tools = self.mcp.offer(&self.mcp_servers, self.setup.project.as_deref()).await;
+        let policies = self.gate.access.lock().unwrap().policies.clone();
+        let on = tools.iter().map(|t| t.name.clone()).filter(|n| policy(&policies, n) != Policy::Deny);
+        self.setup.enabled.extend(on);
+        self.setup.mcp = Arc::new(tools);
+        self.gate.mcp = self.setup.mcp.clone();
     }
 
     /// The turn's end: its last reply, or why there is none. None when the chat is gone.
@@ -82,9 +100,9 @@ impl Runner {
         }
         let offered = !self.setup.enabled.is_empty();
         // Made once: tools that changed halfway would have the server read everything again.
-        let mut definitions = tools::definitions(&self.setup.enabled, &self.setup.shell);
+        let mut definitions = self.setup.definitions();
         if let (Some(helpers), Some(list)) = (&self.helpers, definitions.as_array_mut()) {
-            list.push(agent::definition(helpers.slots.limit(), &self.setup.enabled));
+            list.push(agent::definition(helpers.slots.limit(), &self.setup.enabled, &self.setup.mcp));
         }
         let mut guard = LoopGuard::new(self.loop_limit);
         // Set when a request was refused for its length, with the refusal, until one goes through.

@@ -58,7 +58,7 @@ pub fn scope(tool: &str, args: &Value) -> Scope {
         "web_search" => Scope { keys: vec![tool.into()], label: "Allow all web searches".into() },
         "web_get" => Scope { keys: vec![tool.into()], label: "Allow all page reads".into() },
         "web_fetch" => Scope { keys: vec![tool.into()], label: "Allow all page extractions".into() },
-        _ => Scope { keys: vec![tool.into()], label: format!("Allow all '{tool}' calls") },
+        _ => Scope { keys: vec![tool.into()], label: format!("Allow all '{}' calls", crate::mcp::shown(tool).as_deref().unwrap_or(tool)) },
     }
 }
 
