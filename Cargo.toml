@@ -1,13 +1,13 @@
 [package]
 name = "haico_agent"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by GPUI."
 
 [dependencies]
 # The UI: GPUI with gpui-component's widgets, pinned together (gpui 0.3.0). Pinned exactly
 # while gpui-kit's API still moves between releases. `syntect` highlights fenced code.
-gpui-kit = { version = "=1.0.0", features = ["syntect"] }
+gpui-kit = { version = "=1.1.0", features = ["syntect"] }
 # Math in replies: RaTeX is a KaTeX port in pure Rust; the fonts are embedded so a formula
 # looks the same on every machine.
 ratex-parser = "0.1.16"
@@ -27,7 +27,7 @@ reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "brotli", "
 scraper = "0.29"
 ego-tree = "0.11"
 html2text = "0.17.1"
-dom_smoothie = "0.19"
+dom_smoothie = "0.20.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
@@ -46,14 +46,13 @@ similar = "3.2.1"
 raw-window-handle = "0.6"
 # A job object that kills a project's commands and background jobs when the app exits, and
 # the title bar's dark mode (Dwm).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.
 winresource = "0.1"
 
 [profile.release]
-opt-level = "s"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
