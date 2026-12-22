@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::store::{Server, ServerKind};
-use crate::testserver::{Say, Served, serve};
+use crate::testserver::{Say, Served, serve, serve_by};
 use std::path::Path;
 
 /// A running controller, driven the way the view drives it.
@@ -451,4 +451,200 @@ async fn the_user_is_told_when_a_turn_ends_or_needs_them() {
     app.say(&chat, "more");
     let (_, why, text) = app.until(told).await;
     assert!(why == Why::Failed && text.contains("out of luck"), "{text}");
+}
+
+/// Has the model start these sub-agents, as (title, write_to with commas between places), and
+/// answer once they are back.
+fn hands_over(agents: &'static [(&'static str, Option<&'static str>)], helper: fn(&str, usize) -> Say) -> (Served, Arc<std::sync::Mutex<usize>>) {
+    serve_by(move |body| {
+        let messages = body["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap_or_default();
+        if system.starts_with("Write a title") {
+            return Say::Text("A title");
+        }
+        if system.starts_with("You are a sub-agent") {
+            // Which it is, and how many results it has seen.
+            return helper(messages[1]["content"].as_str().unwrap(), messages.iter().filter(|m| m["role"] == "tool").count());
+        }
+        if messages.last().unwrap()["role"] == "tool" {
+            return Say::Text("all in");
+        }
+        let call = |(title, place): &(&str, Option<&str>)| {
+            let mut args = json!({ "title": title, "task": title });
+            if let Some(place) = place {
+                args["write_to"] = json!(place.split(',').collect::<Vec<_>>());
+            }
+            ("sub_agent", args)
+        };
+        Say::Calls(agents.iter().map(call).collect())
+    })
+}
+
+fn write_out(path: String) -> Say {
+    Say::Calls(vec![("write_file", json!({ "path": path, "content": "found\n" }))])
+}
+
+#[tokio::test]
+async fn sub_agents_write_where_they_are_told_and_their_files_can_be_undone() {
+    let (served, _) = hands_over(&[("a", Some("out/a")), ("b", Some("out/b"))], |who, done| match done {
+        // Out of its place first, into the other's folder.
+        0 => write_out("out/astray.md".into()),
+        1 => write_out(format!("out/{who}/notes.md")),
+        _ => Say::Text("the report"),
+    });
+    let mut app = App::start("agents-write", &served, |_| {});
+    app.window(100_000);
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.idle().await;
+    assert!(!app.project().join("out/astray.md").exists());
+    for who in ["a", "b"] {
+        assert_eq!(text(&app.project(), &format!("out/{who}/notes.md")), "found\n");
+    }
+    let saved = app.saved(&chat);
+    assert_eq!((saved.messages.len(), saved.messages[2].content.as_str()), (3, "all in"));
+    for (call, who) in saved.messages[1].tool_calls.iter().zip(["a", "b"]) {
+        let result = call.result.as_deref().unwrap();
+        assert!(result.starts_with("the report") && result.contains(&format!("Files it wrote: out/{who}/notes.md")), "{result}");
+        let run = call.agent.as_ref().unwrap();
+        assert!(run.took_ms.is_some() && run.steps.iter().all(|s| s.done));
+        assert_eq!(run.steps.iter().map(|s| s.error).collect::<Vec<_>>(), [true, false]);
+    }
+    // The chat's model gets the reports and nothing of what led to them.
+    let asked = served.asked.lock().unwrap().clone();
+    let last = asked.iter().filter(|b| !b["messages"][0]["content"].as_str().unwrap().starts_with("You are a sub")).nth(1).unwrap();
+    assert!(!last.to_string().contains("astray"), "{last}");
+    // How full its context is comes with the last report, as with any round's last result.
+    let results: Vec<_> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+    let noted: Vec<_> = results.iter().map(|m| m["content"].as_str().unwrap().contains("[Context: ")).collect();
+    assert_eq!(noted, [false, true]);
+
+    app.ui(UiCmd::Undo { chat_id: chat.clone(), from: 0, sure: true });
+    app.until(|e| matches!(e, Event::Chat { .. }).then_some(())).await;
+    assert!(!app.project().join("out/a/notes.md").exists() && !app.project().join("out/b/notes.md").exists());
+}
+
+#[tokio::test]
+async fn sub_agents_share_a_folder_but_only_add_to_each_others_files() {
+    let agents = &[("a", Some("out")), ("b", Some("out")), ("c", Some("out/a.md,out/shared.md"))];
+    let (served, most) = hands_over(agents, |who, done| match (done, who) {
+        // The others ask later, so `a` has written the file by then.
+        (0, "a") => write_out("out/a.md".into()),
+        (0, _) => late(write_out("out/a.md".into())),
+        (1..=5, _) => {
+            let note = format!("{who}{done}");
+            Say::Calls(vec![("append_to_file", json!({ "path": "out/shared.md", "content": note }))])
+        }
+        _ => Say::Text("the report"),
+    });
+    let mut app = App::start("agents-share", &served, |c| c.set_at_once("s", "m", Some(3)));
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.idle().await;
+    assert_eq!(*most.lock().unwrap(), 3);
+    assert_eq!(std::fs::read_dir(app.project().join("out")).unwrap().count(), 2);
+    let mut lines: Vec<_> = text(&app.project(), "out/shared.md").lines().map(str::to_string).collect();
+    lines.sort();
+    let all: Vec<_> = ["a", "b", "c"].iter().flat_map(|who| (1..=5).map(move |n| format!("{who}{n}"))).collect();
+    assert_eq!(lines, all, "every line is there, and whole");
+    let saved = app.saved(&chat);
+    let errors: Vec<_> = saved.messages[1].tool_calls.iter().map(|c| c.agent.as_ref().unwrap().steps[0].error).collect();
+    assert_eq!(errors, [false, true, true]);
+
+    app.ui(UiCmd::Undo { chat_id: chat.clone(), from: 0, sure: true });
+    app.until(|e| matches!(e, Event::Chat { .. }).then_some(())).await;
+    assert_eq!(std::fs::read_dir(app.project().join("out")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn as_many_sub_agents_run_at_once_as_the_model_takes() {
+    let slow = |_: &str, _| late(Say::Text("the report"));
+    let four: &[_] = &[("a", None), ("b", None), ("c", None), ("d", None)];
+    // Not known, by the server's word, and by the user's over the server's.
+    for (n, (parallel, own, expected)) in [(None, None, 1), (Some(4), None, 4), (Some(4), Some(2), 2)].into_iter().enumerate() {
+        let (served, most) = hands_over(four, slow);
+        let mut app = App::start(&format!("agents-at-once-{n}"), &served, |c| c.set_at_once("s", "m", own));
+        let model = ModelInfo { id: "m".into(), parallel, loaded: true, ..Default::default() };
+        app.tx.send(Input::Models { server: "s".into(), result: Ok(vec![model]) }).ok().unwrap();
+        let chat = app.open_project().await;
+        app.say(&chat, "research");
+        app.idle().await;
+        assert_eq!(*most.lock().unwrap(), expected);
+        assert_eq!(app.saved(&chat).messages.last().unwrap().content, "all in");
+    }
+}
+
+#[tokio::test]
+async fn calls_of_several_sub_agents_wait_for_the_user_one_by_one() {
+    let (served, _) = hands_over(&[("a", None), ("b", None), ("c", None)], |who, done| match (done, who) {
+        (0, "c") => Say::Calls(vec![("run_command", json!({ "command": "cargo --version" }))]),
+        (0, _) => Say::Calls(vec![("run_command", json!({ "command": "git --version" }))]),
+        _ => Say::Text("the report"),
+    });
+    let mut app = App::start("agents-ask", &served, |c| c.set_at_once("s", "m", Some(3)));
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    let asked = |e: &Event| if let Event::Approval { approval: Some(a), .. } = e { Some((a.title.clone(), a.detail.clone())) } else { None };
+    let mut first = app.until(asked).await;
+    // All three have asked by the time the first is answered.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if first.1.starts_with("cargo") {
+        app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::Allow });
+        first = app.until(asked).await;
+        assert!(first.0.contains(" · Run this command?") && first.1.starts_with("git"), "{first:?}");
+        app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::AllowAll });
+    } else {
+        // Allowing every `git` command answers the other one that waits with it.
+        app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::AllowAll });
+        let next = app.until(asked).await;
+        assert!(next.1.starts_with("cargo"), "{next:?}");
+        app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::Allow });
+    }
+    app.idle().await;
+    let saved = app.saved(&chat);
+    for call in &saved.messages[1].tool_calls {
+        let step = &call.agent.as_ref().unwrap().steps[0];
+        assert!(step.verdict.as_ref().unwrap().allowed && call.verdict.is_none(), "{step:?}");
+    }
+}
+
+#[tokio::test]
+async fn stop_ends_the_sub_agents_with_the_turn() {
+    let (served, _) = hands_over(&[("a", Some("out"))], |_, _| late(write_out("out/late.md".into())));
+    let mut app = App::start("agents-stop", &served, |_| {});
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.until(|e| matches!(e, Event::Msg { msg, .. } if msg.tools.iter().any(|t| t.agent.is_some())).then_some(())).await;
+    app.ui(UiCmd::Stop { chat_id: chat.clone() });
+    app.idle().await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!app.project().join("out/late.md").exists());
+    let saved = app.saved(&chat);
+    let call = &saved.messages[1].tool_calls[0];
+    assert!(saved.messages[1].stopped && call.result.is_none() && call.agent.as_ref().unwrap().took_ms.is_none());
+}
+
+#[tokio::test]
+async fn a_sub_agent_that_goes_in_circles_has_to_report() {
+    let (served, _) = serve_by_loop();
+    let mut app = App::start("agents-loop", &served, |c| c.loop_limit = 3);
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.idle().await;
+    let result = app.saved(&chat).messages[1].tool_calls[0].result.clone().unwrap();
+    assert!(result.starts_with("what I have") && result.contains("made 3 tool calls"), "{result}");
+}
+
+/// A helper that lists the project until it is offered no tools.
+fn serve_by_loop() -> (Served, Arc<std::sync::Mutex<usize>>) {
+    serve_by(|body| {
+        let messages = body["messages"].as_array().unwrap();
+        let helper = messages[0]["content"].as_str().unwrap_or_default().starts_with("You are a sub-agent");
+        match (helper, body["tools"].is_array()) {
+            (true, true) => Say::Calls(vec![("list_dir", json!({}))]),
+            (true, false) => Say::Text("what I have"),
+            _ if messages.last().unwrap()["role"] == "tool" => Say::Text("done"),
+            _ => Say::Calls(vec![("sub_agent", json!({ "title": "a", "task": "a" }))]),
+        }
+    })
 }

@@ -5,7 +5,7 @@
 //! changes, which has to be in the file once, so it can't lose what the model doesn't know of.
 
 use crate::files::Written;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,8 @@ pub type SharedSeen = Arc<Mutex<Seen>>;
 #[derive(Default)]
 pub struct Seen {
     files: HashMap<PathBuf, Read>,
+    /// What append_to_file has added, by file and the text's hash.
+    added: HashSet<(PathBuf, u64)>,
     /// What the last call wrote, for the chat to record; taken as soon as the call is done.
     pub written: Option<Written>,
 }
@@ -102,8 +104,20 @@ impl Seen {
         Ok(())
     }
 
+    pub fn added(&mut self, file: &Path, text: &str) {
+        self.added.insert((file.to_path_buf(), hash(text.trim().as_bytes())));
+    }
+
+    /// Whether the model has added this text to the file before and it is still there. Models
+    /// make a round's writes a second time; a write_file does no harm then, but a sub-agent on
+    /// Qwen left its line in a shared file twice, where it could not take it out again.
+    pub fn has_added(&self, file: &Path, text: &str, on_disk: &str) -> bool {
+        self.added.contains(&(file.to_path_buf(), hash(text.trim().as_bytes()))) && on_disk.contains(text.trim())
+    }
+
     pub fn forget(&mut self) {
         self.files.clear();
+        self.added.clear();
     }
 }
 

@@ -155,6 +155,7 @@ fn label_key(name: &str) -> &'static str {
         "web_get" | "web_fetch" => "url",
         command::NAME | command::BACKGROUND => "command",
         tasks::ASK => "question",
+        crate::agent::NAME => "title",
         _ => "path",
     }
 }
@@ -172,6 +173,9 @@ pub fn label(name: &str, arguments: &str) -> String {
         let todos = tasks::todos(&args).unwrap_or_default();
         let done = todos.iter().filter(|t| t.status == crate::store::Status::Done).count();
         return format!("{done} of {} done", todos.len());
+    }
+    if name == crate::agent::NAME {
+        return crate::agent::title(&args);
     }
     let key = label_key(name);
     match args[key].as_str() {

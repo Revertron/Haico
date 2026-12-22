@@ -132,7 +132,7 @@ pub fn of_reply(messages: &[Rc<MessageView>], ix: usize, busy: bool) -> Option<C
         return None;
     }
     let from = (0..=ix).rev().find(|&i| user(i) == Some(true)).map_or(0, |i| i + 1);
-    let changes = |range: Range<usize>| messages[range].iter().flat_map(|m| &m.tools).filter_map(|t| t.change.as_ref());
+    let changes = |range: Range<usize>| messages[range].iter().flat_map(|m| &m.tools).flat_map(|t| &t.changes);
     let mut files: Vec<(String, usize, usize)> = Vec::new();
     let mut undone = true;
     for change in changes(from..ix + 1) {

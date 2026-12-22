@@ -1,18 +1,26 @@
-//! The file tools a project offers: `list_dir`, `glob`, `grep`, `read_file`, `write_file` and
-//! `edit_file`, confined to the project's folder. Adapted from haico's `tools/files.rs`;
-//! which files the model has read decides which it may replace (`seen.rs`).
+//! The file tools a project offers: `list_dir`, `glob`, `grep`, `read_file`, `write_file`,
+//! `edit_file` and `append_to_file`, confined to the project's folder. Adapted from haico's
+//! `tools/files.rs`; which files the model has read decides which it may replace (`seen.rs`).
 
 use crate::seen::{Seen, SharedSeen, Shown};
-use crate::store::Mention;
+use crate::store::{Mention, now_ms};
 use crate::tools::Output;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Every file tool, in the order they are offered.
-pub const ALL: [&str; 6] = ["list_dir", "glob", "grep", "read_file", "write_file", "edit_file"];
+pub const ALL: [&str; 7] = ["list_dir", "glob", "grep", "read_file", "write_file", "edit_file", APPEND];
+/// The ones that change files.
+pub const WRITES: [&str; 3] = ["write_file", "edit_file", APPEND];
+pub const APPEND: &str = "append_to_file";
+
+/// Held through every write, with the number of the last one. A write reads the file, works out
+/// the new contents and saves them: two sub-agents adding to one file at the same moment would
+/// each keep what was there before both, and an undo would bring back the wrong one.
+static WRITING: Mutex<u64> = Mutex::new(0);
 
 /// Lines read_file returns when the model does not ask for a number.
 const DEFAULT_LINES: usize = 2000;
@@ -85,6 +93,14 @@ pub fn definition(name: &str) -> Option<Value> {
             }),
             json!(["path", "old_string", "new_string"]),
         ),
+        APPEND => (
+            "Add text to the end of a file, starting on a new line. The file is created if it isn't there, and need not be read first. Nothing already in it changes, so this is the way to note findings as you go, and to add to a file that others add to as well.",
+            json!({
+                "path": { "type": "string", "description": "The file, relative to the project folder" },
+                "content": { "type": "string", "description": "The text to add" }
+            }),
+            json!(["path", "content"]),
+        ),
         _ => return None,
     };
     Some(json!({
@@ -103,6 +119,8 @@ pub struct Written {
     pub path: String,
     pub before: Option<Vec<u8>>,
     pub after: Vec<u8>,
+    /// Higher than that of every write before it.
+    pub at: u64,
 }
 
 /// Where a write is reported. Called on the thread that wrote: Stop drops the call's future,
@@ -144,6 +162,7 @@ fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, cance
         Err(e) => return Output::err(format!("The project folder {} can't be opened: {e}", root.display())),
     };
     let path = args["path"].as_str().map(str::trim).unwrap_or("");
+    let mut writing = WRITES.contains(&name).then(|| WRITING.lock().unwrap_or_else(|e| e.into_inner()));
     let result = match name {
         "list_dir" => list_dir(&real_root, if path.is_empty() { "." } else { path }),
         "glob" => glob(&real_root, if path.is_empty() { "." } else { path }, args, cancel),
@@ -151,8 +170,14 @@ fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, cance
         "read_file" => read_file(&real_root, path, args, &mut seen.lock().unwrap()),
         "write_file" => write_file(&real_root, path, args, &mut seen.lock().unwrap()),
         "edit_file" => edit_file(&real_root, path, args, &mut seen.lock().unwrap()),
+        APPEND => append_to_file(&real_root, path, args, &mut seen.lock().unwrap()),
         other => Err(format!("There is no tool named `{other}`.")),
     };
+    if let (Some(last), Some(written)) = (&mut writing, &mut seen.lock().unwrap().written) {
+        // From the clock, so the numbers go on rising after the app is started again.
+        **last = (**last + 1).max(now_ms() * 1000);
+        written.at = **last;
+    }
     result.map(Output::ok).unwrap_or_else(Output::err)
 }
 
@@ -495,6 +520,16 @@ pub fn preview(root: &Path, name: &str, args: &Value, seen: &SharedSeen) -> Resu
             let (_, shown, on_disk, edited, _) = plan_edit(&root, path, args, &seen.lock().unwrap())?;
             (shown, on_disk, edited, false)
         }
+        APPEND => {
+            let (file, shown, existing, added) = plan_append(&root, path, args)?;
+            let new = existing.is_none();
+            let before = existing.unwrap_or_default();
+            if seen.lock().unwrap().has_added(&file, &added, &before) {
+                return Err("It has been added already.".into());
+            }
+            let after = format!("{before}{added}");
+            (shown, before, after, new)
+        }
         other => return Err(format!("{other} changes no file.")),
     };
     // Both sides in LF: a CRLF file would otherwise show every line's ending as changed.
@@ -541,7 +576,60 @@ fn write_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<
     seen.wrote(&file, content.as_bytes());
     let verb = if existing.is_some() { "Replaced" } else { "Created" };
     let done = format!("{verb} {shown} ({} lines).", content.lines().count());
-    seen.written = Some(Written { path: shown, before: existing, after: content.into_bytes() });
+    seen.written = Some(Written { path: shown, before: existing, after: content.into_bytes(), at: 0 });
+    Ok(done)
+}
+
+/// Where append_to_file would write, its name in answers, the file's text now, and what would be
+/// added to it.
+fn plan_append(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, Option<String>, String), String> {
+    let (file, shown) = resolve(root, path)?;
+    let Some(content) = args["content"].as_str().filter(|c| !c.is_empty()) else {
+        return Err("append_to_file needs the `content` to add.".into());
+    };
+    let existing = match file.exists() {
+        true => Some(text_of(&file, &shown).map_err(|e| format!("ERROR: nothing was added. {e}"))?),
+        false => None,
+    };
+    let before = existing.as_deref().unwrap_or_default();
+    // Whole lines, or the next one to add to the file would go on in the middle of the last.
+    let start = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    let end = if content.ends_with('\n') { "" } else { "\n" };
+    let added = format!("{start}{content}{end}");
+    let added = with_line_endings(&added, dominant_line_ending(before)).into_owned();
+    Ok((file, shown, existing, added))
+}
+
+fn append_to_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<String, String> {
+    use std::io::Write;
+    let (file, shown, existing, added) = plan_append(root, path, args)?;
+    if seen.has_added(&file, &added, existing.as_deref().unwrap_or_default()) {
+        return Ok(format!("Nothing added: you have already added exactly this text to {shown}, and it is there."));
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Can't create the folder for {shown}: {e}"))?;
+    }
+    // Added to rather than written anew, so it can't undo what a command wrote in the meantime.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(added.as_bytes()))
+        .map_err(|e| format!("Can't write {shown}: {e}"))?;
+    seen.added(&file, &added);
+    let after = format!("{}{added}", existing.as_deref().unwrap_or_default());
+    let lines = added.trim_start_matches(['\r', '\n']).lines().count();
+    let done = match &existing {
+        Some(before) => {
+            seen.edited(&file, before.as_bytes(), after.as_bytes());
+            format!("Added {lines} line{} to {shown}, which now has {}.", if lines == 1 { "" } else { "s" }, after.lines().count())
+        }
+        None => {
+            seen.wrote(&file, after.as_bytes());
+            format!("Created {shown} ({lines} lines).")
+        }
+    };
+    seen.written = Some(Written { path: shown, before: existing.map(String::into_bytes), after: after.into_bytes(), at: 0 });
     Ok(done)
 }
 
@@ -551,7 +639,7 @@ fn edit_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<S
     std::fs::write(&file, &edited).map_err(|e| format!("{failed} Can't write it: {e}"))?;
     seen.edited(&file, before.as_bytes(), edited.as_bytes());
     let done = format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" });
-    seen.written = Some(Written { path: shown, before: Some(before.into_bytes()), after: edited.into_bytes() });
+    seen.written = Some(Written { path: shown, before: Some(before.into_bytes()), after: edited.into_bytes(), at: 0 });
     Ok(done)
 }
 
@@ -676,6 +764,33 @@ mod tests {
         assert!(resolve(&root, "src/../../outside.txt").unwrap_err().contains("outside"));
         assert!(resolve(&root, &std::env::temp_dir().display().to_string()).is_err());
         assert!(resolve(&root, "").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appending_adds_whole_lines_and_changes_nothing_else() {
+        let root = project("append");
+        let mut seen = Seen::default();
+        let mut add = |path: &str, text: &str| append_to_file(&root, path, &json!({ "content": text }), &mut seen);
+        assert!(add("out/notes.md", "one").unwrap().starts_with("Created out/notes.md"));
+        add("out/notes.md", "two\nthree\n").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("out/notes.md")).unwrap(), "one\ntwo\nthree\n");
+        // A file it has not read, in its own line endings, whose last line was left open.
+        std::fs::write(root.join("a.txt"), "x\r\ny").unwrap();
+        assert_eq!(add("a.txt", "z").unwrap(), "Added 1 line to a.txt, which now has 3.");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\r\ny\r\nz\r\n");
+        std::fs::write(root.join("blob.bin"), [0u8, 0xff, 0x80]).unwrap();
+        assert!(add("blob.bin", "z").is_err() && add("a.txt", "").is_err() && add("out", "z").is_err());
+        assert!(add("../outside.txt", "z").unwrap_err().contains("outside"));
+        // The same again, as models do: it is there once, until somebody takes it out.
+        assert!(add("a.txt", "z\n").unwrap().starts_with("Nothing added"));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\r\ny\r\nz\r\n");
+        std::fs::write(root.join("a.txt"), "x\r\n").unwrap();
+        assert!(add("a.txt", "z\n").unwrap().starts_with("Added 1 line"));
+        // It knows the file it made whole, and still nothing of the one it only added to.
+        let write = json!({ "content": "new\n" });
+        assert!(write_file(&root, "out/notes.md", &write, &mut seen).is_ok());
+        assert!(write_file(&root, "a.txt", &write, &mut seen).unwrap_err().contains("have not read it"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

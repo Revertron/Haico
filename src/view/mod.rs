@@ -978,6 +978,19 @@ impl HaicoView {
         cx.notify();
     }
 
+    /// How many sub-agents the chosen model runs at once when the user leaves it to the server.
+    pub fn auto_at_once(&self) -> Option<usize> {
+        crate::llm::answering(&self.models.get(&self.opts.server)?.list, &self.opts.model)?.parallel
+    }
+
+    /// Sets how many sub-agents the chosen model runs at once; None leaves it to the server.
+    pub fn set_at_once(&mut self, at_once: Option<usize>, cx: &mut Context<Self>) {
+        let (server, model) = (self.opts.server.clone(), self.opts.model.clone());
+        self.config.set_at_once(&server, &model, at_once);
+        self.send(UiCmd::SetAtOnce { server, model, at_once });
+        cx.notify();
+    }
+
     pub fn open_settings(&mut self, tab: settings::Tab, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
         let settings = cx.new(|cx| settings::Settings::new(self.config.clone(), &self.opts, tab, app, window, cx));

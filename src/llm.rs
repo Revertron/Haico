@@ -356,6 +356,7 @@ impl Client {
                     vision: m["capabilities"]["vision"].as_bool().unwrap_or(false),
                     reasoning: reasoning.unwrap_or_default(),
                     context_length: loaded_ctx.or(m["max_context_length"].as_u64()),
+                    parallel: instances.iter().find_map(|i| i["config"]["parallel"].as_u64()).map(|n| n as usize),
                     params: m["params_string"].as_str().map(str::to_string),
                     quant: m["quantization"]["name"].as_str().map(str::to_string),
                 })
@@ -376,8 +377,16 @@ pub struct ModelInfo {
     /// The levels the model's template accepts ("on", "off"), when the server says.
     pub reasoning: Vec<String>,
     pub context_length: Option<u64>,
+    /// The requests a loaded model takes at once, as it was loaded.
+    pub parallel: Option<usize>,
     pub params: Option<String>,
     pub quant: Option<String>,
+}
+
+/// The model of a list that answers a request naming `id`; one naming none goes to what the
+/// server has loaded.
+pub fn answering<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
+    models.iter().find(|m| if id.is_empty() { m.loaded } else { m.id == id })
 }
 
 #[cfg(test)]

@@ -47,6 +47,14 @@ pub fn scope(tool: &str, args: &Value) -> Scope {
         // A chat is one project, so a write approved anywhere in it is approved in all of it.
         "write_file" => Scope { keys: vec!["write_file".into()], label: "Allow all file writes in this project".into() },
         "edit_file" => Scope { keys: vec!["edit_file".into()], label: "Allow all file edits in this project".into() },
+        // Asked only for the files it may write, so what is allowed is writing them.
+        crate::agent::NAME => Scope {
+            keys: crate::files::WRITES.map(String::from).to_vec(),
+            label: "Allow all file writes and edits in this project".into(),
+        },
+        crate::files::APPEND => {
+            Scope { keys: vec![tool.into()], label: "Allow adding to any file in this project".into() }
+        }
         "web_search" => Scope { keys: vec![tool.into()], label: "Allow all web searches".into() },
         "web_get" => Scope { keys: vec![tool.into()], label: "Allow all page reads".into() },
         "web_fetch" => Scope { keys: vec![tool.into()], label: "Allow all page extractions".into() },

@@ -92,6 +92,13 @@ pub fn evidence(tool: &str, args: &Value, root: Option<&Path>, diff: Option<&str
     }
     let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
     evidence.push_str(&format!("\nArguments:\n{pretty}\n"));
+    if tool == crate::agent::NAME {
+        evidence.push_str(
+            "\nThis starts a helper that does the task by itself. Allowing it lets the helper create and change files \
+             inside `write_to`, which are paths in the project, without another review. Every command it wants to run is \
+             still reviewed on its own.\n",
+        );
+    }
 
     // A command that runs a script says nothing on its own: the model wrote the script, so the
     // file is the actual proposal. Sent whole: a truncated script is one whose interesting

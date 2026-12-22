@@ -1,6 +1,7 @@
 //! The composer under the transcript, with its option chips, and the status bar under it.
 
 use super::{HaicoView, Mdi, OpenChat, Palette, format_tokens, icon, icon_btn, mentions, settings, transcript::{COLUMN, SIDE}};
+use crate::agent;
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::store::{Mode, Policy, ServerKind, Status, policy};
@@ -32,13 +33,14 @@ const WEB_TOOLS: [(&str, &str, &str, Mdi); 3] = [
 ];
 
 /// A project's tools, listed only in a project.
-const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 8] = [
+const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 9] = [
     ("list_dir", "List folders", "See what is in a folder", Mdi::Folder),
     ("glob", "Find files", "By name pattern", Mdi::FolderSearch),
     ("grep", "Search contents", "Regular expressions across files", Mdi::FileSearch),
     ("read_file", "Read files", "", Mdi::FileDocument),
     ("edit_file", "Edit files", "Replace part of a file", Mdi::Pencil),
     ("write_file", "Write files", "Create or replace whole files", Mdi::FilePlus),
+    ("append_to_file", "Add to files", "At the end only; nothing is lost", Mdi::TextBoxPlus),
     ("run_command", "Run commands", "In the shell set in Settings", Mdi::Console),
     ("run_background", "Background jobs", "Dev servers, watchers; reading and stopping them never asks", Mdi::Console),
 ];
@@ -489,7 +491,7 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
     let trigger = chip("access", if auto { Mdi::Robot } else { Mdi::Hand }, if auto { "Auto" } else { "Manual" })
         .tooltip("Tools, and who approves them")
         .when(auto, |b| b.text_color(p.accent_text));
-    Popover::new("access-menu").trigger(trigger).content(move |_, _, cx| {
+    Popover::new("access-menu").trigger(trigger).content(move |_, window, cx| {
         let p = super::palette(cx);
         let popover = cx.entity();
         let Some(view) = app.upgrade() else { return div() };
@@ -497,6 +499,9 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         let (mode, policies) = (this.opts.mode, this.opts.policies.clone());
         let project = this.project_dir().is_some();
         let weak = view.downgrade();
+        // A project's list is taller than a small window, whose bottom cut the last switches off.
+        let room = window.viewport_size().height - px(48.);
+        let framed = move |list: Div| div().child(div().id("access-list").max_h(room).overflow_y_scroll().child(list));
         let mut list = div().w(px(420.)).flex().flex_col().child(menu_label("Approvals", &p));
         let pick_mode = |value: Mode| {
             let weak = weak.clone();
@@ -537,32 +542,38 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
             }
             list
         };
+        // Neither waits for approval itself: a question is one, and a sub-agent's calls are each
+        // cleared as the chat's own.
+        let on_off = [(Policy::Allow, "Allow"), (Policy::Deny, "Deny")];
+        let switch = |name: &'static str| {
+            let weak = weak.clone();
+            segmented(name, &on_off, policy(&policies, name), px(24.), &p, move |value: Policy| {
+                let weak = weak.clone();
+                move |cx: &mut App| {
+                    _ = weak.update(cx, |this, cx| this.set_policy(name, value, cx));
+                }
+            })
+        };
+        let helpers = tool_row(Mdi::Robot, "Sub-agents", "Do parts of a task on their own", &p)
+            .child(switch(agent::NAME));
         list = rows(list.child(menu_sep(&p)).child(menu_label("Web", &p)), &WEB_TOOLS);
         // A project's list is long enough to reach the window's bottom; the search settings
         // stay one click away in Settings.
         if project {
             let list = rows(list.child(menu_sep(&p)).child(menu_label("Project", &p)), &PROJECT_TOOLS);
-            let ask = |value: Policy| {
-                let weak = weak.clone();
-                move |cx: &mut App| {
-                    _ = weak.update(cx, |this, cx| this.set_policy(tasks::ASK, value, cx));
-                }
-            };
-            // Asking whether the model may ask would make no sense.
-            let on_off = [(Policy::Allow, "Allow"), (Policy::Deny, "Deny")];
-            return list.child(
+            return framed(list.child(helpers).child(
                 tool_row(Mdi::Help, "Ask you questions", "A question waits for your answer, in Auto too", &p)
-                    .child(segmented(tasks::ASK, &on_off, policy(&policies, tasks::ASK), px(24.), &p, ask)),
-            );
+                    .child(switch(tasks::ASK)),
+            ));
         }
         let app = view.downgrade();
-        list.child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
+        framed(list.child(helpers).child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
             move |_, window, cx| {
                 // Closed first: left open, the menu stayed on top of the settings dialog.
                 popover.update(cx, |s, cx| s.dismiss(window, cx));
                 _ = app.update(cx, |this, cx| this.open_settings(settings::Tab::Web, window, cx));
             },
-        ))
+        )))
     })
 }
 
@@ -674,11 +685,21 @@ fn approval_panel(view: &HaicoView, approval: Approval, p: &Palette, cx: &mut Co
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                // Only a first click counts: with several sub-agents the next question takes this
+                // one's place, and a double click would answer it unread.
                 .child(Button::new("approve").small().primary().label("Allow once").on_click(cx.listener(
-                    |this, _, window, cx| this.answer(Answer::Allow, window, cx),
+                    |this, click: &ClickEvent, window, cx| {
+                        if click.click_count() < 2 {
+                            this.answer(Answer::Allow, window, cx)
+                        }
+                    },
                 )))
                 .child(Button::new("approve-all").small().label(approval.allow_all.clone()).on_click(cx.listener(
-                    |this, _, window, cx| this.answer(Answer::AllowAll, window, cx),
+                    |this, click: &ClickEvent, window, cx| {
+                        if click.click_count() < 2 {
+                            this.answer(Answer::AllowAll, window, cx)
+                        }
+                    },
                 )))
                 .child(div().flex_1().min_w(px(120.)).child(Input::new(&view.reject_note).small()))
                 .child(Button::new("reject").small().danger().label("Reject").on_click(cx.listener(|this, _, window, cx| {
@@ -790,7 +811,7 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             if !loading && error.is_none() && shown.is_empty() {
                 rows = rows.child(menu_note("No models.", false, &p));
             }
-            menu = menu.child(rows);
+            menu = menu.child(rows).child(menu_sep(&p)).child(at_once_row(this, view.downgrade(), &p));
             if query.is_empty() {
                 let view = view.downgrade();
                 menu = menu.child(menu_sep(&p)).child(
@@ -804,6 +825,54 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             }
             menu
         })
+}
+
+/// How many sub-agents the chosen model runs at once: the server's number, or the user's.
+fn at_once_row(view: &HaicoView, weak: WeakEntity<HaicoView>, p: &Palette) -> impl IntoElement {
+    let p = *p;
+    let own = view.config.at_once(&view.opts.server, &view.opts.model);
+    let auto = view.auto_at_once();
+    let shown = own.or(auto).unwrap_or(1);
+    let sub = match (own, auto) {
+        (Some(_), _) => "Set by you for this model".to_string(),
+        (None, Some(n)) => format!("It is loaded with {n} slot{}", if n == 1 { "" } else { "s" }),
+        (None, None) => "The server doesn't say".to_string(),
+    };
+    let button = |id: &'static str, label: &'static str, value: Option<usize>, on: bool| {
+        let weak = weak.clone();
+        div()
+            .id(id)
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(3.5))
+            .cursor_pointer()
+            .text_color(p.text_2)
+            .hover(move |s| s.bg(p.hover).text_color(p.text))
+            .when(on, |d| d.bg(p.accent_soft).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
+            .child(label)
+            .on_click(move |_, _, cx| {
+                _ = weak.update(cx, |this, cx| this.set_at_once(value, cx));
+            })
+    };
+    tool_row(Mdi::Robot, "Sub-agents at once", &sub, &p).child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .bg(p.soft)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(5.))
+            .text_size(px(12.5))
+            .child(button("at-once-auto", "Auto", None, own.is_none()))
+            .child(button("at-once-less", "−", Some(shown.saturating_sub(1).max(1)), false))
+            .child(div().min_w(px(20.)).flex().justify_center().font_weight(FontWeight::MEDIUM).child(shown.to_string()))
+            .child(button("at-once-more", "+", Some(shown + 1), false)),
+    )
 }
 
 fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {

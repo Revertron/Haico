@@ -6,6 +6,7 @@
 
 use crate::audit::{self, ReviewCache};
 use crate::controller::Input;
+use crate::files::WRITES;
 use crate::llm::Client;
 use crate::permissions::{self, Grants};
 use crate::seen::SharedSeen;
@@ -48,6 +49,8 @@ pub struct Approval {
     pub allow_all: String,
     /// Why the user is asked in Auto mode: the reviewer couldn't decide.
     pub note: Option<String>,
+    /// What "Allow all" would grant, by which the other calls waiting then are answered too.
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -67,7 +70,18 @@ pub enum Stage {
     Waiting,
 }
 
+/// Whose calls a gate clears, when they are a sub-agent's.
+#[derive(Clone)]
+pub struct ForAgent {
+    /// The chat's call that started it, on whose card its calls show.
+    pub call: usize,
+    pub title: String,
+    /// Its writes were cleared as it was started; `agent.rs` keeps them to where they may go.
+    pub may_write: bool,
+}
+
 /// What a turn needs to clear its calls.
+#[derive(Clone)]
 pub struct Gate {
     pub access: SharedAccess,
     pub tx: UnboundedSender<Input>,
@@ -78,6 +92,26 @@ pub struct Gate {
     pub project: Option<PathBuf>,
     /// What the model has read, which decides whether a write would go through.
     pub seen: SharedSeen,
+    /// None for the chat's own calls.
+    pub agent: Option<ForAgent>,
+}
+
+/// The policy a call goes by. A sub-agent that may write is asked about as a write is: once, for
+/// all of its files, or four of them would keep the user answering for every file.
+fn rule(policies: &Policies, tool: &str, args: &Value) -> Policy {
+    let own = policy(policies, tool);
+    if tool != crate::agent::NAME || own == Policy::Deny || crate::agent::write_to(args).is_empty() {
+        return own;
+    }
+    // Of the tools it gets, which are the ones not switched off.
+    let writes = WRITES.map(|n| policy(policies, n));
+    if writes.iter().all(|p| *p == Policy::Deny) {
+        Policy::Deny
+    } else if writes.contains(&Policy::Ask) {
+        Policy::Ask
+    } else {
+        own
+    }
 }
 
 /// Attempts at a review before the user is asked instead. A reviewer that never gives a verdict
@@ -99,17 +133,23 @@ impl Gate {
         }
         let (rule, mut mode) = {
             let access = self.access.lock().unwrap();
-            (policy(&access.policies, tool), access.mode)
+            (rule(&access.policies, tool, &args), access.mode)
         };
         match rule {
             Policy::Allow => return Ok(()),
+            Policy::Deny if policy(&self.access.lock().unwrap().policies, tool) != Policy::Deny => {
+                return Err(crate::agent::NO_WRITES.into());
+            }
             Policy::Deny => return Err(format!("`{tool}` is switched off in this chat, so it was not run.")),
             Policy::Ask => {}
+        }
+        if self.agent.as_ref().is_some_and(|a| a.may_write) && WRITES.contains(&tool) {
+            return Ok(());
         }
         // A write that would fail anyway (outside the project, an old_string not in the file, a
         // file not read yet) fails whoever says yes, so nobody is asked: the tool says why.
         let diff = match (&self.project, tool) {
-            (Some(root), "write_file" | "edit_file") => match crate::files::preview(root, tool, &args, &self.seen) {
+            (Some(root), _) if WRITES.contains(&tool) => match crate::files::preview(root, tool, &args, &self.seen) {
                 Ok(diff) => Some(diff),
                 Err(_) => return Ok(()),
             },
@@ -129,13 +169,18 @@ impl Gate {
                     Err(why) => note = Some(why),
                 }
             }
+            let title = title(tool, &args, diff.is_some() && self.is_new_file(&args));
             let approval = Approval {
                 tool: tool.to_string(),
-                title: title(tool, &args, diff.is_some() && self.is_new_file(&args)),
+                title: match &self.agent {
+                    Some(agent) => format!("{} · {title}", agent.title),
+                    None => title,
+                },
                 detail: diff.clone().unwrap_or_else(|| detail(tool, &args)),
                 diff: diff.is_some(),
                 allow_all: scope.label.clone(),
                 note: note.take(),
+                keys: scope.keys.clone(),
             };
             self.stage(index, Some(Stage::Waiting));
             let (reply, answer) = oneshot::channel();
@@ -215,11 +260,16 @@ impl Gate {
     }
 
     fn stage(&self, index: usize, stage: Option<Stage>) {
+        let index = self.agent.as_ref().map_or(index, |a| a.call);
         let _ = self.tx.send(Input::Stage { chat_id: self.chat_id.clone(), index, stage });
     }
 
     fn verdict(&self, index: usize, verdict: Verdict) {
-        let _ = self.tx.send(Input::Verdict { chat_id: self.chat_id.clone(), index, verdict });
+        let chat_id = self.chat_id.clone();
+        let _ = self.tx.send(match &self.agent {
+            Some(agent) => Input::Verdict { chat_id, index: agent.call, step: Some(index), verdict },
+            None => Input::Verdict { chat_id, index, step: None, verdict },
+        });
     }
 }
 
@@ -240,6 +290,8 @@ fn title(tool: &str, args: &Value, new_file: bool) -> String {
         "write_file" if new_file => format!("Create {path}?"),
         "write_file" => format!("Replace {path}?"),
         "edit_file" => format!("Edit {path}?"),
+        crate::files::APPEND if new_file => format!("Create {path}?"),
+        crate::files::APPEND => format!("Add to {path}?"),
         "web_search" => "Search the web?".into(),
         "web_get" => "Read this page?".into(),
         "web_fetch" => "Extract from this page?".into(),
@@ -247,6 +299,11 @@ fn title(tool: &str, args: &Value, new_file: bool) -> String {
         "glob" => "Find files?".into(),
         "grep" => "Search the project?".into(),
         "read_file" => format!("Read {path}?"),
+        crate::agent::NAME => match crate::agent::write_to(args) {
+            places if places.is_empty() => format!("Start sub-agent “{}”?", crate::agent::title(args)),
+            // Where is in the detail: the title is cut to one line, and has to be read in full.
+            _ => format!("Let sub-agent “{}” write files?", crate::agent::title(args)),
+        },
         other => format!("Use {other}?"),
     }
 }
@@ -276,8 +333,48 @@ mod tests {
             model: "m".into(),
             project: Some(project()),
             seen: SharedSeen::default(),
+            agent: None,
         };
         (gate, rx)
+    }
+
+    #[test]
+    fn every_place_a_sub_agent_may_write_to_is_shown() {
+        let args = serde_json::json!({ "title": "a", "task": "look", "write_to": ["out/a.md", " out/shared.md ", ""] });
+        assert_eq!(detail("sub_agent", &args), "May write to:\n  out/a.md\n  out/shared.md\n\nlook");
+        assert_eq!(detail("sub_agent", &serde_json::json!({ "task": "look", "write_to": [] })), "look");
+    }
+
+    #[tokio::test]
+    async fn a_sub_agent_that_writes_is_asked_about_once_and_its_commands_each_time() {
+        let (gate, rx) = gate(Mode::Manual, &[], "");
+        let verdicts = answering(rx, || Answer::Allow);
+        // Nothing to ask of one that only reads.
+        assert!(gate.clear(0, "sub_agent", r#"{"title":"a","task":"look"}"#).await.is_ok());
+        assert_eq!(seen(&verdicts).await.len(), 0);
+        assert!(gate.clear(0, "sub_agent", r#"{"title":"a","task":"look","write_to":"out"}"#).await.is_ok());
+        assert_eq!(seen(&verdicts).await.len(), 1);
+
+        let inner = Gate { agent: Some(ForAgent { call: 0, title: "a".into(), may_write: true }), ..gate.clone() };
+        assert!(inner.clear(0, "write_file", r#"{"path":"out/x.md","content":"x"}"#).await.is_ok());
+        assert_eq!(seen(&verdicts).await.len(), 1);
+        assert!(inner.clear(1, "run_command", r#"{"command":"cargo test"}"#).await.is_ok());
+        assert_eq!(seen(&verdicts).await.len(), 2);
+
+        // Switching writes off holds for a sub-agent already at work.
+        gate.access.lock().unwrap().policies.insert("write_file".into(), Policy::Deny);
+        assert!(inner.clear(2, "write_file", r#"{"path":"out/x.md","content":"x"}"#).await.is_err());
+        // Adding went with it. What is left is editing, and then nothing.
+        let start = r#"{"title":"a","task":"look","write_to":"out"}"#;
+        assert!(inner.clear(3, "append_to_file", r#"{"path":"out/x.md","content":"x"}"#).await.is_err());
+        assert!(gate.clear(0, "sub_agent", start).await.is_ok());
+        gate.access.lock().unwrap().policies.insert("edit_file".into(), Policy::Deny);
+        assert_eq!(gate.clear(0, "sub_agent", start).await.unwrap_err(), crate::agent::NO_WRITES);
+        // One that can only add to files is asked about too, unless adding is allowed.
+        gate.access.lock().unwrap().policies.insert("append_to_file".into(), Policy::Allow);
+        let asked = seen(&verdicts).await.len();
+        assert!(gate.clear(0, "sub_agent", start).await.is_ok());
+        assert_eq!(seen(&verdicts).await.len(), asked);
     }
 
     /// Answers every question the gate asks with `answer`, and keeps the verdicts it sends.
@@ -435,6 +532,10 @@ fn detail(tool: &str, args: &Value) -> String {
         "web_fetch" => format!("{}\n\n{}", get("url"), get("prompt")),
         "list_dir" => args["path"].as_str().unwrap_or("the project folder").to_string(),
         "glob" | "grep" => get("pattern"),
+        crate::agent::NAME => match crate::agent::write_to(args) {
+            places if places.is_empty() => get("task"),
+            places => format!("May write to:\n  {}\n\n{}", places.join("\n  "), get("task")),
+        },
         _ => serde_json::to_string_pretty(args).unwrap_or_default(),
     }
 }

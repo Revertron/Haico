@@ -2,14 +2,17 @@
 //! without any. Runs as its own task and tells the controller everything through `Input`; the
 //! controller owns the chat, so before each round the task asks it for the request to send.
 
+use crate::agent::{self, Agent, Claims, Helpers, Task};
 use crate::controller::Input;
-use crate::gate::Gate;
+use crate::gate::{ForAgent, Gate};
 use crate::llm::{self, Chunk, Client};
 use crate::store::{Stats, Store, ToolCall};
 use crate::tasks;
 use crate::tools::{self, WebTools};
 use serde_json::Value;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -26,6 +29,8 @@ pub struct Runner {
     pub web: WebTools,
     /// What the tools work with; its `enabled` list is empty when none are offered.
     pub setup: tools::Setup,
+    /// Set when the model is offered sub-agents.
+    pub helpers: Option<Helpers>,
     /// The project's folder when its git state is still to be found out.
     pub ask_git: Option<std::path::PathBuf>,
     pub loop_limit: u64,
@@ -76,6 +81,11 @@ impl Runner {
             let _ = self.tx.send(Input::Git { chat_id: self.chat_id.clone(), state });
         }
         let offered = !self.setup.enabled.is_empty();
+        // Made once: tools that changed halfway would have the server read everything again.
+        let mut definitions = tools::definitions(&self.setup.enabled, &self.setup.shell);
+        if let (Some(helpers), Some(list)) = (&self.helpers, definitions.as_array_mut()) {
+            list.push(agent::definition(helpers.slots.limit(), &self.setup.enabled));
+        }
         let mut guard = LoopGuard::new(self.loop_limit);
         // Set when a request was refused for its length, with the refusal, until one goes through.
         let mut refused: Option<String> = None;
@@ -98,7 +108,7 @@ impl Runner {
                 Next::Full => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
             };
             if offered {
-                body["tools"] = tools::definitions(&self.setup.enabled, &self.setup.shell);
+                body["tools"] = definitions.clone();
             }
             let (reply, stats) = match self.ask(body).await {
                 Ok(done) => done,
@@ -165,9 +175,24 @@ impl Runner {
         Some(done.map(tools::Output::ok).unwrap_or_else(tools::Output::err))
     }
 
-    /// Runs a round's calls in order. Some when the model is going round in circles, saying so.
+    /// Runs a round's calls in order, sub-agents called one after another side by side. Some when
+    /// the model is going round in circles, saying so.
     async fn run_calls(&self, calls: &[ToolCall], mut used: Option<u64>, guard: &mut LoopGuard) -> Option<String> {
-        for (index, call) in calls.iter().enumerate() {
+        let mut next = 0;
+        while let Some(call) = calls.get(next) {
+            let index = next;
+            if let Some(helpers) = self.helpers.as_ref().filter(|_| call.name == agent::NAME) {
+                next += calls[index..].iter().take_while(|c| c.name == agent::NAME).count();
+                for call in &calls[index..next] {
+                    guard.observe(&call.name, &call.arguments);
+                }
+                let tokens = self.run_agents(helpers, calls, index..next).await;
+                used = used.map(|n| n + tokens);
+                let note = self.note(used, (next == calls.len()).then_some(&*guard));
+                let _ = self.tx.send(Input::ToolNote { chat_id: self.chat_id.clone(), index: next - 1, note });
+                continue;
+            }
+            next += 1;
             guard.observe(&call.name, &call.arguments);
             let out = match self.gate.clear(index, &call.name, &call.arguments).await {
                 Ok(()) => {
@@ -184,13 +209,7 @@ impl Runner {
                 Err(refused) => tools::Output::err(refused),
             };
             used = used.map(|n| n + estimate_tokens(&out.text));
-            let mut notes = Vec::new();
-            // With the round's last result, which is the last thing the model reads.
-            if index + 1 == calls.len() {
-                notes.extend(guard.nudge());
-            }
-            notes.extend(used.zip(self.window).map(|(used, window)| context_note(used, window)));
-            let note = (!notes.is_empty()).then(|| notes.join("\n\n"));
+            let note = self.note(used, (next == calls.len()).then_some(&*guard));
             let _ = self.tx.send(Input::ToolResult {
                 chat_id: self.chat_id.clone(),
                 index,
@@ -200,6 +219,79 @@ impl Runner {
             });
         }
         guard.stuck()
+    }
+
+    /// What goes with a call's result; `last` is given with the round's last one, which is the
+    /// last thing the model reads.
+    fn note(&self, used: Option<u64>, last: Option<&LoopGuard>) -> Option<String> {
+        let mut notes: Vec<String> = last.and_then(LoopGuard::nudge).into_iter().collect();
+        notes.extend(used.zip(self.window).map(|(used, window)| context_note(used, window)));
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
+    }
+
+    /// Runs the sub-agents a reply called in a row, each result sent as soon as it is there.
+    /// Gives the tokens the results take.
+    async fn run_agents(&self, helpers: &Helpers, calls: &[ToolCall], range: Range<usize>) -> u64 {
+        let tokens = AtomicU64::new(0);
+        let result = |index: usize, out: tools::Output| {
+            tokens.fetch_add(estimate_tokens(&out.text), Ordering::Relaxed);
+            let (chat_id, text, error) = (self.chat_id.clone(), out.text, out.error);
+            let _ = self.tx.send(Input::ToolResult { chat_id, index, text, error, note: None });
+        };
+        // All are cleared before any starts, so the user can answer for them and walk away.
+        let mut tasks = Vec::new();
+        for index in range {
+            let call = &calls[index];
+            let cleared = match Task::read(index, call, &self.setup) {
+                Ok(task) => self.gate.clear(index, &call.name, &call.arguments).await.map(|()| task),
+                Err(why) => Err(why),
+            };
+            match cleared {
+                Ok(task) => tasks.push(task),
+                Err(why) => result(index, tools::Output::err(why)),
+            }
+        }
+        // Not waited for: the slots take the new number whenever it comes.
+        if let Some(server) = helpers.ask.clone().filter(|_| !tasks.is_empty()) {
+            let (client, tx) = (self.client.clone(), self.tx.clone());
+            tokio::spawn(async move {
+                if let Ok(models) = client.list_models(&server.kind).await
+                    // The plain listing it falls back to knows less than the view has.
+                    && models.iter().any(|m| m.parallel.is_some())
+                {
+                    let _ = tx.send(Input::Models { server: server.name, result: Ok(models) });
+                }
+            });
+        }
+        let claims = Claims::default();
+        let (result, claims) = (&result, &claims);
+        let running = tasks.into_iter().map(|task| async move {
+            let _slot = helpers.slots.take().await;
+            let _ = self.tx.send(Input::AgentStarted { chat_id: self.chat_id.clone(), index: task.index });
+            result(task.index, self.agent(helpers, &task, claims).run().await);
+        });
+        agent::together(running.collect()).await;
+        tokens.load(Ordering::Relaxed)
+    }
+
+    fn agent<'a>(&'a self, helpers: &'a Helpers, task: &'a Task, claims: &'a Claims) -> Agent<'a> {
+        let setup = agent::setup(&self.setup, task);
+        let own = ForAgent { call: task.index, title: task.title.clone(), may_write: task.may_write() };
+        Agent {
+            gate: Gate { agent: Some(own), seen: setup.seen.clone(), ..self.gate.clone() },
+            setup,
+            task,
+            claims,
+            helpers,
+            client: &self.client,
+            store: &self.store,
+            web: &self.web,
+            window: self.window,
+            loop_limit: self.loop_limit,
+            tx: self.tx.clone(),
+            chat_id: &self.chat_id,
+            record: self.recorder(task.call_id.clone()),
+        }
     }
 
     /// Keeps what a call's write replaced, and tells the controller.
@@ -246,21 +338,21 @@ const NUDGE_BEFORE: u64 = 2;
 
 /// Notices a model making the same call over and over. Every round looks to it like a fresh
 /// decision, so it can repeat one call for hours, and in Auto mode nobody is there to see it.
-struct LoopGuard {
+pub struct LoopGuard {
     limit: u64,
     last: Option<(String, String)>,
     count: u64,
 }
 
 impl LoopGuard {
-    fn new(limit: u64) -> Self {
+    pub fn new(limit: u64) -> Self {
         LoopGuard { limit, last: None, count: 0 }
     }
 
     /// Counts a call, whatever comes of it: retrying one that was refused, or that isn't valid
     /// JSON, is a loop like any other. The result plays no part: a build that fails three times
     /// with nothing done in between is stuck whatever its errors say.
-    fn observe(&mut self, tool: &str, arguments: &str) {
+    pub fn observe(&mut self, tool: &str, arguments: &str) {
         // Waiting on a job is made of identical calls.
         if self.limit == 0 || tool == crate::command::BACKGROUND_OUTPUT {
             return;
@@ -283,7 +375,7 @@ impl LoopGuard {
     }
 
     /// What the model is told when it is close to the limit.
-    fn nudge(&self) -> Option<String> {
+    pub fn nudge(&self) -> Option<String> {
         let (tool, _) = self.last.as_ref()?;
         // Never on a first call, however low the limit is set.
         let from = self.limit.saturating_sub(NUDGE_BEFORE).max(2);
@@ -297,7 +389,7 @@ impl LoopGuard {
     }
 
     /// Why the turn ends, once the limit is reached.
-    fn stuck(&self) -> Option<String> {
+    pub fn stuck(&self) -> Option<String> {
         let (tool, _) = self.last.as_ref()?;
         (self.limit > 0 && self.count >= self.limit).then(|| {
             format!(

@@ -132,3 +132,42 @@ fn answer(stream: &mut TcpStream, say: Say, streamed: bool, tokens: usize) {
         body.len()
     );
 }
+
+/// A server that answers each request by what it asks, all at the same time, for turns whose
+/// requests come in no fixed order. `most` gets the most requests it ever had at once.
+pub fn serve_by(answers: impl Fn(&Value) -> Say + Send + Sync + 'static) -> (Served, Arc<Mutex<usize>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (now, most) = (Arc::new(Mutex::new(0usize)), Arc::new(Mutex::new(0usize)));
+    let (log, answers, highest) = (asked.clone(), Arc::new(answers), most.clone());
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let (log, answers, now, highest) = (log.clone(), answers.clone(), now.clone(), highest.clone());
+            std::thread::spawn(move || {
+                let body = request_body(&mut stream);
+                {
+                    let mut now = now.lock().unwrap();
+                    *now += 1;
+                    let mut highest = highest.lock().unwrap();
+                    *highest = (*highest).max(*now);
+                }
+                let (say, streamed) = (answers(&body), body["stream"] == true);
+                let tokens = body["messages"].to_string().len() / 4;
+                log.lock().unwrap().push(body);
+                // Counted out before the answer is sent: the client's next request can come before
+                // this thread runs again.
+                let say = match say {
+                    Say::Late(delay, say) => {
+                        std::thread::sleep(delay);
+                        *say
+                    }
+                    say => say,
+                };
+                *now.lock().unwrap() -= 1;
+                answer(&mut stream, say, streamed, tokens);
+            });
+        }
+    });
+    (Served { url, asked }, most)
+}

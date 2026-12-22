@@ -35,7 +35,8 @@ pub struct Undo {
 pub fn record(store: &Store, chat_id: &str, written: Written) -> anyhow::Result<Change> {
     let before = written.before.as_deref().map(|bytes| store.save_checkpoint(chat_id, bytes)).transpose()?;
     let (diff, added, removed) = diff(&written.path, written.before.as_deref(), Some(&written.after));
-    Ok(Change { path: written.path, before, after: hash(&written.after), diff, added, removed, undone: false, kept: false })
+    let (path, after, at) = (written.path, hash(&written.after), written.at);
+    Ok(Change { path, before, after, at, diff, added, removed, undone: false, kept: false })
 }
 
 /// The unified diff between two versions of a file, and its added and removed lines; None is
@@ -52,9 +53,14 @@ fn diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> (String, usi
     (diff.unified_diff().context_radius(3).header(&from, &to).to_string(), added, removed)
 }
 
-/// The changes from message `from` on that are still in place, oldest first.
+/// The changes from message `from` on that are still in place, oldest first: by when they were
+/// made, since sub-agents side by side can have added to one file in any order.
 fn standing(chat: &Chat, from: usize) -> impl Iterator<Item = &Change> {
-    chat.messages.iter().skip(from).flat_map(|m| &m.tool_calls).filter_map(|c| c.change.as_ref()).filter(|c| !c.undone)
+    let calls = chat.messages.iter().skip(from).flat_map(|m| &m.tool_calls);
+    let mut changes: Vec<&Change> = calls.flat_map(|c| &c.changes).filter(|c| !c.undone).collect();
+    // Those saved before they were numbered have 0, and stay first in the order they are in.
+    changes.sort_by_key(|c| c.at);
+    changes.into_iter()
 }
 
 pub fn any_standing(chat: &Chat, from: usize) -> bool {
@@ -128,10 +134,8 @@ pub fn undo(chat: &mut Chat, from: usize, plan: &[Undo], store: &Store) -> (Vec<
             Err(e) => failed.push(format!("{}: {e:#}", item.path)),
         }
     }
-    for call in chat.messages.iter_mut().skip(from).flat_map(|m| &mut m.tool_calls) {
-        if let Some(change) = &mut call.change
-            && undone.iter().any(|p| p.eq_ignore_ascii_case(&change.path))
-        {
+    for change in chat.messages.iter_mut().skip(from).flat_map(|m| &mut m.tool_calls).flat_map(|c| &mut c.changes) {
+        if undone.iter().any(|p| p.eq_ignore_ascii_case(&change.path)) {
             change.undone = true;
         }
     }
@@ -180,9 +184,9 @@ mod tests {
             let before = std::fs::read(&file).ok();
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, after).unwrap();
-            let written = Written { path: path.into(), before, after: after.into() };
+            let written = Written { path: path.into(), before, after: after.into(), at: 0 };
             let change = record(&self.store, &self.chat.id, written).unwrap();
-            let call = ToolCall { change: Some(change), ..Default::default() };
+            let call = ToolCall { changes: vec![change], ..Default::default() };
             self.chat.messages.push(Message { tool_calls: vec![call], ..Message::assistant() });
         }
 
@@ -221,6 +225,21 @@ mod tests {
     }
 
     #[test]
+    fn changes_are_undone_by_when_they_were_made_not_by_whose_they_are() {
+        let mut f = Fixture::new("order");
+        f.write("shared.md", "second\n");
+        f.write("shared.md", "second\nfirst\n");
+        // The later call's sub-agent was the first to write.
+        for (message, at) in f.chat.messages.iter_mut().zip([1, 2]) {
+            message.tool_calls[0].changes[0].at = at;
+        }
+        f.chat.messages.reverse();
+        assert!(!plan(&f.chat, 0)[0].changed_since);
+        assert_eq!(f.undo(0), ["shared.md"]);
+        assert!(f.read("shared.md").is_none(), "it was not there before either of them");
+    }
+
+    #[test]
     fn a_plan_says_what_somebody_else_changed_since() {
         let mut f = Fixture::new("since");
         f.write("mine.txt", "a\n");
@@ -235,7 +254,7 @@ mod tests {
         let mut f = Fixture::new("kept");
         f.write("a.txt", "a\n");
         for call in f.chat.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
-            call.change.as_mut().unwrap().kept = true;
+            call.changes[0].kept = true;
         }
         f.write("a.txt", "a\nb\n");
         // Only what came after the review, against what was reviewed.
@@ -251,7 +270,7 @@ mod tests {
         f.write("a.txt", "a\n");
         let outside = f.root.parent().unwrap().join("outside.txt");
         std::fs::write(&outside, "safe").unwrap();
-        f.chat.messages[0].tool_calls[0].change.as_mut().unwrap().path = "../outside.txt".into();
+        f.chat.messages[0].tool_calls[0].changes[0].path = "../outside.txt".into();
         let plan = plan(&f.chat, 0);
         let (undone, failed) = undo(&mut f.chat, 0, &plan, &f.store);
         assert!(undone.is_empty() && failed.len() == 1, "{failed:?}");

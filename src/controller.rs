@@ -4,6 +4,7 @@
 //! or the window. A turn runs as its own task (`turn.rs`) and reports to the actor through the
 //! same channel, so the actor is the only owner of the chats.
 
+use crate::agent::{self, Helpers, Slots};
 use crate::changes::{self, FileChange, Undo};
 use crate::compact;
 use crate::files;
@@ -16,14 +17,14 @@ use crate::request;
 use crate::seen::SharedSeen;
 use crate::shell::Shell;
 use crate::store::{
-    Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, Stats, Status, Store,
-    Todo, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
+    AgentRun, Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
+    Store, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
 };
 use crate::tasks::{self, Question};
 use crate::tools::{self, WebTools};
 use crate::turn::{Need, Next, Runner};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,6 +109,8 @@ pub enum UiCmd {
     ClearTodos { chat_id: String },
     /// The mode or a tool's policy changed in a chat; it applies at once, mid-turn too.
     SetAccess { chat_id: String, mode: Mode, policies: Policies },
+    /// How many sub-agents a model runs at once; None goes by what its server says.
+    SetAtOnce { server: String, model: String, at_once: Option<usize> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -281,8 +284,10 @@ pub struct ToolView {
     pub verdict: Option<Verdict>,
     /// A running command's output so far (the last `LIVE_TAIL` of it).
     pub live: Option<String>,
-    /// The file the call changed.
-    pub change: Option<Change>,
+    /// What the call changed: one file, or all a sub-agent did.
+    pub changes: Vec<Change>,
+    /// The sub-agent it started, once it has.
+    pub agent: Option<AgentRun>,
 }
 
 pub enum Input {
@@ -292,6 +297,13 @@ pub enum Input {
     /// A reply that called tools; they run next.
     Round { chat_id: String, reply: llm::Reply, stats: Stats },
     ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String> },
+    /// What the model is told with a result that was sent before this was known.
+    ToolNote { chat_id: String, index: usize, note: Option<String> },
+    /// The sub-agent of call `index` has a slot and starts.
+    AgentStarted { chat_id: String, index: usize },
+    /// The sub-agent of call `index` makes a call of its own, its next.
+    Step { chat_id: String, index: usize, step: Step },
+    StepDone { chat_id: String, index: usize, step: usize, error: bool },
     /// The model is about to be asked; `reply` gets the request to send, or what comes first.
     NextRound { chat_id: String, need: Need, reply: oneshot::Sender<Next> },
     /// The notes for the messages before `at`, or why there are none.
@@ -317,8 +329,8 @@ pub enum Input {
     Ask { chat_id: String, approval: Approval, reply: tokio::sync::oneshot::Sender<Answer> },
     /// A call started or stopped being reviewed or waiting.
     Stage { chat_id: String, index: usize, stage: Option<Stage> },
-    /// How a call that had to be cleared was answered.
-    Verdict { chat_id: String, index: usize, verdict: Verdict },
+    /// How a call that had to be cleared was answered; `step` when it is one of a sub-agent's.
+    Verdict { chat_id: String, index: usize, step: Option<usize>, verdict: Verdict },
     /// More of a running command's output.
     ToolOutput { chat_id: String, index: usize, text: String },
 }
@@ -350,8 +362,9 @@ struct Turn {
     reasoning_ended: Option<Instant>,
     /// This round's tool calls as they stream in, name and arguments; shown, never saved.
     drafts: Vec<(String, String)>,
-    /// The call being reviewed or waiting for the user.
-    stage: Option<(usize, Stage)>,
+    /// The calls being reviewed or waiting for the user, by index; several when sub-agents run
+    /// side by side.
+    stages: HashMap<usize, Stage>,
     /// The running command's output so far, by its call's index; shown, never saved.
     live: Option<(usize, String)>,
     /// The context may be freed before the next request: it has been under the limit since it
@@ -379,8 +392,9 @@ pub struct Controller {
     dirty_live: HashSet<String>,
     /// Each chat's permissions for this session, made when first needed.
     access: HashMap<String, SharedAccess>,
-    /// The call each chat waits on the user about, and where the answer goes.
-    asking: HashMap<String, (Approval, tokio::sync::oneshot::Sender<Answer>)>,
+    /// The calls each chat waits on the user about, and where the answers go. Sub-agents can ask
+    /// at the same time; the user sees the first, and the next once it is answered.
+    asking: HashMap<String, VecDeque<(Approval, oneshot::Sender<Answer>)>>,
     /// The question each chat's model waits on the user with, and where the answer goes.
     questions: HashMap<String, (Question, oneshot::Sender<Option<String>>)>,
     /// Each project's background jobs, which outlive the turn that started them.
@@ -399,6 +413,10 @@ pub struct Controller {
     web: WebTools,
     /// Context window by (server, model id), from the last model listing.
     context_lengths: HashMap<(String, String), u64>,
+    /// The requests a model takes at once by (server, model id), where the server has said so.
+    parallel: HashMap<(String, String), usize>,
+    /// Each model's room for sub-agents, shared by all chats.
+    slots: HashMap<(String, String), Arc<Slots>>,
 }
 
 impl Controller {
@@ -432,6 +450,8 @@ impl Controller {
             tx,
             web: WebTools::new(),
             context_lengths: HashMap::new(),
+            parallel: HashMap::new(),
+            slots: HashMap::new(),
         }
     }
 
@@ -495,38 +515,67 @@ impl Controller {
                     call.result = Some(text);
                     call.error = error;
                     call.note = note;
+                    if let Some(agent) = &mut call.agent {
+                        agent.took_ms = Some(now_ms().saturating_sub(agent.started));
+                    }
                 }
                 let chat = chat.clone();
                 self.save(&chat);
                 self.emit_last_message(&chat_id, false);
             }
+            Input::ToolNote { chat_id, index, note } => {
+                if let Some(call) = self.running_call(&chat_id, index) {
+                    call.note = note;
+                }
+            }
+            Input::AgentStarted { chat_id, index } => {
+                let Some(call) = self.running_call(&chat_id, index) else { return };
+                call.agent = Some(AgentRun { started: now_ms(), ..Default::default() });
+                self.dirty_live.insert(chat_id);
+            }
+            // Saved with the next result: a chat is a whole file, and steps come by the dozen.
+            Input::Step { chat_id, index, step } => {
+                let Some(agent) = self.running_call(&chat_id, index).and_then(|c| c.agent.as_mut()) else { return };
+                agent.steps.push(step);
+                self.dirty_live.insert(chat_id);
+            }
+            Input::StepDone { chat_id, index, step, error } => {
+                let Some(agent) = self.running_call(&chat_id, index).and_then(|c| c.agent.as_mut()) else { return };
+                if let Some(step) = agent.steps.get_mut(step) {
+                    step.done = true;
+                    step.error = error;
+                }
+                self.dirty_live.insert(chat_id);
+            }
             Input::Ask { chat_id, approval, reply } => {
                 if !self.turns.contains_key(&chat_id) {
                     return;
                 }
-                self.emit(Event::Approval { chat_id: chat_id.clone(), approval: Some(approval.clone()) });
-                // Of a diff the file's name is in the title; a command is told by its text.
-                let text = match approval.diff {
-                    true => approval.title.clone(),
-                    false => format!("{} {}", approval.title, approval.detail),
-                };
-                self.attention(&chat_id, Why::Approval, &text);
-                self.asking.insert(chat_id, (approval, reply));
-                self.emit_chat_list();
+                let waiting = self.asking.entry(chat_id.clone()).or_default();
+                waiting.push_back((approval, reply));
+                if waiting.len() == 1 {
+                    self.ask_next(&chat_id);
+                }
             }
             Input::Stage { chat_id, index, stage } => {
                 let Some(turn) = self.turns.get_mut(&chat_id) else { return };
-                turn.stage = stage.map(|s| (index, s));
+                match stage {
+                    Some(stage) => turn.stages.insert(index, stage),
+                    None => turn.stages.remove(&index),
+                };
                 self.emit_last_message(&chat_id, false);
             }
-            Input::Verdict { chat_id, index, verdict } => {
-                if !self.turns.contains_key(&chat_id) {
-                    return;
+            Input::Verdict { chat_id, index, step, verdict } => {
+                let Some(call) = self.running_call(&chat_id, index) else { return };
+                match step {
+                    None => call.verdict = Some(verdict),
+                    Some(step) => {
+                        if let Some(step) = call.agent.as_mut().and_then(|a| a.steps.get_mut(step)) {
+                            step.verdict = Some(verdict);
+                        }
+                    }
                 }
                 let Some(chat) = self.chat(&chat_id) else { return };
-                if let Some(call) = chat.messages.last_mut().and_then(|m| m.tool_calls.get_mut(index)) {
-                    call.verdict = Some(verdict);
-                }
                 let chat = chat.clone();
                 self.save(&chat);
                 self.emit_last_message(&chat_id, false);
@@ -587,7 +636,7 @@ impl Controller {
                 // From the end: some servers number their calls anew every round.
                 let found = chat.messages.iter_mut().rev().flat_map(|m| m.tool_calls.iter_mut().rev()).find(|c| c.id == call_id);
                 if let Some(call) = found {
-                    call.change = Some(change);
+                    call.changes.push(change);
                 }
                 let chat = chat.clone();
                 self.save(&chat);
@@ -608,7 +657,16 @@ impl Controller {
                         if let Some(n) = m.context_length {
                             self.context_lengths.insert((server.clone(), m.id.clone()), n);
                         }
+                        // Only a loaded model says; once unloaded it keeps the number it had, or
+                        // every reload would change what the model is told of its tools.
+                        if let Some(n) = m.parallel {
+                            self.parallel.insert((server.clone(), m.id.clone()), n);
+                        }
                     }
+                    if let Some(n) = llm::answering(&models, "").and_then(|m| m.parallel) {
+                        self.parallel.insert((server.clone(), String::new()), n);
+                    }
+                    self.fit_slots();
                     self.emit(Event::Models { server, result: Ok(models) })
                 }
                 Err(error) => self.emit(Event::Models { server, result: Err(error) }),
@@ -787,10 +845,8 @@ impl Controller {
             }
             UiCmd::KeepChanges { chat_id } => {
                 let Some(chat) = self.chat(&chat_id) else { return };
-                for call in chat.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
-                    if let Some(change) = &mut call.change {
-                        change.kept = true;
-                    }
+                for change in chat.messages.iter_mut().flat_map(|m| &mut m.tool_calls).flat_map(|c| &mut c.changes) {
+                    change.kept = true;
                 }
                 let chat = chat.clone();
                 self.save(&chat);
@@ -880,6 +936,7 @@ impl Controller {
             UiCmd::SaveSettings { config } => {
                 self.config = config;
                 self.save_config();
+                self.fit_slots();
                 self.emit(Event::Config(self.config.clone()));
             }
             UiCmd::SetTheme { theme } => {
@@ -911,11 +968,19 @@ impl Controller {
             UiCmd::RemoveAttachment { id } => self.attachments.retain(|(i, _)| *i != id),
             UiCmd::ExportChat { id } => self.export(id),
             UiCmd::Answer { chat_id, answer } => {
-                if let Some((_, reply)) = self.asking.remove(&chat_id) {
-                    let _ = reply.send(answer);
-                    self.emit(Event::Approval { chat_id, approval: None });
-                    self.emit_chat_list();
+                let Some(waiting) = self.asking.get_mut(&chat_id) else { return };
+                let Some((asked, reply)) = waiting.pop_front() else { return };
+                // The others it covers were asked before it was given, by sub-agents.
+                if matches!(answer, Answer::AllowAll) {
+                    let granted = |a: &Approval| a.keys.iter().all(|k| asked.keys.contains(k));
+                    let (covered, rest): (VecDeque<_>, VecDeque<_>) = waiting.drain(..).partition(|(a, _)| granted(a));
+                    *waiting = rest;
+                    for (_, reply) in covered {
+                        let _ = reply.send(Answer::Allow);
+                    }
                 }
+                let _ = reply.send(answer);
+                self.ask_next(&chat_id);
             }
             UiCmd::Reply { chat_id, answer } => {
                 if let Some((_, reply)) = self.questions.remove(&chat_id) {
@@ -936,6 +1001,11 @@ impl Controller {
                 self.save(&chat);
                 self.emit(Event::Todos { chat_id, todos: Vec::new() });
             }
+            UiCmd::SetAtOnce { server, model, at_once } => {
+                self.config.set_at_once(&server, &model, at_once);
+                self.save_config();
+                self.fit_slots();
+            }
             UiCmd::SetAccess { chat_id, mode, policies } => {
                 if let Some(access) = self.access.get(&chat_id) {
                     let mut access = access.lock().unwrap();
@@ -944,10 +1014,12 @@ impl Controller {
                 }
                 // Switched to Auto while a call waits: the reviewer answers it instead.
                 if mode == Mode::Auto
-                    && let Some((_, reply)) = self.asking.remove(&chat_id)
+                    && let Some(waiting) = self.asking.remove(&chat_id)
                 {
-                    let _ = reply.send(Answer::Review);
-                    self.emit(Event::Approval { chat_id: chat_id.clone(), approval: None });
+                    for (_, reply) in waiting {
+                        let _ = reply.send(Answer::Review);
+                    }
+                    self.ask_next(&chat_id);
                 }
                 if let Some(chat) = self.chat(&chat_id).filter(|c| c.mode != mode || c.policies != policies) {
                     chat.mode = mode;
@@ -957,6 +1029,47 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// A call of a chat's running turn, in the round being carried out.
+    fn running_call(&mut self, chat_id: &str, index: usize) -> Option<&mut ToolCall> {
+        self.turns.get(chat_id)?;
+        self.chat(chat_id)?.messages.last_mut()?.tool_calls.get_mut(index)
+    }
+
+    /// Puts the first call a chat waits with to the user, or takes the last one's panel away.
+    fn ask_next(&mut self, chat_id: &str) {
+        self.asking.retain(|_, waiting| !waiting.is_empty());
+        let approval = self.asking.get(chat_id).and_then(|w| w.front()).map(|(a, _)| a.clone());
+        if let Some(approval) = &approval {
+            // Of a diff the file's name is in the title; a command is told by its text.
+            let text = match approval.diff {
+                true => approval.title.clone(),
+                false => format!("{} {}", approval.title, approval.detail),
+            };
+            self.attention(chat_id, Why::Approval, &text);
+        }
+        self.emit(Event::Approval { chat_id: chat_id.to_string(), approval });
+        self.emit_chat_list();
+    }
+
+    /// How many sub-agents a model runs at once: the user's number, else what its server says it
+    /// takes, else one, which is slow at worst.
+    fn at_once(&self, server: &str, model: &str) -> usize {
+        let known = || self.parallel.get(&(server.to_string(), model.to_string())).copied();
+        self.config.at_once(server, model).or_else(known).unwrap_or(1)
+    }
+
+    /// Gives every model's slots the number that now holds.
+    fn fit_slots(&self) {
+        for ((server, model), slots) in &self.slots {
+            slots.set_limit(self.at_once(server, model));
+        }
+    }
+
+    fn slots_for(&mut self, server: &str, model: &str) -> Arc<Slots> {
+        let limit = self.at_once(server, model);
+        self.slots.entry((server.to_string(), model.to_string())).or_insert_with(|| Slots::new(limit)).clone()
     }
 
     /// A chat's permissions for this session, made from what it was saved with.
@@ -1345,7 +1458,7 @@ impl Controller {
         turn.reasoning_started = None;
         turn.reasoning_ended = None;
         turn.drafts.clear();
-        turn.stage = None;
+        turn.stages.clear();
         turn.live = None;
         tell_untold(chat);
         let body = request::body(chat, system, turn.expert.as_ref(), &self.store);
@@ -1483,6 +1596,14 @@ impl Controller {
             enabled.extend(files::ALL.into_iter().chain(rest).map(str::to_string));
         }
         enabled.retain(|n| policy(&options.policies, n) != Policy::Deny);
+        let helpers = (policy(&options.policies, agent::NAME) != Policy::Deny && agent::has_tools(&enabled)).then(|| Helpers {
+            chat: Chat { messages: Vec::new(), compactions: Vec::new(), todos: Vec::new(), context_tokens: None, ..chat.clone() },
+            expert: expert.clone(),
+            slots: self.slots_for(&server.name, &chat.model),
+            ask: (server.kind == ServerKind::Lmstudio && self.config.at_once(&server.name, &chat.model).is_none())
+                .then(|| server.clone()),
+            compact_at: self.config.compact_at,
+        });
         let seen = self.seen.entry(chat_id.to_string()).or_default().clone();
         let runner = Runner {
             tx: self.tx.clone(),
@@ -1499,6 +1620,7 @@ impl Controller {
                 model: chat.model.clone(),
                 project: chat.project.clone(),
                 seen: seen.clone(),
+                agent: None,
             },
             web: self.web.clone(),
             setup: tools::Setup {
@@ -1512,6 +1634,7 @@ impl Controller {
                 jobs: self.jobs.entry(chat_id.to_string()).or_default().clone(),
                 seen,
             },
+            helpers,
             ask_git: chat.project.clone().filter(|_| chat.git.is_none()),
             loop_limit: self.config.loop_limit,
             only_compact,
@@ -1528,7 +1651,7 @@ impl Controller {
                 reasoning_started: None,
                 reasoning_ended: None,
                 drafts: Vec::new(),
-                stage: None,
+                stages: HashMap::new(),
                 live: None,
                 may_compact: true,
                 compacting: false,
@@ -1746,7 +1869,7 @@ impl Controller {
             context_tokens: chat.context_tokens,
             busy,
             messages,
-            approval: self.asking.get(&chat.id).map(|(a, _)| a.clone()),
+            approval: self.asking.get(&chat.id).and_then(|w| w.front()).map(|(a, _)| a.clone()),
             queue: self.queue_view(&chat.id),
             question: self.questions.get(&chat.id).map(|(q, _)| q.clone()),
             todos: chat.todos.clone(),
@@ -1895,7 +2018,8 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 stage: None,
                 verdict: c.verdict.clone(),
                 live: None,
-                change: c.change.clone(),
+                changes: c.changes.clone(),
+                agent: c.agent.clone(),
             })
             .collect(),
         drafting: Vec::new(),
@@ -1905,10 +2029,10 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
 /// The running turn's view of the calls in its last message: which is being reviewed or waits
 /// for the user, and what a running command has printed so far.
 fn running_calls(msg: &mut MessageView, turn: &Turn) {
-    if let Some((index, stage)) = turn.stage
-        && let Some(call) = msg.tools.get_mut(index)
-    {
-        call.stage = Some(stage);
+    for (index, stage) in &turn.stages {
+        if let Some(call) = msg.tools.get_mut(*index) {
+            call.stage = Some(*stage);
+        }
     }
     if let Some((index, live)) = &turn.live
         && let Some(call) = msg.tools.get_mut(*index).filter(|c| c.result.is_none())

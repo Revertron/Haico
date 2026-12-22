@@ -70,6 +70,7 @@ mdi! {
     Server => "server-outline",
     SquareEdit => "square-edit-outline",
     Stop => "stop",
+    TextBoxPlus => "text-box-plus-outline",
     TextBoxSearch => "text-box-search-outline",
     ThemeLightDark => "theme-light-dark",
     Trash => "trash-can-outline",

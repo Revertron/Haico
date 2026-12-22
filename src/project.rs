@@ -103,6 +103,7 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
         ("read_file", "read a file with read_file"),
         ("edit_file", "change part of a file with edit_file"),
         ("write_file", "create or replace a file with write_file"),
+        (crate::files::APPEND, "add to the end of a file with append_to_file"),
         (command::NAME, "run shell commands in it with run_command"),
         (command::BACKGROUND, "keep a dev server or watcher running with run_background"),
     ]);
@@ -114,8 +115,9 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
         ));
     }
     // Told up front, or the model learns of a prompt only from a refusal it then argues with.
-    let asks: Vec<String> = ["write_file", "edit_file", command::NAME, command::BACKGROUND]
+    let asks: Vec<String> = crate::files::WRITES
         .into_iter()
+        .chain([command::NAME, command::BACKGROUND])
         .filter(|n| policy(&chat.policies, n) == Policy::Ask)
         .map(str::to_string)
         .collect();
@@ -135,6 +137,12 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
         working.push_str(
             "\n- When a decision is the user's to make and neither the request nor the code settles it, ask with ask_user \
              before you build on a guess. Do not ask what you can find out.",
+        );
+    }
+    if on(crate::agent::NAME) {
+        working.push_str(
+            "\n- Hand work that means reading a lot to keep a little to sub_agent, and give each part of a broad task that \
+             stands on its own to a sub-agent of its own, all in one reply. Do small things yourself.",
         );
     }
     parts.push(working);
@@ -161,7 +169,7 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
 }
 
 /// "a", "a and b", "a, b and c".
-fn join(items: &[String]) -> String {
+pub fn join(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
@@ -171,7 +179,7 @@ fn join(items: &[String]) -> String {
 
 /// Today's date as YYYY-MM-DD (UTC): without it a model searching for "latest" has no idea
 /// what now is.
-fn today() -> String {
+pub fn today() -> String {
     let days = (now_ms() / 86_400_000) as i64;
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;

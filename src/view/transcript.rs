@@ -4,7 +4,8 @@
 //! only http(s) and mailto links stay links, and images in replies are never fetched.
 
 use super::{HaicoView, Mdi, Palette, changes, composer, duration_text, icon, icon_btn, math, pulse};
-use crate::controller::MessageView;
+use crate::agent;
+use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
 use gpui_kit::base::SelectableText;
@@ -476,6 +477,25 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
     let p = rows.p;
     let mut list = div().flex().flex_col().gap(px(2.)).mt(px(chips_top(m))).mb(px(if m.stopped { 10. } else { 4. }));
     for (i, call) in m.tools.iter().enumerate() {
+        if call.name == agent::NAME {
+            // Those called in a row run together, and are counted together.
+            let first = i == 0 || m.tools[i - 1].name != agent::NAME;
+            let group: Vec<&ToolView> = m.tools[i..].iter().take_while(|c| c.name == agent::NAME).collect();
+            if first && group.len() > 1 {
+                let done = group.iter().filter(|c| c.result.is_some()).count();
+                list = list.child(
+                    div()
+                        .pl(px(6.))
+                        .pt(px(4.))
+                        .text_size(px(12.5))
+                        .text_color(p.muted)
+                        .child(format!("Sub-agents · {done} of {} done", group.len())),
+                );
+            }
+            list = list.child(sub_agent(rows, ix, i, m, call, format!("{key}:tool{i}")));
+            continue;
+        }
+        let change = call.changes.first();
         let (look, doing, done) = tool_look(&call.name);
         let tool_key = format!("{key}:tool{i}");
         let open = rows.open.contains(&tool_key);
@@ -509,7 +529,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                 }
             })
             .child(div().min_w_0().max_w(px(560.)).truncate().child(call.label.clone()))
-            .when_some(call.change.as_ref(), |d, change| {
+            .when_some(change, |d, change| {
                 d.child(changes::counts(change.added, change.removed, &p))
                     .when(change.undone, |d| d.child(div().flex_none().text_color(p.muted).child("undone")))
             })
@@ -524,7 +544,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         }
         if open && let Some(result) = body {
             // What a write came to is its diff; its result only says that it went through.
-            let content = match &call.change {
+            let content = match change {
                 Some(change) => composer::diff_lines(&change.diff, &p).into_any_element(),
                 None => SelectableText::new(SharedString::from(format!("{}/{ix}/tool{i}", rows.chat_id)), result.clone())
                     .into_any_element(),
@@ -549,6 +569,122 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         }
     }
     list
+}
+
+/// A sub-agent's row: what it is about, what it is doing or what came of it. It opens on its
+/// steps and its report.
+fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView, key: String) -> Div {
+    let p = rows.p;
+    let open = rows.open.contains(&key);
+    let pending = call.result.is_none() && rows.busy && !m.stopped;
+    let refused = call.verdict.as_ref().is_some_and(|v| !v.allowed);
+    let steps = call.agent.as_ref().map(|a| a.steps.as_slice()).unwrap_or_default();
+    let count = format!("{} step{}", steps.len(), if steps.len() == 1 { "" } else { "s" });
+    let step = steps.last().filter(|s| !s.done).map(|s| format!("{} {}", tool_look(&s.tool).1, one_line(&s.label)));
+    let state = match (pending, call.stage) {
+        // A call of its own can be what waits, so that is named too.
+        (true, Some(stage)) => {
+            let doing = if stage == Stage::Waiting { "Waiting for approval" } else { "Reviewing" };
+            step.map_or(doing.to_string(), |s| format!("{doing} · {s}"))
+        }
+        (true, None) if call.agent.is_none() => "Waiting to start".into(),
+        (true, None) => step.unwrap_or_else(|| "Thinking…".into()),
+        _ if refused => "Refused".into(),
+        _ if call.result.is_none() && call.agent.is_none() => "Not run".into(),
+        _ if call.result.is_none() => format!("Stopped after {count}"),
+        _ => {
+            let took = call.agent.as_ref().and_then(|a| a.took_ms).map(|ms| format!(" · {}", duration_text(ms)));
+            let how = if call.error { "Failed · " } else { "" };
+            format!("{how}{count}{}", took.unwrap_or_default())
+        }
+    };
+    let waits = pending && call.stage == Some(Stage::Waiting);
+    let color = if waits { p.warn } else if call.error || refused { p.danger } else { p.muted };
+    let mut files: Vec<&str> = call.changes.iter().map(|c| c.path.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    let (added, removed) = call.changes.iter().fold((0, 0), |(a, r), c| (a + c.added, r + c.removed));
+    let has_body = !steps.is_empty() || call.result.is_some();
+    let (view, toggle_key) = (rows.view.clone(), key);
+    let head = section_head(format!("tool-{ix}-{i}"), Mdi::Robot, &p)
+        .max_w_full()
+        .map(|d| {
+            let title = div().flex_none().max_w(px(280.)).truncate().text_color(p.text_2).child(one_line(&call.label));
+            if pending && call.agent.is_some() {
+                d.child(pulse(title, SharedString::from(format!("agent-pulse-{ix}-{i}")), 0.))
+            } else {
+                d.child(title)
+            }
+        })
+        .child(div().min_w_0().max_w(px(400.)).truncate().text_color(color).child(state))
+        .when(!files.is_empty(), |d| {
+            let undone = call.changes.iter().all(|c| c.undone);
+            d.child(div().flex_none().child(format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" })))
+                .child(changes::counts(added, removed, &p))
+                .when(undone, |d| d.child(div().flex_none().text_color(p.muted).child("undone")))
+        })
+        .when(has_body, |d| {
+            d.cursor_pointer().child(caret(open)).on_click(move |_, _, cx| {
+                _ = view.update(cx, |this, cx| this.toggle_open(toggle_key.clone(), ix, cx));
+            })
+        });
+    let mut card = div().flex().flex_col().child(div().flex().child(head));
+    if let Some(verdict) = &call.verdict {
+        card = card.child(verdict_line(verdict, &p));
+    }
+    if !open || !has_body {
+        return card;
+    }
+    let mut list = div().flex().flex_col().gap(px(2.)).text_size(px(12.5)).text_color(p.muted);
+    for step in steps {
+        let (look, doing, done) = tool_look(&step.tool);
+        let refused = step.verdict.as_ref().filter(|v| !v.allowed);
+        let verb = match step.done {
+            false => doing.to_string(),
+            true if refused.is_some() => format!("{done} (refused)"),
+            true if step.error => format!("{done} (failed)"),
+            true => done.to_string(),
+        };
+        list = list
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(look, 14.).flex_none())
+                    .child(div().flex_none().when(step.error, |d| d.text_color(p.danger)).child(verb))
+                    .child(div().min_w_0().truncate().child(one_line(&step.label))),
+            )
+            .children(refused.map(|v| verdict_line(v, &p)));
+    }
+    if let Some(result) = &call.result {
+        list = list.child(
+            div()
+                .when(!steps.is_empty(), |d| d.mt(px(8.)).pt(px(8.)).border_t_1().border_color(p.border))
+                .text_size(px(13.5))
+                .text_color(p.text_2)
+                .child(markdown(format!("{}/{ix}/agent{i}", rows.chat_id), result)),
+        );
+    }
+    card.child(
+        div()
+            .id(SharedString::from(format!("tool-body-{ix}-{i}")))
+            .ml(px(13.))
+            .mt(px(4.))
+            .mb(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .border_l_2()
+            .border_color(p.border)
+            .child(list),
+    )
+}
+
+/// A label on one line: a command can have several, and the row has room for one.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Who let a call run or refused it, and why, under its card.
@@ -592,8 +728,10 @@ fn tool_look(name: &str) -> (Mdi, &str, &str) {
         "read_file" => (Mdi::FileDocument, "Reading", "Read"),
         "write_file" => (Mdi::FilePlus, "Writing", "Wrote"),
         "edit_file" => (Mdi::Pencil, "Editing", "Edited"),
+        "append_to_file" => (Mdi::TextBoxPlus, "Adding to", "Added to"),
         "todo_write" => (Mdi::ListChecks, "Updating the task list", "Updated the task list"),
         "ask_user" => (Mdi::Help, "Asking", "Asked"),
+        agent::NAME => (Mdi::Robot, "Starting", "Started"),
         other => (Mdi::Web, other, other),
     }
 }

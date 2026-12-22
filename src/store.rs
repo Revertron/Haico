@@ -41,12 +41,20 @@ pub fn default_policy(tool: &str) -> Policy {
         "list_dir" | "glob" | "grep" | "read_file" | "background_output" | "background_stop" => Policy::Allow,
         // Neither does anything but show the user something.
         "todo_write" | "ask_user" => Policy::Allow,
+        // What a sub-agent does is cleared call by call, and its writes as writes (`gate.rs`).
+        "sub_agent" => Policy::Allow,
         _ => Policy::Ask,
     }
 }
 
 pub fn policy(policies: &Policies, tool: &str) -> Policy {
-    policies.get(tool).copied().unwrap_or_else(|| default_policy(tool))
+    match policies.get(tool) {
+        Some(policy) => *policy,
+        // Until it is set by itself: a chat saved before the tool existed may have writing
+        // switched off, and must not get a new way to write.
+        None if tool == crate::files::APPEND => policy(policies, "write_file"),
+        None => default_policy(tool),
+    }
 }
 
 /// The web tools a chat or `Last` was saved with before policies, as policies: each one on
@@ -165,6 +173,20 @@ pub struct Config {
     pub last: Last,
     pub servers: Vec<Server>,
     pub experts: Vec<Expert>,
+    /// How many sub-agents run at once, where the user has set it; elsewhere the server's word
+    /// on the model counts (`Config::at_once`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<AtOnce>,
+}
+
+/// Kept per model as well as per server: on one LM Studio a sparse model does twice the work in
+/// four slots, while a dense one gets slower with every slot.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AtOnce {
+    pub server: String,
+    /// Empty for the server's default model.
+    pub model: String,
+    pub at_once: usize,
 }
 
 impl Default for Config {
@@ -189,11 +211,22 @@ impl Default for Config {
                 system_prompt: "You are a helpful assistant. Answer concisely and use Markdown where it helps.".into(),
                 ..Default::default()
             }],
+            sub_agents: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// How many sub-agents the user lets this model run at once; None leaves it to the server.
+    pub fn at_once(&self, server: &str, model: &str) -> Option<usize> {
+        self.sub_agents.iter().find(|a| a.server == server && a.model == model).map(|a| a.at_once.max(1))
+    }
+    pub fn set_at_once(&mut self, server: &str, model: &str, at_once: Option<usize>) {
+        self.sub_agents.retain(|a| a.server != server || a.model != model);
+        if let Some(at_once) = at_once {
+            self.sub_agents.push(AtOnce { server: server.into(), model: model.into(), at_once: at_once.max(1) });
+        }
+    }
     pub fn server(&self, name: &str) -> Option<&Server> {
         self.servers.iter().find(|s| s.name == name).or(self.servers.first())
     }
@@ -297,9 +330,52 @@ pub struct ToolCall {
     /// How a call that had to be cleared was answered, and by whom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
-    /// The file the call wrote (`changes.rs`).
+    /// What the call wrote (`changes.rs`), oldest first: one file, or all a sub-agent did. Chats
+    /// saved before sub-agents have a single `change`.
+    #[serde(default, alias = "change", deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
+    /// The sub-agent the call started (`agent.rs`); None until it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<Change>,
+    pub agent: Option<AgentRun>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Change>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Many(Vec<Change>),
+        One(Change),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::Many(changes) => changes,
+        Saved::One(change) => vec![change],
+    })
+}
+
+/// What a sub-agent did, for the user: its calls without what they returned, which is as gone
+/// for the chat as it is for the model.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AgentRun {
+    pub started: u64,
+    /// Milliseconds it took; None while it runs, and when it was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+/// One tool call of a sub-agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step {
+    pub tool: String,
+    pub label: String,
+    /// It has come to an end, well or not.
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
 }
 
 /// One write to a project's file, and what it takes to undo it.
@@ -312,6 +388,9 @@ pub struct Change {
     pub before: Option<String>,
     /// The hash of what was written, to tell whether somebody changed the file since.
     pub after: u64,
+    /// Orders the writes, higher being later (`files::Written::at`).
+    #[serde(default)]
+    pub at: u64,
     /// The unified diff.
     pub diff: String,
     pub added: usize,
@@ -785,7 +864,7 @@ impl Store {
     pub fn prune_checkpoints(&self, chat: &Chat) {
         let Ok(entries) = std::fs::read_dir(self.checkpoints_dir(&chat.id)) else { return };
         let calls = chat.messages.iter().flat_map(|m| &m.tool_calls);
-        let used: std::collections::HashSet<&str> = calls.filter_map(|c| c.change.as_ref()?.before.as_deref()).collect();
+        let used: std::collections::HashSet<&str> = calls.flat_map(|c| &c.changes).filter_map(|c| c.before.as_deref()).collect();
         for entry in entries.flatten() {
             if !entry.file_name().to_str().is_some_and(|n| used.contains(n)) {
                 let _ = std::fs::remove_file(entry.path());
@@ -859,6 +938,41 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_saved_with_a_single_change_is_read_as_a_list() {
+        let change = r#"{"path":"a.txt","after":1,"diff":"","added":1,"removed":0}"#;
+        let read = |field: &str| -> ToolCall {
+            serde_json::from_str(&format!(r#"{{"id":"c","name":"write_file","arguments":"{{}}",{field}}}"#)).unwrap()
+        };
+        assert_eq!(read(&format!(r#""change":{change}"#)).changes[0].path, "a.txt");
+        let call = read(&format!(r#""changes":[{change},{change}]"#));
+        assert_eq!(call.changes.len(), 2);
+        let again: ToolCall = serde_json::from_str(&serde_json::to_string(&call).unwrap()).unwrap();
+        assert_eq!(again.changes.len(), 2);
+    }
+
+    #[test]
+    fn adding_to_files_goes_by_the_policy_for_writing_them_until_it_has_its_own() {
+        let mut policies = Policies::new();
+        assert_eq!(policy(&policies, "append_to_file"), Policy::Ask);
+        policies.insert("write_file".into(), Policy::Deny);
+        assert_eq!(policy(&policies, "append_to_file"), Policy::Deny);
+        policies.insert("append_to_file".into(), Policy::Allow);
+        assert_eq!((policy(&policies, "append_to_file"), policy(&policies, "write_file")), (Policy::Allow, Policy::Deny));
+    }
+
+    #[test]
+    fn how_many_sub_agents_run_is_kept_per_server_and_model() {
+        let mut config = Config::default();
+        config.set_at_once("s", "sparse", Some(4));
+        config.set_at_once("s", "dense", Some(0));
+        let mut config: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!((config.at_once("s", "sparse"), config.at_once("s", "dense")), (Some(4), Some(1)));
+        assert_eq!(config.at_once("other", "sparse"), None);
+        config.set_at_once("s", "sparse", None);
+        assert_eq!(config.at_once("s", "sparse"), None);
+    }
 
     #[test]
     fn chats_that_were_projects_get_one_and_a_title_of_their_own() {
