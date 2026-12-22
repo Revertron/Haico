@@ -17,6 +17,7 @@ use crate::project;
 use crate::request;
 use crate::seen::SharedSeen;
 use crate::shell::Shell;
+use crate::skills::{self, Skill};
 use crate::store::{
     AgentRun, Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
     Store, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
@@ -112,11 +113,17 @@ pub enum UiCmd {
     SetAccess { chat_id: String, mode: Mode, policies: Policies },
     /// How many sub-agents a model runs at once; None goes by what its server says.
     SetAtOnce { server: String, model: String, at_once: Option<usize> },
+    /// How big a model's context is; None goes by what its server says.
+    SetWindow { server: String, model: String, tokens: Option<u64> },
     /// Starts an MCP server, by its key, for this project or for a chat without one; `again` stops
     /// it first.
     StartMcp { server: String, project: Option<PathBuf>, again: bool },
     /// Tries an MCP server that is being set up.
     ProbeMcp { server: McpServer, project: Option<PathBuf> },
+    /// Asks for the skills there are in this project, or without one.
+    ListSkills { project: Option<PathBuf> },
+    /// Shows the folder for the user's own skills, made if need be.
+    OpenSkills,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -180,6 +187,8 @@ pub enum Event {
     Mcp(Vec<mcp::Status>),
     /// The answer to `UiCmd::ProbeMcp`: the names of its tools.
     McpProbe(Result<Vec<String>, String>),
+    /// All the skills there are in this project, those switched off in Settings too.
+    Skills { project: Option<PathBuf>, skills: Vec<Skill> },
     /// A chat now waits for the user's answer about a call, or no longer does.
     Approval { chat_id: String, approval: Option<Approval> },
     /// The messages waiting in a chat.
@@ -365,6 +374,7 @@ struct Turn {
     started: Instant,
     expert: Option<Expert>,
     shell: Result<Shell, String>,
+    skills: Arc<Vec<Skill>>,
     /// The system prompt, made for the first round and kept for the rest: one that changed
     /// halfway would have the server read the whole conversation again.
     system: Option<String>,
@@ -676,6 +686,9 @@ impl Controller {
                         if let Some(n) = m.parallel {
                             self.parallel.insert((server.clone(), m.id.clone()), n);
                         }
+                    }
+                    if let Some(n) = llm::answering(&models, "").and_then(|m| m.context_length) {
+                        self.context_lengths.insert((server.clone(), String::new()), n);
                     }
                     if let Some(n) = llm::answering(&models, "").and_then(|m| m.parallel) {
                         self.parallel.insert((server.clone(), String::new()), n);
@@ -1016,6 +1029,10 @@ impl Controller {
                 self.save(&chat);
                 self.emit(Event::Todos { chat_id, todos: Vec::new() });
             }
+            UiCmd::SetWindow { server, model, tokens } => {
+                self.config.set_window(&server, &model, tokens);
+                self.save_config();
+            }
             UiCmd::SetAtOnce { server, model, at_once } => {
                 self.config.set_at_once(&server, &model, at_once);
                 self.save_config();
@@ -1024,6 +1041,21 @@ impl Controller {
             UiCmd::StartMcp { server, project, again: true } => self.mcp.restart(&server, project.as_deref()),
             // Why it can't be is in the menu it was asked from.
             UiCmd::StartMcp { server, project, again: false } => drop(self.mcp.start(&server, project.as_deref())),
+            UiCmd::ListSkills { project } => {
+                let (store, events) = (self.store.clone(), self.events.clone());
+                tokio::task::spawn_blocking(move || {
+                    let skills = store.skills(project.as_deref());
+                    let _ = events.send(Event::Skills { project, skills });
+                });
+            }
+            UiCmd::OpenSkills => {
+                let dir = self.store.skills_dir();
+                let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                let opened = std::fs::create_dir_all(&dir).and_then(|()| std::process::Command::new(program).arg(&dir).spawn());
+                if let Err(e) = opened {
+                    self.toast(format!("{} can't be opened: {e}", dir.display()));
+                }
+            }
             UiCmd::ProbeMcp { server, project } => {
                 let events = self.events.clone();
                 tokio::spawn(async move {
@@ -1082,6 +1114,12 @@ impl Controller {
     fn at_once(&self, server: &str, model: &str) -> usize {
         let known = || self.parallel.get(&(server.to_string(), model.to_string())).copied();
         self.config.at_once(server, model).or_else(known).unwrap_or(1)
+    }
+
+    /// The size of a model's context: the user's number, else the server's.
+    fn window(&self, server: &str, model: &str) -> Option<u64> {
+        let known = || self.context_lengths.get(&(server.to_string(), model.to_string())).copied();
+        self.config.window(server, model).or_else(known)
     }
 
     /// Gives every model's slots the number that now holds.
@@ -1411,12 +1449,23 @@ impl Controller {
         true
     }
 
-    /// Reads what the chat's last message, a user's, names of its project.
+    /// The skills a chat can use.
+    fn skills(&self, project: Option<&std::path::Path>) -> Vec<Skill> {
+        let mut skills = self.store.skills(project);
+        skills.retain(|s| !self.config.skills_off.contains(&s.name));
+        skills
+    }
+
+    /// Reads what the chat's last message, a user's, names of its project, and the skills it starts.
     fn read_mentions(&mut self, chat_id: &str) {
+        let Some(project) = self.chat(chat_id).map(|c| c.project.clone()) else { return };
+        let skills = self.skills(project.as_deref());
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
-        let (Some(root), Some(last)) = (&chat.project, chat.messages.last_mut()) else { return };
+        let runs = project.is_some() && policy(&chat.policies, crate::command::NAME) != Policy::Deny;
+        let Some(last) = chat.messages.last_mut() else { return };
         let seen = self.seen.entry(chat_id.to_string()).or_default();
-        last.mentions = mention::read(root, &last.content, &mut seen.lock().unwrap());
+        last.mentions = project.map(|root| mention::read(&root, &last.content, &mut seen.lock().unwrap())).unwrap_or_default();
+        last.mentions.extend(skills::started(&skills, &last.content, runs));
     }
 
     fn queue_view(&self, chat_id: &str) -> Vec<QueuedView> {
@@ -1440,6 +1489,7 @@ impl Controller {
         if need == Need::Round && self.deliver_queue(chat_id) {
             self.emit_last_message(chat_id, false);
         }
+        let window = self.chats.iter().find(|c| c.id == chat_id).and_then(|c| self.window(&c.server, &c.model));
         let Some(turn) = self.turns.get_mut(chat_id) else { return };
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
         // The message made for the answer that was refused; the next try makes its own.
@@ -1447,8 +1497,7 @@ impl Controller {
         if need == Need::Room && chat.messages.last().is_some_and(blank) {
             chat.messages.pop();
         }
-        let system = turn.system.get_or_insert_with(|| project::system_prompt(chat, turn.expert.as_ref(), &turn.shell));
-        let window = self.context_lengths.get(&(chat.server.clone(), chat.model.clone())).copied();
+        let system = turn.system.get_or_insert_with(|| project::system_prompt(chat, turn.expert.as_ref(), &turn.shell, &turn.skills));
         let limit = window.map(|w| w * self.config.compact_at.min(100) / 100).filter(|l| *l > 0);
         let used = compact::used(chat, system);
         let over = limit.is_some_and(|l| used > l);
@@ -1611,7 +1660,7 @@ impl Controller {
         self.save(&chat);
 
         let client = Client::new(&server);
-        let window = self.context_lengths.get(&(server.name.clone(), chat.model.clone())).copied();
+        let window = self.window(&server.name, &chat.model);
         // A tool set to Deny is not offered at all: a tool the model cannot see is one it does
         // not spend a round trying.
         let mut enabled: Vec<String> = tools::ALL.iter().map(|n| n.to_string()).collect();
@@ -1620,6 +1669,12 @@ impl Controller {
             enabled.extend(files::ALL.into_iter().chain(rest).map(str::to_string));
         }
         enabled.retain(|n| policy(&options.policies, n) != Policy::Deny);
+        let skills = Arc::new(self.skills(chat.project.as_deref()));
+        // One the user has started may have files to read, whatever the model is told of the others.
+        let told = skills::on(&options.policies, chat.project.is_some()) && skills.iter().any(|s| s.for_model);
+        if told || (policy(&options.policies, skills::NAME) != Policy::Deny && chat.messages.iter().any(|m| skills::named(&m.mentions))) {
+            enabled.push(skills::NAME.into());
+        }
         let helpers = (policy(&options.policies, agent::NAME) != Policy::Deny && agent::has_tools(&enabled)).then(|| Helpers {
             chat: Chat { messages: Vec::new(), compactions: Vec::new(), todos: Vec::new(), context_tokens: None, ..chat.clone() },
             expert: expert.clone(),
@@ -1664,6 +1719,7 @@ impl Controller {
                 jobs: self.jobs.entry(chat_id.to_string()).or_default().clone(),
                 seen,
                 mcp: Default::default(),
+                skills: skills.clone(),
             },
             helpers,
             mcp_servers,
@@ -1680,6 +1736,7 @@ impl Controller {
                 started: Instant::now(),
                 expert,
                 shell,
+                skills,
                 system: None,
                 reasoning_started: None,
                 reasoning_ended: None,

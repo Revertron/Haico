@@ -4,6 +4,7 @@
 
 use crate::mcp::{self, McpServer};
 use crate::shell::ShellChoice;
+use crate::skills::{self, Skill};
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,9 @@ pub fn default_policy(tool: &str) -> Policy {
         "todo_write" | "ask_user" => Policy::Allow,
         // What a sub-agent does is cleared call by call, and its writes as writes (`gate.rs`).
         "sub_agent" => Policy::Allow,
+        // It reads instructions; what they have the model do is cleared like anything else. Whether
+        // a chat has it on is `skills::on`.
+        crate::skills::NAME => Policy::Allow,
         server if mcp::is_key(server) => Policy::Deny,
         _ => Policy::Ask,
     }
@@ -186,9 +190,24 @@ pub struct Config {
     /// on the model counts (`Config::at_once`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sub_agents: Vec<AtOnce>,
+    /// How big a model's context is, where the user has said so: many servers don't
+    /// (`Config::window`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context_sizes: Vec<ContextSize>,
     /// The MCP servers a chat can switch on (`mcp.rs`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServer>,
+    /// The skills that are left out, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills_off: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextSize {
+    pub server: String,
+    /// Empty for the server's default model.
+    pub model: String,
+    pub tokens: u64,
 }
 
 /// Kept per model as well as per server: on one LM Studio a sparse model does twice the work in
@@ -224,7 +243,9 @@ impl Default for Config {
                 ..Default::default()
             }],
             sub_agents: Vec::new(),
+            context_sizes: Vec::new(),
             mcp_servers: Vec::new(),
+            skills_off: Vec::new(),
         }
     }
 }
@@ -238,6 +259,16 @@ impl Config {
         self.sub_agents.retain(|a| a.server != server || a.model != model);
         if let Some(at_once) = at_once {
             self.sub_agents.push(AtOnce { server: server.into(), model: model.into(), at_once: at_once.max(1) });
+        }
+    }
+    /// The size of a model's context as the user has set it; None leaves it to the server.
+    pub fn window(&self, server: &str, model: &str) -> Option<u64> {
+        self.context_sizes.iter().find(|c| c.server == server && c.model == model).map(|c| c.tokens).filter(|n| *n > 0)
+    }
+    pub fn set_window(&mut self, server: &str, model: &str, tokens: Option<u64>) {
+        self.context_sizes.retain(|c| c.server != server || c.model != model);
+        if let Some(tokens) = tokens {
+            self.context_sizes.push(ContextSize { server: server.into(), model: model.into(), tokens });
         }
     }
     pub fn server(&self, name: &str) -> Option<&Server> {
@@ -314,15 +345,21 @@ pub struct Message {
     pub mentions: Vec<Mention>,
 }
 
-/// A file or folder named in a message (`mention.rs`).
+/// A file or folder named in a message with an @ (`mention.rs`), or a skill with a / (`skills.rs`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Mention {
-    /// Relative to the project folder.
+    /// Relative to the project folder; a skill's name with its /, which no such path begins with.
     pub path: String,
     /// How much of it the model got, or why nothing; for the user.
     pub about: String,
     /// What the model is sent: the contents as read_file or list_dir gives them.
     pub text: String,
+}
+
+impl Mention {
+    pub fn is_skill(&self) -> bool {
+        self.path.starts_with('/')
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -616,6 +653,9 @@ pub fn now_ms() -> u64 {
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
+    /// The user's home folder, for the skills kept there. None in tests, which would find the
+    /// developer's own.
+    home: Option<PathBuf>,
 }
 
 impl Store {
@@ -626,12 +666,23 @@ impl Store {
             .context("no APPDATA or HOME to keep data in")?;
         let dir = base.join("haico_agent");
         std::fs::create_dir_all(dir.join("chats")).with_context(|| format!("creating {}", dir.display()))?;
-        Ok(Store { dir })
+        let home = std::env::var_os("USERPROFILE").or(std::env::var_os("HOME")).map(PathBuf::from);
+        Ok(Store { dir, home })
     }
 
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Store {
-        Store { dir }
+        Store { dir, home: None }
+    }
+
+    /// Where the user's skills for Haico go.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.dir.join("skills")
+    }
+
+    /// The skills on this machine, and a project's.
+    pub fn skills(&self, project: Option<&Path>) -> Vec<Skill> {
+        skills::find(&skills::places(project, &self.skills_dir(), self.home.as_deref()))
     }
 
     pub fn load_config(&self) -> Config {

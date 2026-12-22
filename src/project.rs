@@ -3,6 +3,7 @@
 
 use crate::command;
 use crate::shell::Shell;
+use crate::skills::{self, Skill};
 use crate::store::{Chat, Expert, Policy, now_ms, policy};
 use crate::tasks;
 use std::path::Path;
@@ -73,7 +74,8 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Everything the model is told before the conversation; empty when there is nothing to say.
-pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell, String>) -> String {
+pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell, String>, skills: &[Skill]) -> String {
+    let skills = skills::index(skills).filter(|_| skills::on(&chat.policies, chat.project.is_some()));
     let mut parts: Vec<String> = Vec::new();
     let on = |name: &str| policy(&chat.policies, name) != Policy::Deny;
     let named = |list: &[(&str, &str)]| -> Vec<String> {
@@ -94,7 +96,10 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
             join(&web)
         ));
     }
-    let Some(dir) = &chat.project else { return parts.join("\n\n") };
+    let Some(dir) = &chat.project else {
+        parts.extend(skills);
+        return parts.join("\n\n");
+    };
 
     let abilities = named(&[
         ("list_dir", "see what is in a folder with list_dir"),
@@ -165,6 +170,8 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
              above wherever the two disagree.\n\n{text}"
         ));
     }
+    // After them, and with no word on which goes first: a skill is a way to do one kind of task.
+    parts.extend(skills);
     parts.join("\n\n")
 }
 
@@ -217,16 +224,16 @@ mod tests {
         assert_eq!(instructions(&dir).unwrap().0, "AGENTS.md");
 
         let chat = Chat { project: Some(dir), git: Some("on branch x".into()), ..Chat::default() };
-        let prompt = system_prompt(&chat, None, &Err("none".into()));
+        let prompt = system_prompt(&chat, None, &Err("none".into()), &[]);
         assert!(prompt.contains("on branch x") && prompt.contains("# How to work"), "{prompt}");
         assert!(prompt.ends_with("use spaces"), "{prompt}");
     }
 
     #[test]
     fn a_plain_chat_is_told_only_what_applies_to_it() {
-        assert_eq!(system_prompt(&Chat::default(), None, &Err("none".into())), "");
+        assert_eq!(system_prompt(&Chat::default(), None, &Err("none".into()), &[]), "");
         let policies = [("web_search".to_string(), Policy::Allow)].into_iter().collect();
-        let prompt = system_prompt(&Chat { policies, ..Chat::default() }, None, &Err("none".into()));
+        let prompt = system_prompt(&Chat { policies, ..Chat::default() }, None, &Err("none".into()), &[]);
         assert!(prompt.contains("web_search") && !prompt.contains("web_get") && !prompt.contains("project"), "{prompt}");
     }
 

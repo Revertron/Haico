@@ -5,6 +5,7 @@
 use crate::command;
 use crate::files;
 use crate::shell::Shell;
+use crate::skills;
 use crate::llm::Client;
 use crate::markdown;
 use crate::readable;
@@ -99,6 +100,9 @@ fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
     }
     list.extend(files::ALL.iter().filter(|n| on(n)).filter_map(|n| files::definition(n)));
     list.extend([tasks::TODO, tasks::ASK].iter().filter(|n| on(n)).filter_map(|n| tasks::definition(n)));
+    if on(skills::NAME) {
+        list.push(skills::definition());
+    }
     if on(command::NAME) {
         list.push(command::definition(shell));
     }
@@ -127,6 +131,8 @@ pub struct Setup {
     pub seen: crate::seen::SharedSeen,
     /// The tools of the chat's MCP servers; `enabled` names the ones that are on.
     pub mcp: Arc<Vec<crate::mcp::Tool>>,
+    /// The skills there are, for the `skill` tool.
+    pub skills: Arc<Vec<skills::Skill>>,
 }
 
 impl Setup {
@@ -169,6 +175,7 @@ fn label_key(name: &str) -> &'static str {
         command::NAME | command::BACKGROUND => "command",
         tasks::ASK => "question",
         crate::agent::NAME => "title",
+        skills::NAME => "name",
         _ => "path",
     }
 }
@@ -189,6 +196,11 @@ pub fn label(name: &str, arguments: &str) -> String {
     }
     if name == crate::agent::NAME {
         return crate::agent::title(&args);
+    }
+    if name == skills::NAME
+        && let (Some(skill), Some(file)) = (args["name"].as_str(), args["file"].as_str())
+    {
+        return format!("{skill} · {file}");
     }
     if crate::mcp::split(name).is_some() {
         return crate::mcp::label(&args);
@@ -270,6 +282,9 @@ impl WebTools {
                 command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
                 _ => files::call(root, name, &args, &setup.seen, record).await,
             };
+        }
+        if name == skills::NAME {
+            return skills::call(&setup.skills, &args, setup.project.is_some() && offered(command::NAME)).await;
         }
         if let Some(tool) = setup.mcp.iter().find(|t| t.name == name) {
             // Boxed: rmcp's future is big enough to overflow the stack in a debug build.

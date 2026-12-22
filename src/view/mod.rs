@@ -46,7 +46,7 @@ const CHAT_MIN: f32 = 460.;
 const HEADER_LINE: f32 = 4.;
 
 /// What the composer of a project's new chat says.
-const PROJECT_PROMPT: &str = "Ask about this project, or say what to change. @ names a file…";
+const PROJECT_PROMPT: &str = "Ask about this project, or say what to change. @ names a file, / a skill…";
 
 /// The room under the last message, when no question is pinned or the answer has outgrown it.
 const SPACER_MIN: Pixels = px(24.);
@@ -176,6 +176,7 @@ pub struct HaicoView {
     /// What a message can name with an @, and the list of it while one is typed.
     pub files: mentions::Files,
     pub mention: Option<mentions::Menu>,
+    pub skills: mentions::Skills,
     /// Projects whose chats are all listed in the sidebar, by id.
     pub all_chats: HashSet<String>,
     /// Chats whose turn ended while the user looked elsewhere.
@@ -201,6 +202,10 @@ pub struct HaicoView {
     pub search: Entity<InputState>,
     pub model_search: Entity<InputState>,
     pub model_query: String,
+    /// The size of a model's context, set by hand, and the server and model it is for: picking
+    /// another closes the menu, which is what puts the number in force.
+    pub window_input: Entity<InputState>,
+    window_for: (String, String),
     /// The calls chats wait on the user about, by chat id.
     pub approvals: HashMap<String, Approval>,
     /// What the model should do instead, sent with a rejection.
@@ -254,6 +259,7 @@ impl HaicoView {
         let edit_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 14).submit_on_enter(true));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let window_input = cx.new(|cx| InputState::new(window, cx));
         let reject_note = cx.new(|cx| InputState::new(window, cx).placeholder("Or tell it what to do instead…"));
         let own_answer = cx.new(|cx| InputState::new(window, cx).placeholder("Or write your own answer…"));
         let composer_focus = composer.read(cx).focus_handle(cx);
@@ -306,6 +312,11 @@ impl HaicoView {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&window_input, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.keep_window(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
             cx.observe_window_activation(window, |this, window, cx| this.attended(window, cx)),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.config.theme == "system" {
@@ -352,6 +363,7 @@ impl HaicoView {
             new_instructions: None,
             files: mentions::Files::default(),
             mention: None,
+            skills: mentions::Skills::default(),
             all_chats: HashSet::new(),
             unseen: HashSet::new(),
             named: false,
@@ -370,6 +382,8 @@ impl HaicoView {
             search,
             model_search,
             model_query: String::new(),
+            window_input,
+            window_for: Default::default(),
             approvals: HashMap::new(),
             reject_note,
             own_answer,
@@ -537,6 +551,12 @@ impl HaicoView {
                 }
             }
             Event::Mcp(servers) => self.mcp = servers,
+            Event::Skills { project, skills } => {
+                self.set_skills(project, skills);
+                if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    settings.update(cx, |_, cx| cx.notify());
+                }
+            }
             Event::McpProbe(result) => {
                 if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
                     let result = result.map(|tools| match tools.len() {
@@ -575,6 +595,7 @@ impl HaicoView {
             Some("web") => Some(settings::Tab::Web),
             Some("projects") => Some(settings::Tab::Projects),
             Some("mcp") => Some(settings::Tab::Mcp),
+            Some("skills") => Some(settings::Tab::Skills),
             Some("general") => Some(settings::Tab::General),
             _ => None,
         };
@@ -1026,6 +1047,40 @@ impl HaicoView {
         cx.notify();
     }
 
+    /// The size of the chosen model's context as its server has it.
+    pub fn auto_window(&self) -> Option<u64> {
+        crate::llm::answering(&self.models.get(&self.opts.server)?.list, &self.opts.model)?.context_length
+    }
+
+    /// The size of the chosen model's context: the user's number, else the server's.
+    pub fn window(&self) -> Option<u64> {
+        self.config.window(&self.opts.server, &self.opts.model).or_else(|| self.auto_window())
+    }
+
+    /// Puts the chosen model's number into the field, as the menu opens.
+    pub fn load_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (server, model) = (self.opts.server.clone(), self.opts.model.clone());
+        let own = self.config.window(&server, &model).map(|n| n.to_string()).unwrap_or_default();
+        let auto = self.auto_window().map_or("e.g. 128K".to_string(), |n| n.to_string());
+        self.window_for = (server, model);
+        self.window_input.update(cx, |s, cx| {
+            s.set_placeholder(auto, window, cx);
+            s.set_value(own, window, cx);
+        });
+    }
+
+    /// Puts the number in the field in force. Not as it is typed: a turn would find the first
+    /// digits to be the size, and summarize the chat to fit them.
+    pub fn keep_window(&mut self, cx: &mut Context<Self>) {
+        let Ok(tokens) = read_tokens(&self.window_input.read(cx).value()) else { return };
+        let (server, model) = self.window_for.clone();
+        if self.config.window(&server, &model) != tokens {
+            self.config.set_window(&server, &model, tokens);
+            self.send(UiCmd::SetWindow { server, model, tokens });
+        }
+        cx.notify();
+    }
+
     /// How many sub-agents the chosen model runs at once when the user leaves it to the server.
     pub fn auto_at_once(&self) -> Option<usize> {
         crate::llm::answering(&self.models.get(&self.opts.server)?.list, &self.opts.model)?.parallel
@@ -1040,6 +1095,8 @@ impl HaicoView {
     }
 
     pub fn open_settings(&mut self, tab: settings::Tab, window: &mut Window, cx: &mut Context<Self>) {
+        // They may have been added to since the last time.
+        self.list_skills();
         let app = cx.entity().downgrade();
         let settings = cx.new(|cx| settings::Settings::new(self.config.clone(), &self.opts, tab, app, window, cx));
         self.settings = Some(settings.downgrade());
@@ -1283,4 +1340,36 @@ pub fn format_tokens(n: u64) -> String {
         return format!("{}K", (n as f64 / 1000.0).round());
     }
     n.to_string()
+}
+
+/// Reads a number of tokens as people write one: 131072, 131,072, 128K, 1M. None when there is
+/// none, and Err when it is something else.
+pub fn read_tokens(text: &str) -> Result<Option<u64>, ()> {
+    let text: String = text.to_lowercase().chars().filter(|c| !c.is_whitespace() && !",_".contains(*c)).collect();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (digits, unit) = match text.strip_suffix('k') {
+        Some(digits) => (digits, 1e3),
+        None => text.strip_suffix('m').map_or((text.as_str(), 1.), |digits| (digits, 1e6)),
+    };
+    let tokens = digits.parse::<f64>().map_err(|_| ())? * unit;
+    if tokens.is_finite() && tokens >= 1. { Ok(Some(tokens as u64)) } else { Err(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    // By name: GPUI brings a `test` macro of its own.
+    use super::read_tokens;
+
+    #[test]
+    fn a_number_of_tokens_is_read_as_people_write_it() {
+        for (text, tokens) in [("131072", 131_072), ("131,072", 131_072), (" 32 768 ", 32_768), ("128K", 128_000), ("1.5m", 1_500_000)] {
+            assert_eq!(read_tokens(text), Ok(Some(tokens)), "{text}");
+        }
+        assert_eq!(read_tokens(" "), Ok(None));
+        for bad in ["big", "0", "-5", "k", "inf", "12x"] {
+            assert_eq!(read_tokens(bad), Err(()), "{bad}");
+        }
+    }
 }

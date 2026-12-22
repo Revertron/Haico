@@ -8,6 +8,7 @@ use crate::agent;
 use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::mcp;
+use crate::skills;
 use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -252,6 +253,12 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
             m.mentions.iter().enumerate().map(|(n, (path, about))| {
                 let name = path.rsplit('/').next().unwrap_or(path).to_string();
                 let tip = SharedString::from(format!("{path} ({about}): sent with the message"));
+                let look = match about.as_str() {
+                    // As a skill's path begins, and no file's.
+                    _ if path.starts_with('/') => Mdi::School,
+                    "folder" => Mdi::Folder,
+                    _ => Mdi::FileDocument,
+                };
                 div()
                     .id(SharedString::from(format!("mention-{ix}-{n}")))
                     .flex()
@@ -265,7 +272,7 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
                     .border_color(p.border)
                     .text_size(px(12.5))
                     .text_color(p.text_2)
-                    .child(icon(if about == "folder" { Mdi::Folder } else { Mdi::FileDocument }, 14.).flex_none())
+                    .child(icon(look, 14.).flex_none())
                     .child(div().flex_none().max_w(px(200.)).truncate().child(name))
                     .child(div().min_w_0().truncate().text_color(p.muted).child(about.clone()))
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -737,6 +744,7 @@ fn tool_look(name: &str) -> (Mdi, Cow<'static, str>, Cow<'static, str>) {
         "append_to_file" => (Mdi::TextBoxPlus, "Adding to", "Added to"),
         "todo_write" => (Mdi::ListChecks, "Updating the task list", "Updated the task list"),
         "ask_user" => (Mdi::Help, "Asking", "Asked"),
+        skills::NAME => (Mdi::School, "Reading the skill", "Read the skill"),
         agent::NAME => (Mdi::Robot, "Starting", "Started"),
         other => return (Mdi::Web, other.to_string().into(), other.to_string().into()),
     };

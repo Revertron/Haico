@@ -352,6 +352,7 @@ pub fn setup(of: &Setup, task: &Task) -> Setup {
         jobs: Default::default(),
         seen: Default::default(),
         mcp: of.mcp.clone(),
+        skills: Default::default(),
     }
 }
 

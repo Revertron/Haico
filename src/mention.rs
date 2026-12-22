@@ -73,13 +73,16 @@ pub fn read(root: &Path, text: &str, seen: &mut Seen) -> Vec<Mention> {
 
 /// The mentions as the model gets them, with the message.
 pub fn for_model(mentions: &[Mention]) -> Option<String> {
-    let texts: Vec<&str> = mentions.iter().map(|m| m.text.trim_end()).collect();
-    (!texts.is_empty()).then(|| {
-        format!(
-            "[haico] What the message names with an @, read from the project as it was sent:\n\n{}",
-            texts.join("\n\n")
-        )
-    })
+    let part = |skills: bool, what: &str| {
+        let texts: Vec<&str> = mentions.iter().filter(|m| m.is_skill() == skills).map(|m| m.text.trim_end()).collect();
+        (!texts.is_empty()).then(|| format!("[haico] {what}\n\n{}", texts.join("\n\n")))
+    };
+    let parts = [
+        part(false, "What the message names with an @, read from the project as it was sent:"),
+        part(true, "The message starts a skill with its /name. Follow its instructions:"),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// The entries of `files` that match what was typed, best first: a name that starts with it,

@@ -4,7 +4,7 @@
 
 use crate::store::{Server, ServerKind, ToolCall};
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -13,6 +13,8 @@ const USER_AGENT: &str = concat!("Haico/", env!("CARGO_PKG_VERSION"));
 /// Waits before each retry of a request the server failed on its own account. Only tried
 /// while nothing of the reply has arrived yet: a half-shown answer is not silently replaced.
 const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+/// The model list waits for this, and is worth more than what it adds.
+const PROPS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn normalize_base_url(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
@@ -318,16 +320,28 @@ impl Client {
         if !response.status().is_success() {
             return Err(Self::status_error(response).await);
         }
-        #[derive(Deserialize)]
-        struct Listed {
-            data: Vec<Entry>,
+        let listed: Value = response.json().await.context("Unreadable model list")?;
+        let listed = listed["data"].as_array().context("Unreadable model list")?;
+        let mut models = Vec::new();
+        for entry in listed {
+            let Some(id) = entry["id"].as_str().map(str::to_string) else { continue };
+            let context_length = match listed_context(entry) {
+                None if entry["owned_by"] == "llamacpp" => self.llamacpp_context(&id).await,
+                known => known,
+            };
+            models.push(ModelInfo { name: id.clone(), id, context_length, ..Default::default() });
         }
-        #[derive(Deserialize)]
-        struct Entry {
-            id: String,
-        }
-        let listed: Listed = response.json().await.context("Unreadable model list")?;
-        Ok(listed.data.into_iter().map(|m| ModelInfo { name: m.id.clone(), id: m.id, ..Default::default() }).collect())
+        Ok(models)
+    }
+
+    /// The window llama.cpp runs a model with, which its list doesn't have: only the size the model
+    /// was trained for, often many times that.
+    async fn llamacpp_context(&self, id: &str) -> Option<u64> {
+        // One that serves several models would load each it is asked about.
+        let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("model", id).append_pair("autoload", "false").finish();
+        let request = self.get(&format!("/props?{query}")).timeout(PROPS_TIMEOUT);
+        let props: Value = request.send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+        props["default_generation_settings"]["n_ctx"].as_u64().filter(|n| *n > 0)
     }
 
     async fn lmstudio_models(&self) -> Result<Vec<ModelInfo>> {
@@ -368,6 +382,13 @@ impl Client {
     }
 }
 
+/// The context window in an entry of `/v1/models`. OpenAI's own has none, and each server that adds
+/// it has its name for it: OpenRouter, vLLM and SGLang, Groq, Mistral.
+fn listed_context(entry: &Value) -> Option<u64> {
+    let names = ["context_length", "max_model_len", "context_window", "max_context_length"];
+    names.iter().find_map(|name| entry[*name].as_u64()).filter(|n| *n > 0)
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -384,14 +405,49 @@ pub struct ModelInfo {
 }
 
 /// The model of a list that answers a request naming `id`; one naming none goes to what the
-/// server has loaded.
+/// server has loaded, or to the only one it has.
 pub fn answering<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
-    models.iter().find(|m| if id.is_empty() { m.loaded } else { m.id == id })
+    models.iter().find(|m| if id.is_empty() { m.loaded || models.len() == 1 } else { m.id == id })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::html_text;
+    use super::*;
+    use crate::store::Server;
+
+    #[tokio::test]
+    async fn the_context_size_is_found_wherever_a_server_has_it() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, body) = if asked.starts_with("GET /v1/models") {
+                    let llama = |id: &str| serde_json::json!({ "id": id, "owned_by": "llamacpp", "meta": { "n_ctx_train": 131072 } });
+                    let known = [("a", "context_length"), ("b", "max_model_len"), ("c", "context_window")];
+                    let known = known.map(|(id, name)| serde_json::json!({ "id": id, name: 1000 }));
+                    let data: Vec<_> = known.into_iter().chain([llama("run"), llama("idle"), serde_json::json!({ "id": "plain" })]).collect();
+                    ("200 OK", serde_json::json!({ "data": data }))
+                } else if asked.starts_with("GET /props?model=run&autoload=false") {
+                    ("200 OK", serde_json::json!({ "default_generation_settings": { "n_ctx": 8192 } }))
+                } else {
+                    ("400 Bad Request", Value::Null)
+                };
+                let body = body.to_string();
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let server = Server { name: "s".into(), url, token: String::new(), kind: ServerKind::Openai };
+        let models = Client::new(&server).list_models(&server.kind).await.unwrap();
+        let found: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.context_length)).collect();
+        let sized = [("a", Some(1000)), ("b", Some(1000)), ("c", Some(1000)), ("run", Some(8192)), ("idle", None), ("plain", None)];
+        assert_eq!(found, sized);
+        // Named or not, a server's only model is the one that answers.
+        assert!(answering(&models, "").is_none() && answering(&models[..1], "").is_some());
+    }
 
     #[test]
     fn error_page_text() {

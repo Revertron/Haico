@@ -5,6 +5,7 @@ use crate::agent;
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::mcp;
+use crate::skills;
 use crate::store::{Mode, Policy, Role, ServerKind, Status, policy};
 use crate::tasks::{self, Question};
 use gpui_kit::base::SelectableText;
@@ -562,12 +563,16 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
             }
             list
         };
-        // Neither waits for approval itself: a question is one, and a sub-agent's calls are each
-        // cleared as the chat's own.
+        // None waits for approval itself: a question is one, a skill is read, and a sub-agent's calls
+        // are each cleared as the chat's own.
         let on_off = [(Policy::Allow, "Allow"), (Policy::Deny, "Deny")];
         let switch = |name: &'static str| {
             let weak = weak.clone();
-            segmented(name, &on_off, policy(&policies, name), px(24.), &p, move |value: Policy| {
+            let value = match name {
+                skills::NAME if !skills::on(&policies, project) => Policy::Deny,
+                _ => policy(&policies, name),
+            };
+            segmented(name, &on_off, value, px(24.), &p, move |value: Policy| {
                 let weak = weak.clone();
                 move |cx: &mut App| {
                     _ = weak.update(cx, |this, cx| this.set_policy(name, value, cx));
@@ -576,18 +581,20 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         };
         let helpers = tool_row(Mdi::Robot, "Sub-agents", "Do parts of a task on their own", &p)
             .child(switch(agent::NAME));
+        let lore = tool_row(Mdi::School, "Skills", "Loaded when they fit; /name works too", &p)
+            .child(switch(skills::NAME));
         list = rows(list.child(menu_sep(&p)).child(menu_label("Web", &p)), &WEB_TOOLS);
         // A project's list is long enough to reach the window's bottom; the search settings
         // stay one click away in Settings.
         if project {
             let list = rows(list.child(menu_sep(&p)).child(menu_label("Project", &p)), &PROJECT_TOOLS);
-            return framed(list.child(helpers).child(
+            return framed(list.child(helpers).child(lore).child(
                 tool_row(Mdi::Help, "Ask you questions", "A question waits for your answer, in Auto too", &p)
                     .child(switch(tasks::ASK)),
             ));
         }
         let app = view.downgrade();
-        framed(list.child(helpers).child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
+        framed(list.child(helpers).child(lore).child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
             move |_, window, cx| {
                 // Closed first: left open, the menu stayed on top of the settings dialog.
                 popover.update(cx, |s, cx| s.dismiss(window, cx));
@@ -915,8 +922,12 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
         None => view.opts.model.clone(),
     };
     let app = cx.entity().downgrade();
+    let opened = app.clone();
     Popover::new("model-menu")
         .anchor(Anchor::BottomRight)
+        .on_open_change(move |open, window, cx| {
+            _ = opened.update(cx, |this, cx| if *open { this.load_window(window, cx) } else { this.keep_window(cx) });
+        })
         .trigger(chip("model", Mdi::Creation, label).tooltip("Model"))
         .content(move |_, _, cx| {
             let p = super::palette(cx);
@@ -967,7 +978,7 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
                 .collect();
             for m in &shown {
                 let mut sub: Vec<String> = [m.params.clone(), m.quant.clone()].into_iter().flatten().collect();
-                if let Some(n) = m.context_length {
+                if let Some(n) = this.config.window(&server, &m.id).or(m.context_length) {
                     sub.push(format!("{} ctx", format_tokens(n)));
                 }
                 let sub = if sub.is_empty() && m.name != m.id { m.id.clone() } else { sub.join(" · ") };
@@ -987,7 +998,7 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             if !loading && error.is_none() && shown.is_empty() {
                 rows = rows.child(menu_note("No models.", false, &p));
             }
-            menu = menu.child(rows).child(menu_sep(&p)).child(at_once_row(this, view.downgrade(), &p));
+            menu = menu.child(rows).child(menu_sep(&p)).child(window_row(this, cx, &p)).child(at_once_row(this, view.downgrade(), &p));
             if query.is_empty() {
                 let view = view.downgrade();
                 menu = menu.child(menu_sep(&p)).child(
@@ -1001,6 +1012,18 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             }
             menu
         })
+}
+
+/// How big the chosen model's context is: the server's number, or the user's.
+fn window_row(view: &HaicoView, cx: &App, p: &Palette) -> impl IntoElement + use<> {
+    let sub = match (super::read_tokens(&view.window_input.read(cx).value()), view.auto_window()) {
+        (Err(()), _) => "Not a number of tokens".to_string(),
+        (Ok(Some(n)), _) => format!("{} tokens, set by you", format_tokens(n)),
+        (_, Some(n)) => format!("{} tokens, says the server", format_tokens(n)),
+        (_, None) => "The server doesn't say".to_string(),
+    };
+    tool_row(Mdi::ArrowExpand, "Context size", &sub, p)
+        .child(div().w(px(104.)).flex_none().child(Input::new(&view.window_input).small()))
 }
 
 /// How many sub-agents the chosen model runs at once: the server's number, or the user's.
@@ -1058,12 +1081,13 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
     if let Some(m) = info {
         bits.extend(m.params.clone());
         bits.extend(m.quant.clone());
-        if let Some(n) = m.context_length {
-            bits.push(format!("{} context", format_tokens(n)));
-        }
         if m.vision {
             bits.push("vision".into());
         }
+    }
+    let window = view.window();
+    if let Some(n) = window {
+        bits.push(format!("{} context", format_tokens(n)));
     }
     let servers: Vec<(String, String)> = view.config.servers.iter().map(|s| (s.name.clone(), s.url.clone())).collect();
     let current = view.opts.server.clone();
@@ -1094,7 +1118,6 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             ))
         });
 
-    let window = info.and_then(|m| m.context_length);
     let meter = view.chat.as_ref().and_then(|c| c.context_tokens).map(|used| {
         let busy = view.busy();
         let base = div()
@@ -1104,9 +1127,15 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             .when(!busy, |d| {
                 d.cursor_pointer().hover(move |s| s.bg(p.hover)).on_click(cx.listener(|this, _, _, _| this.compact()))
             })
-            .tooltip(|window, cx| {
-                let text = "How full the model's context is. Click to replace older messages with notes in what it is sent.";
-                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+            .tooltip(move |tip_window, cx| {
+                let text = match window {
+                    Some(_) => "How full the model's context is. Click to replace older messages with notes in what it is sent.",
+                    None => {
+                        "How much of the model's context is used. The server doesn't say how big it is: set it in the model \
+                         menu, or older messages are not summarized until a request is refused."
+                    }
+                };
+                gpui_kit::component::tooltip::Tooltip::new(text).build(tip_window, cx)
             });
         let Some(window) = window else {
             return base.child(format!("{} tokens", format_tokens(used)));

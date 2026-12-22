@@ -28,6 +28,7 @@ macro_rules! mdi {
 mdi! {
     AccountCog => "account-cog-outline",
     Alert => "alert-circle-outline",
+    ArrowExpand => "arrow-expand-horizontal",
     ArrowUp => "arrow-up",
     Clock => "clock-outline",
     Collapse => "arrow-collapse-vertical",
@@ -68,6 +69,7 @@ mdi! {
     Plug => "power-plug-outline",
     Plus => "plus",
     Refresh => "refresh",
+    School => "school-outline",
     Server => "server-outline",
     SquareEdit => "square-edit-outline",
     Stop => "stop",

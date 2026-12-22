@@ -265,6 +265,28 @@ impl App {
 }
 
 #[tokio::test]
+async fn a_context_size_set_by_hand_counts_where_the_server_says_none_or_another() {
+    let big = "word ".repeat(400) + "\n";
+    let served = serve(vec![read("1.txt"), read("2.txt"), Say::Text(NOTES), Say::Text("done")]);
+    let mut app = App::start("window", &served, |_| {});
+    for name in ["1.txt", "2.txt"] {
+        std::fs::write(app.project().join(name), big.repeat(10)).unwrap();
+    }
+    app.window(1_000_000);
+    app.ui(UiCmd::SetWindow { server: "s".into(), model: "m".into(), tokens: Some(10_000) });
+    let chat = app.open_project().await;
+    app.say(&chat, "look at everything");
+    app.idle().await;
+    assert_eq!(app.saved(&chat).compactions.len(), 1);
+    // The model is told of the same size.
+    assert!(served.messages(1).last().unwrap().contains("of 10k tokens used"), "{:?}", served.messages(1).last());
+    let mut config = app.store().load_config();
+    assert_eq!((config.window("s", "m"), config.window("s", "other")), (Some(10_000), None));
+    config.set_window("s", "m", None);
+    assert!(config.context_sizes.is_empty());
+}
+
+#[tokio::test]
 async fn a_full_context_is_summarized_and_the_turn_goes_on() {
     // About 5000 tokens a read, in a window of 10,000 with the line at 80%.
     let big = "word ".repeat(400) + "\n";
@@ -757,4 +779,59 @@ async fn a_sub_agent_gets_only_the_mcp_tools_that_read() {
     let lent: Vec<_> = offered(&served, 1).into_iter().filter(|n| n.starts_with("mcp__")).collect();
     assert_eq!(lent, ["mcp__db__query", "mcp__db__dump"]);
     assert!(served.messages(2).last().unwrap().starts_with("tool: query of users"));
+}
+
+fn skill(place: PathBuf, name: &str, about: &str, text: &str) {
+    std::fs::create_dir_all(place.join(name)).unwrap();
+    std::fs::write(place.join(name).join("SKILL.md"), format!("---\ndescription: {about}\n---\n{text}")).unwrap();
+}
+
+#[tokio::test]
+async fn a_project_chat_is_told_of_the_skills_and_loads_one() {
+    let load = Say::Calls(vec![("skill", json!({ "name": "release" }))]);
+    let served = serve(vec![load, Say::Text("done"), Say::Text("done"), Say::Text("done")]);
+    let mut app = App::start("skills", &served, |c| c.skills_off = vec!["left-out".into()]);
+    skill(app.project().join(".claude/skills"), "release", "Use to cut a release.", "Tag it first.");
+    skill(app.dir.join("data/skills"), "left-out", "Never seen.", "x");
+    let chat = app.open_project().await;
+    app.say(&chat, "release it");
+    app.idle().await;
+    assert!(offered(&served, 0).contains(&"skill".to_string()));
+    let system = &served.messages(0)[0];
+    assert!(system.contains("- release: Use to cut a release.") && !system.contains("left-out") && !system.contains("Tag it"));
+    assert!(served.messages(1).last().unwrap().ends_with("Tag it first."), "{:?}", served.messages(1));
+
+    // Named by the user it comes with the message, which stays as they wrote it.
+    app.say(&chat, "/release 1.2\n\n/left-out");
+    app.idle().await;
+    let sent = served.messages(2).last().unwrap().clone();
+    assert!(sent.starts_with("user: /release 1.2") && sent.contains("started it with: 1.2") && sent.contains("Tag it first."), "{sent}");
+    let asked = app.saved(&chat).messages.iter().rev().find(|m| m.role == Role::User).cloned().unwrap();
+    assert_eq!((asked.content.as_str(), asked.mentions.len()), ("/release 1.2\n\n/left-out", 1));
+
+    // Switched off in the chat, the model hears of none.
+    app.options.policies.insert("skill".into(), Policy::Deny);
+    app.say(&chat, "go on");
+    app.idle().await;
+    assert!(!served.messages(3)[0].contains("# Skills") && !offered(&served, 3).contains(&"skill".to_string()));
+}
+
+#[tokio::test]
+async fn a_plain_chat_has_skills_only_once_they_are_asked_for() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two"), Say::Text("three")]);
+    let mut app = App::start("skills-plain", &served, |_| {});
+    skill(app.dir.join("data/skills"), "haiku", "Use for poems.", "Count syllables.");
+    app.options.policies.clear();
+    app.send(None, "hello", Place::Unfiled);
+    let chat = app.until(|e| if let Event::Chat { chat, .. } = e { Some(chat.id.clone()) } else { None }).await;
+    app.idle().await;
+    // As before there were any: models that take no tools go on working.
+    assert!(offered(&served, 0).is_empty() && !served.messages(0)[0].contains("haiku"), "{:?}", served.messages(0));
+    app.say(&chat, "/haiku about rain");
+    app.idle().await;
+    assert!(served.messages(1).last().unwrap().contains("Count syllables.") && offered(&served, 1) == ["skill"]);
+    app.options.policies.insert("skill".into(), Policy::Allow);
+    app.say(&chat, "another");
+    app.idle().await;
+    assert!(served.messages(2)[0].contains("- haiku: Use for poems."));
 }

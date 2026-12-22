@@ -1,16 +1,19 @@
 //! The settings dialog. It edits a copy of the config; nothing reaches the controller until
 //! Save.
 
-use super::{HaicoView, Mdi, Palette, icon, palette};
-use crate::controller::ChatOptions;
+use super::{HaicoView, Mdi, Palette, format_tokens, icon, palette};
+use crate::controller::{ChatOptions, UiCmd};
 use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
+use crate::skills;
 use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
+use crate::turn::estimate_tokens;
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::{Scrollbar, ScrollbarMode},
+    switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::BTreeMap;
@@ -21,15 +24,17 @@ pub enum Tab {
     Experts,
     Web,
     Mcp,
+    Skills,
     Projects,
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 6] = [
+const TABS: [(Tab, &str, Mdi); 7] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
     (Tab::Mcp, "MCP", Mdi::Plug),
+    (Tab::Skills, "Skills", Mdi::School),
     (Tab::Projects, "Projects", Mdi::CodeBlockBraces),
     (Tab::General, "General", Mdi::Cog),
 ];
@@ -168,6 +173,7 @@ pub struct Settings {
     probe: Probe,
     expert_scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
+    skills_scroll: ScrollHandle,
     fields: Fields,
     app: WeakEntity<HaicoView>,
     _subscriptions: Vec<Subscription>,
@@ -291,6 +297,7 @@ impl Settings {
             probe: Probe::Idle,
             expert_scroll: ScrollHandle::new(),
             mcp_scroll: ScrollHandle::new(),
+            skills_scroll: ScrollHandle::new(),
             fields,
             app,
             _subscriptions: subscriptions,
@@ -496,6 +503,7 @@ impl Render for Settings {
             Tab::Experts => self.experts(&p, cx).into_any_element(),
             Tab::Web => self.web(&p, cx).into_any_element(),
             Tab::Mcp => self.mcp(&p, cx).into_any_element(),
+            Tab::Skills => self.skills(&p, cx).into_any_element(),
             Tab::Projects => self.projects(&p, cx).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
@@ -772,6 +780,80 @@ impl Settings {
                 "tinyfish" => d.child(field("Tinyfish API key", Input::new(&f.tinyfish_key).mask_toggle(), None, p)),
                 _ => d.child(note("No key needed, but DuckDuckGo sometimes answers automated searches with a CAPTCHA.", p)),
             })
+    }
+
+    /// The skills there are where the open chat is, each to be left out.
+    fn skills(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *p;
+        let list = self.app.upgrade().and_then(|a| a.read(cx).skills.list.clone());
+        let on = |name: &String| !self.draft.skills_off.contains(name);
+        let tokens: u64 = list.iter().flatten().filter(|s| s.for_model && on(&s.name)).map(|s| estimate_tokens(&skills::line(s))).sum();
+        let intro = "A skill is a folder with a SKILL.md: instructions for one kind of task, in the format other agents \
+                     use. The model loads one that fits, or you start it with /name. Haico looks in .haico/skills, \
+                     .agents/skills and .claude/skills, both in the project and in your home folder, and in its own.";
+        let count = match &list {
+            None => "Looking for skills…".to_string(),
+            Some(list) if list.is_empty() => "None found.".to_string(),
+            Some(_) => format!("In a chat with skills on, their names and descriptions take about {} tokens.", format_tokens(tokens)),
+        };
+        let button = |id: &'static str, label: &'static str, run: fn(&mut HaicoView)| {
+            Button::new(id).small().label(label).on_click(cx.listener(move |this, _, _, cx| {
+                _ = this.app.update(cx, |app, _| run(app));
+            }))
+        };
+        let buttons = div()
+            .flex()
+            .gap(px(8.))
+            .my(px(6.))
+            .child(button("open-skills", "Open Haico's folder", |app| app.send(UiCmd::OpenSkills)))
+            .child(button("look-again", "Look again", |app| app.list_skills()));
+        let rows: Vec<_> = list
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, skill)| {
+                let (name, used) = (skill.name.clone(), on(&skill.name));
+                let about = SharedString::from(skill.about.clone());
+                let who = match (skill.for_model, skill.for_user) {
+                    (false, _) => " · only you can start it",
+                    (_, false) => " · only the model can load it",
+                    _ => "",
+                };
+                div()
+                    .id(("skill", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(7.))
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .id(("skill-about", i))
+                            .flex_1()
+                            .min_w_0()
+                            .when(!used, |d| d.opacity(0.55))
+                            .tooltip({
+                                let about = about.clone();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(about.clone()).build(window, cx)
+                            })
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                            .child(div().text_size(px(12.5)).text_color(p.text_2).line_clamp(2).text_ellipsis().child(about))
+                            .child(
+                                div().text_size(px(12.)).text_color(p.muted).truncate().child(format!("{}{who}", skill.dir.display())),
+                            ),
+                    )
+                    .child(Switch::new(("skill-on", i)).checked(used).on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        this.draft.skills_off.retain(|n| *n != name);
+                        if !on {
+                            this.draft.skills_off.push(name.clone());
+                        }
+                        cx.notify();
+                    })))
+            })
+            .collect();
+        let form = form().pr(px(16.)).child(note(intro, &p)).child(note(&count, &p)).child(buttons).children(rows);
+        scrolled("skills", &self.skills_scroll, form)
     }
 
     fn general(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {

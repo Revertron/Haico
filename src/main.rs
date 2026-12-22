@@ -18,6 +18,7 @@ mod readable;
 mod request;
 mod seen;
 mod shell;
+mod skills;
 mod store;
 mod tasks;
 #[cfg(test)]
