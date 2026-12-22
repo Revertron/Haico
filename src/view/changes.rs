@@ -1,0 +1,437 @@
+//! What the model changed in the project: the card under a reply that changed files, the panel
+//! with the whole chat's changes, and the questions about undoing them.
+
+use super::{HaicoView, Mdi, Palette, icon, icon_btn};
+use crate::changes::{FileChange, Undo};
+use crate::controller::{MessageView, Then, UiCmd};
+use gpui_kit::component::{
+    Icon, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    scroll::ScrollableElement as _,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Files the card under a reply names; the panel shows them all.
+const CARD_FILES: usize = 8;
+/// Every row of the panel, a file's name or a line of its diff: the list needs them alike.
+const ROW: Pixels = px(22.);
+
+/// The open chat's changed files, laid out as the panel's rows.
+#[derive(Default)]
+pub struct Panel {
+    pub open: bool,
+    pub files: Rc<Vec<FileChange>>,
+    /// Files folded to just their name.
+    folded: HashSet<String>,
+    rows: Rc<Vec<Row>>,
+    /// The row that decides how far the panel scrolls sideways.
+    widest: usize,
+    /// The newest list so far (`Event::Changes`).
+    pub rev: u64,
+}
+
+enum Row {
+    /// The file at this index.
+    File(usize),
+    /// Lines left out between two parts of a diff.
+    Gap,
+    Line { sign: char, number: usize, text: String },
+}
+
+impl Panel {
+    pub fn set(&mut self, files: Vec<FileChange>) {
+        self.files = Rc::new(files);
+        self.lay_out();
+    }
+
+    fn fold(&mut self, path: &str) {
+        if !self.folded.remove(path) {
+            self.folded.insert(path.to_string());
+        }
+        self.lay_out();
+    }
+
+    pub fn totals(&self) -> (usize, usize) {
+        self.files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed))
+    }
+
+    fn lay_out(&mut self) {
+        let mut rows = Vec::new();
+        for (i, file) in self.files.iter().enumerate() {
+            rows.push(Row::File(i));
+            if !self.folded.contains(&file.path) {
+                rows.extend(diff_rows(&file.diff));
+            }
+        }
+        let width = |row: &Row| if let Row::Line { text, .. } = row { text.chars().count() } else { 0 };
+        self.widest = (0..rows.len()).max_by_key(|&i| width(&rows[i])).unwrap_or(0);
+        self.rows = Rc::new(rows);
+    }
+}
+
+/// A unified diff's lines, numbered as in the file they are in: the new one, or for a removed
+/// line the old one.
+fn diff_rows(diff: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    // The first two lines name the files.
+    for line in diff.lines().skip(2) {
+        if let Some(hunk) = line.strip_prefix("@@ -") {
+            let start = |s: &str| s.split([',', ' ']).next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1);
+            old = start(hunk);
+            new = hunk.split_once(" +").map(|(_, s)| start(s)).unwrap_or(1);
+            if !rows.is_empty() || new > 1 {
+                rows.push(Row::Gap);
+            }
+            continue;
+        }
+        let sign = line.chars().next().unwrap_or(' ');
+        // "\ No newline at end of file" is about the line before it.
+        if sign == '\\' {
+            continue;
+        }
+        let number = if sign == '-' { old } else { new };
+        old += usize::from(sign != '+');
+        new += usize::from(sign != '-');
+        // Tabs draw as nothing wide enough to see.
+        rows.push(Row::Line { sign, number, text: line.get(1..).unwrap_or_default().replace('\t', "    ") });
+    }
+    rows
+}
+
+/// "+12 −2", in the colors of a diff.
+pub fn counts(added: usize, removed: usize, p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(5.))
+        .text_size(px(12.))
+        .when(added > 0 || removed == 0, |d| d.child(div().text_color(p.plus).child(format!("+{added}"))))
+        .when(removed > 0, |d| d.child(div().text_color(p.danger).child(format!("−{removed}"))))
+}
+
+/// The files a reply changed, under its end.
+pub struct Changed {
+    /// Where the reply starts: undoing goes back to before this message.
+    pub from: usize,
+    files: Vec<(String, usize, usize)>,
+    undone: bool,
+    /// Replies after this one changed files too, and undoing this one undoes them.
+    later: bool,
+}
+
+/// What the reply ending at `ix` changed; None when nothing, or when it doesn't end there.
+pub fn of_reply(messages: &[Rc<MessageView>], ix: usize, busy: bool) -> Option<Changed> {
+    let user = |i: usize| messages.get(i).map(|m| m.role == crate::store::Role::User);
+    // The last message of a running turn may still be followed by more of it.
+    if !user(ix + 1).unwrap_or(!busy) {
+        return None;
+    }
+    let from = (0..=ix).rev().find(|&i| user(i) == Some(true)).map_or(0, |i| i + 1);
+    let changes = |range: Range<usize>| messages[range].iter().flat_map(|m| &m.tools).filter_map(|t| t.change.as_ref());
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    let mut undone = true;
+    for change in changes(from..ix + 1) {
+        undone &= change.undone;
+        match files.iter_mut().find(|f| f.0 == change.path) {
+            Some(file) => {
+                file.1 += change.added;
+                file.2 += change.removed;
+            }
+            None => files.push((change.path.clone(), change.added, change.removed)),
+        }
+    }
+    let later = changes(ix + 1..messages.len()).any(|c| !c.undone);
+    (!files.is_empty()).then_some(Changed { from, files, undone, later })
+}
+
+pub fn card(ix: usize, changed: Changed, busy: bool, view: &WeakEntity<HaicoView>, p: &Palette) -> impl IntoElement {
+    let Changed { from, files, undone, later } = changed;
+    let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.1, r + f.2));
+    let (review, undo) = (view.clone(), view.clone());
+    let tip = if later {
+        "Put the files back to how they were before this reply; what later replies changed goes too"
+    } else {
+        "Put the files back to how they were before this reply"
+    };
+    let title = format!("{} file{} changed", files.len(), if files.len() == 1 { "" } else { "s" });
+    let more = files.len().saturating_sub(CARD_FILES);
+    div()
+        .mt(px(12.))
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(7.))
+        .bg(p.soft)
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .text_size(px(13.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(counts(added, removed, p))
+                .child(div().flex_1())
+                .when(undone, |d| d.child(div().text_color(p.muted).child("Undone")))
+                .when(!undone, |d| {
+                    d.child(Button::new(("review", ix)).ghost().xsmall().label("Review").on_click(move |_, _, cx| {
+                        _ = review.update(cx, |this, cx| this.show_changes(true, cx));
+                    }))
+                })
+                .when(!undone && !busy, |d| {
+                    d.child(
+                        Button::new(("undo", ix)).ghost().xsmall().icon(Icon::new(Mdi::Undo)).label("Undo").tooltip(tip).on_click(
+                            move |_, _, cx| {
+                                _ = undo.update(cx, |this, _| this.undo_from(from));
+                            },
+                        ),
+                    )
+                }),
+        )
+        .children(files.into_iter().take(CARD_FILES).map(|(path, added, removed)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(p.text_2)
+                .child(div().min_w_0().truncate().child(path))
+                .child(counts(added, removed, p))
+        }))
+        .when(more > 0, |d| d.child(div().text_color(p.muted).child(format!("and {more} more, all under Review"))))
+}
+
+/// The whole chat's changes, right of the conversation.
+pub fn panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let panel = &view.changes;
+    let (rows, files) = (panel.rows.clone(), panel.files.clone());
+    let folded: Rc<HashSet<String>> = Rc::new(panel.folded.clone());
+    let (added, removed) = panel.totals();
+    let busy = view.busy();
+    let weak = cx.entity().downgrade();
+    let list = uniform_list("changes", rows.len(), move |range, _, _| {
+        range.map(|i| row(i, &rows[i], &files, &folded, &weak, &p)).collect::<Vec<_>>()
+    })
+    .with_width_from_item(Some(panel.widest))
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .track_scroll(&view.changes_scroll)
+    .size_full();
+    div()
+        // As much as the conversation leaves it (`CHAT_MIN`).
+        .w(relative(0.46))
+        .min_w_0()
+        .overflow_hidden()
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        .border_l_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .h(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .border_b_1()
+                .border_color(p.border)
+                .child(div().font_weight(FontWeight::MEDIUM).child("Changes"))
+                .child(counts(added, removed, &p))
+                .child(div().flex_1())
+                .when(!panel.files.is_empty() && !busy, |d| {
+                    d.child(
+                        Button::new("keep-changes")
+                            .ghost()
+                            .xsmall()
+                            .label("Mark reviewed")
+                            .tooltip("Clear this list; the files stay as they are, and replies can still be undone")
+                            .on_click(cx.listener(|this, _, _, _| this.send_for_chat(|chat_id| UiCmd::KeepChanges { chat_id }))),
+                    )
+                    .child(
+                        Button::new("undo-all")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Mdi::Undo))
+                            .label("Undo all")
+                            .tooltip("Put every file back to how it was before this chat")
+                            .on_click(cx.listener(|this, _, _, _| this.undo_from(0))),
+                    )
+                })
+                .child(
+                    icon_btn("changes-refresh", Mdi::Refresh, 16., "Read the files again", &p)
+                        .on_click(cx.listener(|this, _, _, _| this.send_for_chat(|chat_id| UiCmd::ListChanges { chat_id }))),
+                )
+                .child(
+                    icon_btn("changes-close", Mdi::Close, 16., "Close", &p)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_changes(false, cx))),
+                ),
+        )
+        .child(if panel.files.is_empty() {
+            div()
+                .p(px(14.))
+                .text_size(px(13.))
+                .text_color(p.muted)
+                .child("No changes to review. Files the model writes and edits show up here; what its commands change does not.")
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .font_family("Cascadia Mono")
+                .text_size(px(12.))
+                .child(list)
+                .vertical_scrollbar(&view.changes_scroll)
+                .into_any_element()
+        })
+}
+
+fn row(
+    i: usize,
+    row: &Row,
+    files: &[FileChange],
+    folded: &HashSet<String>,
+    view: &WeakEntity<HaicoView>,
+    p: &Palette,
+) -> AnyElement {
+    let base = div().h(ROW).min_w_full().flex().items_center().whitespace_nowrap();
+    match row {
+        Row::File(n) => {
+            let file = &files[*n];
+            let (view, path) = (view.clone(), file.path.clone());
+            let look = if folded.contains(&file.path) { Mdi::ChevronRight } else { Mdi::ChevronDown };
+            base.id(("changed-file", i))
+                .gap(px(8.))
+                .px(px(10.))
+                .bg(p.active)
+                .cursor_pointer()
+                .child(icon(look, 14.).flex_none())
+                .child(div().font_weight(FontWeight::MEDIUM).child(file.path.clone()))
+                .when(file.created, |d| d.child(div().text_color(p.muted).child("new")))
+                .child(counts(file.added, file.removed, p))
+                .on_click(move |_, _, cx| {
+                    _ = view.update(cx, |this, cx| {
+                        this.changes.fold(&path);
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+        }
+        Row::Gap => base.pl(px(62.)).bg(p.soft).text_color(p.faint).child("⋯").into_any_element(),
+        Row::Line { sign, number, text } => {
+            let (color, ground) = match sign {
+                '+' => (p.plus, p.plus.opacity(0.10)),
+                '-' => (p.danger, p.danger.opacity(0.10)),
+                _ => (p.text_2, p.bg),
+            };
+            base.bg(ground)
+                .child(div().w(px(44.)).flex_none().flex().justify_end().text_color(p.faint).child(number.to_string()))
+                .child(div().w(px(22.)).flex_none().flex().justify_center().text_color(color).child(sign.to_string()))
+                .child(div().pr(px(14.)).text_color(color).child(text.clone()))
+                .into_any_element()
+        }
+    }
+}
+
+/// Asks whether files go back to how they were, and does what it was asked for.
+pub fn ask_undo(chat_id: String, files: Vec<Undo>, then: Then, window: &mut Window, cx: &mut Context<HaicoView>) {
+    let p = super::palette(cx);
+    let app = cx.entity().downgrade();
+    let (title, text) = match &then {
+        Then::Undo { .. } => ("Undo these changes?", "These files go back to how they were:"),
+        Then::Regenerate { .. } => (
+            "Undo the old reply's changes too?",
+            "The reply you are replacing changed these files. If you keep them as they are, they can't be undone here later.",
+        ),
+        Then::Edit { .. } => (
+            "Undo the old reply's changes too?",
+            "The reply to your old message changed these files. If you keep them as they are, they can't be undone here later.",
+        ),
+    };
+    let since = files.iter().any(|f| f.changed_since);
+    let only_undo = matches!(then, Then::Undo { .. });
+    let files = Rc::new(files);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let act = |undo: bool| {
+            let (app, chat_id, then) = (app.clone(), chat_id.clone(), then.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let (chat_id, undo) = (chat_id.clone(), Some(undo));
+                _ = app.update(cx, |this, _| {
+                    this.send(match then.clone() {
+                        Then::Undo { from } => UiCmd::Undo { chat_id, from, sure: true },
+                        Then::Regenerate { options } => UiCmd::Regenerate { chat_id, options, undo },
+                        Then::Edit { text, options } => UiCmd::EditLast { chat_id, text, options, undo },
+                    })
+                });
+                window.close_dialog(cx);
+            }
+        };
+        let list = div().id("undo-files").max_h(px(260.)).overflow_y_scroll().flex().flex_col().gap(px(4.)).children(files.iter().map(|f| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .child(div().min_w_0().truncate().child(f.path.clone()))
+                .when(f.delete, |d| d.child(div().flex_none().text_color(p.muted).child("will be deleted")))
+                .when(f.changed_since, |d| d.child(div().flex_none().text_color(p.warn).child("changed since")))
+        }));
+        dialog
+            .title(title)
+            .w(px(520.))
+            .child(
+                div().flex().flex_col().gap(px(10.)).child(text).child(list).when(since, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .text_color(p.warn)
+                            .child(icon(Mdi::Alert, 15.).flex_none().mt(px(2.)))
+                            .child(div().min_w_0().child(
+                                "Files marked “changed since” were changed by you or by a command after the model wrote them. Undoing loses that too.",
+                            )),
+                    )
+                }),
+            )
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(Button::new("undo-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .when(!only_undo, |d| d.child(Button::new("undo-keep").label("Keep the files").on_click(act(false))))
+                    .child(Button::new("undo-ok").danger().label("Undo changes").on_click(act(true))),
+            )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `*`, which brings in GPUI's own `test` attribute.
+    use super::{Row, diff_rows};
+
+    #[test]
+    fn diff_lines_are_numbered_as_in_their_file() {
+        let diff = "--- a/x\n+++ b/x\n@@ -3,3 +3,3 @@\n same\n-old\n+new\n@@ -20 +20,2 @@\n end\n+more\n\\ No newline at end of file\n";
+        let shown: Vec<String> = diff_rows(diff)
+            .iter()
+            .map(|r| match r {
+                Row::Line { sign, number, text } => format!("{number}{sign}{text}"),
+                Row::Gap => "gap".into(),
+                Row::File(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(shown, ["gap", "3 same", "4-old", "4+new", "gap", "20 end", "21+more"]);
+    }
+}

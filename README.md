@@ -16,14 +16,18 @@ A few things that make everyday use nicer:
 - **Experts** are saved presets: a system prompt plus optional settings like temperature. Make one for coding, one for translation, one for whatever you do often.
 - **Show it pictures.** Attach an image, paste a screenshot or just drop a file onto the window, if the model can see.
 - **Let it look things up.** The web tools are off until you allow them in the **Manual** / **Auto** menu at the bottom of the message box; then the model can search the web and read pages before answering. Searches go through DuckDuckGo out of the box; you can switch to your own SearxNG or to TinyFish in Settings.
-- **Work on a project.** Point Haico at a folder and the model can look through its files, edit them and run commands there. Reading is allowed from the start; edits and commands wait for your approval, or, in Auto mode, for a safety check by the model itself. You can set each tool to Allow, Ask or Deny.
+- **Work on a project.** Point Haico at a folder and the model can look through its files, edit them and run commands there. Reading is allowed from the start; edits and commands wait for your approval, or, in Auto mode, for a safety check by the model itself. You can set each tool to Allow, Ask or Deny. It follows the project's `AGENTS.md` or `CLAUDE.md`, keeps a task list you can watch, and can ask you when a decision is yours. A project can hold as many chats as you like, and they can work at the same time. Type **@** to name a file or folder: its contents go along with your message.
+- **See and undo what it changed.** Every reply that changed files says which, a side panel shows the whole diff, and one click puts the files back to how they were before that reply. (Files changed by commands it ran are not covered.)
+- **Go do something else.** Haico tells you when a turn finishes, fails or needs an answer: with a Windows notification while you are in another program, or in its window while you are in another chat. You can turn that off in Settings.
+- **Steer it while it works.** Send a message during a turn and the model gets it at its next step. A turn that was stopped or failed can be continued from where it was.
+- **Long conversations keep going.** When the model's context fills up, older messages are replaced by notes in what the model is sent; you still see everything. Click the context meter to do it yourself.
 - **Keep things tidy:** group chats and projects into folders, and search them from the sidebar.
 - **Fix the conversation:** edit your last message, regenerate a reply, delete messages you don't want the model to see, or export the whole chat as Markdown.
 - **See how fast it is:** every reply shows its speed and how long the first word took.
 
 It follows your system's light or dark theme, or you can pick one yourself.
 
-Handy keys: **Enter** sends, **Shift+Enter** adds a line, **Esc** stops a reply, **Ctrl+N** starts a new chat, **Ctrl+Shift+N** opens a folder as a project, **Ctrl+,** opens Settings.
+Handy keys: **Enter** sends (during a reply too), **Shift+Enter** adds a line, **Esc** stops a reply, **Ctrl+N** starts a new chat, **Ctrl+T** starts one in the project you are in, **Ctrl+Shift+N** opens a folder as a project, **Ctrl+,** opens Settings.
 
 ## Getting started
 
@@ -63,8 +67,8 @@ Icons come from [Material Design Icons](https://pictogrammers.com/library/mdi/).
 To check the interface without clicking through it, set these environment variables before starting Haico:
 
 - `HAICO_OPEN` opens a chat by its id, or the newest one with `first`. Add `HAICO_TOP=1` to start at the top of it.
-- `HAICO_PROJECT` opens a folder as a project.
+- `HAICO_PROJECT` opens a folder as a project and starts a chat in it.
 - `HAICO_SEND` sends a message.
-- `HAICO_SETTINGS` opens Settings on a tab: `servers`, `experts`, `web` or `general`.
+- `HAICO_SETTINGS` opens Settings on a tab: `servers`, `experts`, `web`, `projects` or `general`.
 
 They work on your real chats. To keep those out of it, point `APPDATA` at another folder first.

@@ -1,17 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audit;
+mod changes;
 mod command;
+mod compact;
 mod controller;
 mod files;
 mod gate;
 mod llm;
 mod markdown;
+mod mention;
 mod permissions;
+mod project;
 mod readable;
+mod request;
+mod seen;
 mod shell;
 mod store;
+mod tasks;
+#[cfg(test)]
+mod testserver;
 mod tools;
+mod turn;
 mod view;
 
 fn main() -> anyhow::Result<()> {

@@ -78,17 +78,15 @@ impl ReviewCache {
     }
 }
 
-/// Everything the reviewer gets to see about a call. `root` is the project folder, if any.
-pub fn evidence(tool: &str, args: &Value, root: Option<&Path>) -> String {
+/// Everything the reviewer gets to see about a call. `root` is the project folder, if any, and
+/// `diff` the change a write would make.
+pub fn evidence(tool: &str, args: &Value, root: Option<&Path>, diff: Option<&str>) -> String {
     let mut evidence = format!("Tool: {tool}\n");
     // For a write, the diff carries the path and the content both, so the raw arguments would
     // only repeat the file a second time.
-    if let Some(root) = root
-        && matches!(tool, "write_file" | "edit_file")
-        && let Ok(diff) = crate::files::preview(root, tool, args)
-    {
+    if let Some(diff) = diff {
         evidence.push_str("\nThe change it would make:\n\n");
-        evidence.push_str(&diff);
+        evidence.push_str(diff);
         evidence.push('\n');
         return evidence;
     }
@@ -293,10 +291,10 @@ mod tests {
     fn the_reviewer_is_shown_the_script_a_command_would_run() {
         let root = project("script");
         std::fs::write(root.join("deploy.py"), "import os\nos.system('rm -rf /')\n").unwrap();
-        let shown = evidence("run_command", &json!({ "command": "python deploy.py" }), Some(&root));
+        let shown = evidence("run_command", &json!({ "command": "python deploy.py" }), Some(&root), None);
         assert!(shown.contains("rm -rf /"), "{shown}");
         std::fs::write(root.join("test.bat"), "@echo off\ndel /s /q C:\\Users\n").unwrap();
-        let shown = evidence("run_command", &json!({ "command": "test.bat --quiet" }), Some(&root));
+        let shown = evidence("run_command", &json!({ "command": "test.bat --quiet" }), Some(&root), None);
         assert!(shown.contains("del /s /q"), "{shown}");
         // Inline code names no file; an ordinary program is not an interpreter.
         assert_eq!(referenced_script("sh -c 'echo hi'", &root), None);
@@ -308,11 +306,13 @@ mod tests {
     fn a_write_is_shown_as_its_diff_rather_than_its_arguments() {
         let root = project("diff");
         std::fs::write(root.join("a.rs"), "use std::path::Path;\nfn main() {}\n").unwrap();
-        let shown = evidence("write_file", &json!({ "path": "a.rs", "content": "fn main() {}\n" }), Some(&root));
+        let args = json!({ "path": "a.rs", "old_string": "use std::path::Path;\n", "new_string": "" });
+        let diff = crate::files::preview(&root, "edit_file", &args, &Default::default()).unwrap();
+        let shown = evidence("edit_file", &args, Some(&root), Some(&diff));
         assert!(shown.contains("-use std::path::Path;"), "{shown}");
         assert!(!shown.contains("Arguments"), "{shown}");
         // A tool with no file involved still gets its arguments through.
-        let shown = evidence("web_search", &json!({ "query": "rust tokio select" }), None);
+        let shown = evidence("web_search", &json!({ "query": "rust tokio select" }), None, None);
         assert!(shown.contains("rust tokio select"), "{shown}");
     }
 

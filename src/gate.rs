@@ -8,6 +8,7 @@ use crate::audit::{self, ReviewCache};
 use crate::controller::Input;
 use crate::llm::Client;
 use crate::permissions::{self, Grants};
+use crate::seen::SharedSeen;
 use crate::store::{Judge, Mode, Policies, Policy, Verdict, policy};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -75,6 +76,8 @@ pub struct Gate {
     pub client: Client,
     pub model: String,
     pub project: Option<PathBuf>,
+    /// What the model has read, which decides whether a write would go through.
+    pub seen: SharedSeen,
 }
 
 /// Attempts at a review before the user is asked instead. A reviewer that never gives a verdict
@@ -103,10 +106,10 @@ impl Gate {
             Policy::Deny => return Err(format!("`{tool}` is switched off in this chat, so it was not run.")),
             Policy::Ask => {}
         }
-        // A write that would fail anyway (outside the project, an old_string not in the file)
-        // fails whoever says yes, so nobody is asked: the tool says why.
+        // A write that would fail anyway (outside the project, an old_string not in the file, a
+        // file not read yet) fails whoever says yes, so nobody is asked: the tool says why.
         let diff = match (&self.project, tool) {
-            (Some(root), "write_file" | "edit_file") => match crate::files::preview(root, tool, &args) {
+            (Some(root), "write_file" | "edit_file") => match crate::files::preview(root, tool, &args, &self.seen) {
                 Ok(diff) => Some(diff),
                 Err(_) => return Ok(()),
             },
@@ -120,7 +123,7 @@ impl Gate {
         let mut note = None;
         loop {
             if mode == Mode::Auto {
-                match self.review(index, tool, &args).await {
+                match self.review(index, tool, &args, diff.as_deref()).await {
                     Ok(cleared) => return cleared,
                     // No verdict: the user decides, with the reason shown.
                     Err(why) => note = Some(why),
@@ -166,8 +169,14 @@ impl Gate {
     }
 
     /// The reviewer's answer as the call's outcome, or why it gave none.
-    async fn review(&self, index: usize, tool: &str, args: &Value) -> Result<Result<(), String>, String> {
-        let evidence = audit::evidence(tool, args, self.project.as_deref());
+    async fn review(
+        &self,
+        index: usize,
+        tool: &str,
+        args: &Value,
+        diff: Option<&str>,
+    ) -> Result<Result<(), String>, String> {
+        let evidence = audit::evidence(tool, args, self.project.as_deref(), diff);
         let remembered = self.access.lock().unwrap().reviews.get(&evidence);
         let verdict = match remembered {
             Some(reason) => audit::Verdict { allow: true, reason },
@@ -266,6 +275,7 @@ mod tests {
             client: Client::new(&server),
             model: "m".into(),
             project: Some(project()),
+            seen: SharedSeen::default(),
         };
         (gate, rx)
     }

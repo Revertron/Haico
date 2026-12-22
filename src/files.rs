@@ -1,7 +1,9 @@
 //! The file tools a project offers: `list_dir`, `glob`, `grep`, `read_file`, `write_file` and
 //! `edit_file`, confined to the project's folder. Adapted from haico's `tools/files.rs`;
-//! haico's read-before-write gate and its undo checkpoints are not carried over.
+//! which files the model has read decides which it may replace (`seen.rs`).
 
+use crate::seen::{Seen, SharedSeen, Shown};
+use crate::store::Mention;
 use crate::tools::Output;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -66,7 +68,7 @@ pub fn definition(name: &str) -> Option<Value> {
             json!(["path"]),
         ),
         "write_file" => (
-            "Create a file in the project, or replace a whole file's contents. Missing folders are created. To change part of an existing file, use edit_file instead.",
+            "Create a file in the project, or replace a whole file's contents. Missing folders are created. An existing file has to be read first, all of it. To change part of an existing file, use edit_file instead.",
             json!({
                 "path": { "type": "string", "description": "The file, relative to the project folder" },
                 "content": { "type": "string", "description": "The file's complete new contents" }
@@ -95,17 +97,36 @@ pub fn definition(name: &str) -> Option<Value> {
     }))
 }
 
+/// A file a call has just written: its path in the project, and its contents before (None when
+/// there was no file) and after.
+pub struct Written {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Vec<u8>,
+}
+
+/// Where a write is reported. Called on the thread that wrote: Stop drops the call's future,
+/// and a write that had already landed would otherwise be one nobody can undo.
+pub type Record = Arc<dyn Fn(Written) + Send + Sync>;
+
 /// Runs a file tool in `root`. The work is blocking file I/O, so it goes to the blocking pool
 /// rather than stall the controller's two runtime threads.
-pub async fn call(root: &Path, name: &str, args: &Value) -> Output {
+pub async fn call(root: &Path, name: &str, args: &Value, seen: &SharedSeen, record: Option<Record>) -> Output {
     // Stop aborts the turn, which drops this future, but a thread on the blocking pool can't be
     // aborted: without the flag a grep over a big tree would read on with nobody to answer.
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
-    let (root, owned, args) = (root.to_path_buf(), name.to_string(), args.clone());
-    tokio::task::spawn_blocking(move || call_blocking(&root, &owned, &args, &cancel))
-        .await
-        .unwrap_or_else(|e| Output::err(format!("{name} failed: {e}")))
+    let (root, owned, args, seen) = (root.to_path_buf(), name.to_string(), args.clone(), seen.clone());
+    tokio::task::spawn_blocking(move || {
+        let output = call_blocking(&root, &owned, &args, &seen, &cancel);
+        let written = seen.lock().unwrap().written.take();
+        if let (Some(record), Some(written)) = (record, written) {
+            record(written);
+        }
+        output
+    })
+    .await
+    .unwrap_or_else(|e| Output::err(format!("{name} failed: {e}")))
 }
 
 /// Sets a search's cancel flag when the future holding it goes away.
@@ -117,7 +138,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn call_blocking(root: &Path, name: &str, args: &Value, cancel: &AtomicBool) -> Output {
+fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, cancel: &AtomicBool) -> Output {
     let real_root = match root.canonicalize() {
         Ok(r) => r,
         Err(e) => return Output::err(format!("The project folder {} can't be opened: {e}", root.display())),
@@ -127,9 +148,9 @@ fn call_blocking(root: &Path, name: &str, args: &Value, cancel: &AtomicBool) -> 
         "list_dir" => list_dir(&real_root, if path.is_empty() { "." } else { path }),
         "glob" => glob(&real_root, if path.is_empty() { "." } else { path }, args, cancel),
         "grep" => grep(&real_root, if path.is_empty() { "." } else { path }, args, cancel),
-        "read_file" => read_file(&real_root, path, args),
-        "write_file" => write_file(&real_root, path, args),
-        "edit_file" => edit_file(&real_root, path, args),
+        "read_file" => read_file(&real_root, path, args, &mut seen.lock().unwrap()),
+        "write_file" => write_file(&real_root, path, args, &mut seen.lock().unwrap()),
+        "edit_file" => edit_file(&real_root, path, args, &mut seen.lock().unwrap()),
         other => Err(format!("There is no tool named `{other}`.")),
     };
     result.map(Output::ok).unwrap_or_else(Output::err)
@@ -381,13 +402,14 @@ fn text_of(file: &Path, shown: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn read_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
+fn read_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<String, String> {
     let (file, shown) = resolve(root, path)?;
-    let text = text_of(&file, &shown)?;
-    let text = text.strip_prefix(BOM).unwrap_or(&text);
+    let on_disk = text_of(&file, &shown)?;
+    let text = on_disk.strip_prefix(BOM).unwrap_or(&on_disk);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     if total == 0 {
+        seen.read(&file, on_disk.as_bytes(), Shown { from: 1, to: 0, total, cut: false });
         return Ok(format!("{shown} is empty."));
     }
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
@@ -397,9 +419,13 @@ fn read_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
     }
     let end = offset.saturating_add(limit - 1).min(total);
     let mut out = format!("{shown} ({total} lines):\n\n");
+    let mut cut = false;
     for (i, line) in lines[offset - 1..end].iter().enumerate() {
-        out.push_str(&format!("{:>6}\t{}\n", offset + i, cut_line(line)));
+        let line = cut_line(line);
+        cut |= matches!(line, Cow::Owned(_));
+        out.push_str(&format!("{:>6}\t{line}\n", offset + i));
     }
+    seen.read(&file, on_disk.as_bytes(), Shown { from: offset, to: end, total, cut });
     if offset > 1 || end < total {
         out.push_str(&format!("\n[Lines {offset}–{end} of {total}."));
         if end < total {
@@ -410,21 +436,63 @@ fn read_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+/// Everything a message can name with an @: the project's folders (ending in /) and files, as
+/// the searches see them, the ones nearest its top first.
+pub fn index(root: &Path) -> Vec<String> {
+    let Ok(root) = root.canonicalize() else { return Vec::new() };
+    let files = walk(&root, &root, None, &AtomicBool::new(false));
+    let mut names = std::collections::HashSet::new();
+    for (_, name) in files {
+        for (end, _) in name.match_indices('/') {
+            names.insert(name[..=end].to_string());
+        }
+        names.insert(name);
+    }
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort_by_cached_key(|n| (n.trim_end_matches('/').matches('/').count(), !n.ends_with('/'), n.to_lowercase()));
+    names
+}
+
+/// A file or folder of the project the user named, read for the model as read_file or list_dir
+/// would; None when there is nothing by that name.
+pub fn mentioned(root: &Path, path: &str, seen: &mut Seen) -> Option<Mention> {
+    let root = root.canonicalize().ok()?;
+    let (full, shown) = resolve(&root, path).ok().filter(|(full, _)| full.exists())?;
+    let (read, about) = if full.is_dir() {
+        (list_dir(&root, path), "folder".to_string())
+    } else {
+        let read = read_file(&root, path, &json!({}), seen);
+        let lines = text_of(&full, &shown).map_or(0, |t| t.lines().count());
+        let about = match lines {
+            1 => "1 line".to_string(),
+            n if n > DEFAULT_LINES => format!("first {DEFAULT_LINES} of {n} lines"),
+            n => format!("{n} lines"),
+        };
+        (read, about)
+    };
+    Some(match read {
+        Ok(text) => Mention { path: shown, about, text },
+        // The model is told as well, or it would take the name for a file it has been given.
+        Err(why) => Mention { path: shown, about: format!("not sent: {why}"), text: why },
+    })
+}
+
 /// What a write or an edit would change, as a unified diff: what the user approves and the
 /// reviewer judges. Worked out by the same code the tool runs, so it is exactly what would
 /// land. Err when the call would fail anyway (a path outside the project, an old_string not
-/// in the file); the tool then says why itself, and there is nothing to ask about.
-pub fn preview(root: &Path, name: &str, args: &Value) -> Result<String, String> {
+/// in the file, a file the model has not read); the tool then says why itself, and there is
+/// nothing to ask about.
+pub fn preview(root: &Path, name: &str, args: &Value, seen: &SharedSeen) -> Result<String, String> {
     let root = root.canonicalize().map_err(|e| format!("The project folder {} can't be opened: {e}", root.display()))?;
     let path = args["path"].as_str().map(str::trim).unwrap_or("");
     let (shown, before, after, new) = match name {
         "write_file" => {
-            let (_, shown, existing, content) = plan_write(&root, path, args)?;
+            let (_, shown, existing, content) = plan_write(&root, path, args, &seen.lock().unwrap())?;
             let before = existing.as_deref().map(String::from_utf8_lossy).unwrap_or_default().into_owned();
             (shown, before, content, existing.is_none())
         }
         "edit_file" => {
-            let (_, shown, on_disk, edited, _) = plan_edit(&root, path, args)?;
+            let (_, shown, on_disk, edited, _) = plan_edit(&root, path, args, &seen.lock().unwrap())?;
             (shown, on_disk, edited, false)
         }
         other => return Err(format!("{other} changes no file.")),
@@ -438,7 +506,7 @@ pub fn preview(root: &Path, name: &str, args: &Value) -> Result<String, String> 
 
 /// Where write_file would write, its name in answers, what is there now, and the content as it
 /// would be written.
-fn plan_write(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, Option<Vec<u8>>, String), String> {
+fn plan_write(root: &Path, path: &str, args: &Value, seen: &Seen) -> Result<(PathBuf, String, Option<Vec<u8>>, String), String> {
     let (file, shown) = resolve(root, path)?;
     let Some(content) = args["content"].as_str() else {
         return Err("write_file needs the file's `content`.".into());
@@ -447,6 +515,10 @@ fn plan_write(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String,
         return Err(format!("{shown} is a folder."));
     }
     let existing = std::fs::read(&file).ok();
+    // An empty file has nothing to lose.
+    if let Some(bytes) = existing.as_deref().filter(|b| !b.is_empty()) {
+        seen.may_replace(&file, &shown, bytes).map_err(|why| format!("ERROR: the file was NOT written; {why}"))?;
+    }
     // The model writes LF, because that is all read_file shows it; a CRLF file replaced with
     // that would come out of git as every line changed. The file keeps the endings it had.
     let content = match existing.as_deref().and_then(|b| std::str::from_utf8(b).ok()) {
@@ -456,29 +528,36 @@ fn plan_write(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String,
     Ok((file, shown, existing, content))
 }
 
-fn write_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
-    let (file, shown, existing, content) = plan_write(root, path, args)?;
+fn write_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<String, String> {
+    let (file, shown, existing, content) = plan_write(root, path, args, seen)?;
     if existing.as_deref() == Some(content.as_bytes()) {
+        seen.wrote(&file, content.as_bytes());
         return Ok(format!("No changes made: {shown} already has exactly this content."));
     }
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Can't create the folder for {shown}: {e}"))?;
     }
     std::fs::write(&file, content.as_bytes()).map_err(|e| format!("Can't write {shown}: {e}"))?;
+    seen.wrote(&file, content.as_bytes());
     let verb = if existing.is_some() { "Replaced" } else { "Created" };
-    Ok(format!("{verb} {shown} ({} lines).", content.lines().count()))
+    let done = format!("{verb} {shown} ({} lines).", content.lines().count());
+    seen.written = Some(Written { path: shown, before: existing, after: content.into_bytes() });
+    Ok(done)
 }
 
-fn edit_file(root: &Path, path: &str, args: &Value) -> Result<String, String> {
-    let (file, shown, _, edited, count) = plan_edit(root, path, args)?;
+fn edit_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<String, String> {
+    let (file, shown, before, edited, count) = plan_edit(root, path, args, seen)?;
     let failed = format!("ERROR: the edit was NOT applied; {shown} is unchanged.");
-    std::fs::write(&file, edited).map_err(|e| format!("{failed} Can't write it: {e}"))?;
-    Ok(format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" }))
+    std::fs::write(&file, &edited).map_err(|e| format!("{failed} Can't write it: {e}"))?;
+    seen.edited(&file, before.as_bytes(), edited.as_bytes());
+    let done = format!("Edited {shown}: {count} replacement{}.", if count == 1 { "" } else { "s" });
+    seen.written = Some(Written { path: shown, before: Some(before.into_bytes()), after: edited.into_bytes() });
+    Ok(done)
 }
 
 /// Where edit_file would write, its name in answers, the file's text now and after the edit,
 /// and how many replacements that is.
-fn plan_edit(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, String, String, usize), String> {
+fn plan_edit(root: &Path, path: &str, args: &Value, seen: &Seen) -> Result<(PathBuf, String, String, String, usize), String> {
     let (file, shown) = resolve(root, path)?;
     let (Some(old), Some(new)) = (args["old_string"].as_str(), args["new_string"].as_str()) else {
         return Err("edit_file needs `old_string` and `new_string`.".into());
@@ -494,6 +573,10 @@ fn plan_edit(root: &Path, path: &str, args: &Value) -> Result<(PathBuf, String, 
         return Err(format!("{failed} old_string and new_string are identical, so there is nothing to change."));
     }
     let on_disk = text_of(&file, &shown).map_err(|e| format!("{failed} {e}"))?;
+    // It changes places the model may not know of, so it needs the whole file read, as a write.
+    if replace_all {
+        seen.may_replace(&file, &shown, on_disk.as_bytes()).map_err(|why| format!("{failed} {why}"))?;
+    }
     let (bom, body) = match on_disk.strip_prefix(BOM) {
         Some(rest) => (BOM, rest),
         None => ("", on_disk.as_str()),
@@ -600,15 +683,15 @@ mod tests {
     fn reads_with_line_numbers_and_says_where_to_go_on() {
         let root = project("read");
         std::fs::write(root.join("a.txt"), "\u{feff}one\r\ntwo\r\nthree\r\n").unwrap();
-        let all = read_file(&root, "a.txt", &json!({})).unwrap();
+        let all = read_file(&root, "a.txt", &json!({}), &mut Seen::default()).unwrap();
         assert!(all.contains("     1\tone\n     2\ttwo\n     3\tthree\n"), "{all}");
         assert!(!all.contains('\r') && !all.contains(BOM));
-        let part = read_file(&root, "a.txt", &json!({ "offset": 2, "limit": 1 })).unwrap();
+        let part = read_file(&root, "a.txt", &json!({ "offset": 2, "limit": 1 }), &mut Seen::default()).unwrap();
         assert!(part.contains("     2\ttwo\n") && !part.contains("three"), "{part}");
         assert!(part.contains("Read on with offset=3"), "{part}");
-        assert!(read_file(&root, "a.txt", &json!({ "offset": 9 })).is_err());
+        assert!(read_file(&root, "a.txt", &json!({ "offset": 9 }), &mut Seen::default()).is_err());
         std::fs::write(root.join("blob.bin"), [0u8, 0xff, 0x80]).unwrap();
-        assert!(read_file(&root, "blob.bin", &json!({})).unwrap_err().contains("not a text file"));
+        assert!(read_file(&root, "blob.bin", &json!({}), &mut Seen::default()).unwrap_err().contains("not a text file"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -617,8 +700,12 @@ mod tests {
         let root = project("edit");
         let file = root.join("x.rs");
         std::fs::write(&file, "\u{feff}fn a() {\r\n    let x = 1;\r\n}\r\nlet y = 1;\r\n").unwrap();
-        let edit = |old: &str, new: &str, all: bool| {
-            edit_file(&root, "x.rs", &json!({ "old_string": old, "new_string": new, "replace_all": all }))
+        let mut seen = Seen::default();
+        let mut edit = |old: &str, new: &str, all: bool| {
+            if all {
+                read_file(&root, "x.rs", &json!({}), &mut seen).unwrap();
+            }
+            edit_file(&root, "x.rs", &json!({ "old_string": old, "new_string": new, "replace_all": all }), &mut seen)
         };
         // Written the way read_file showed it: LF.
         edit("fn a() {\n    let x = 1;", "fn a() {\n    let x = 2;", false).unwrap();
@@ -699,29 +786,35 @@ mod tests {
         std::fs::write(root.join("a.rs"), "fn a() {}\r\nfn b() {}\r\n").unwrap();
         // A CRLF file edited with LF strings: one line changes, not every line's ending.
         let edit = json!({ "path": "a.rs", "old_string": "fn b() {}", "new_string": "fn c() {}" });
-        let diff = preview(&root, "edit_file", &edit).unwrap();
+        let diff = preview(&root, "edit_file", &edit, &SharedSeen::default()).unwrap();
         assert!(diff.contains("-fn b() {}\n+fn c() {}"), "{diff}");
         assert!(!diff.contains("-fn a() {}"), "{diff}");
         // A new file is all additions.
-        let diff = preview(&root, "write_file", &json!({ "path": "new/b.rs", "content": "x\n" })).unwrap();
+        let diff = preview(&root, "write_file", &json!({ "path": "new/b.rs", "content": "x\n" }), &SharedSeen::default()).unwrap();
         assert!(diff.contains("--- /dev/null") && diff.contains("+x"), "{diff}");
         // What the tool would refuse, the preview refuses, and nothing was written.
-        assert!(preview(&root, "edit_file", &json!({ "path": "a.rs", "old_string": "zzz", "new_string": "y" })).is_err());
-        assert!(preview(&root, "write_file", &json!({ "path": "../out.rs", "content": "x" })).is_err());
+        assert!(preview(&root, "edit_file", &json!({ "path": "a.rs", "old_string": "zzz", "new_string": "y" }), &SharedSeen::default()).is_err());
+        assert!(preview(&root, "write_file", &json!({ "path": "../out.rs", "content": "x" }), &SharedSeen::default()).is_err());
         assert!(!root.join("new").exists());
     }
 
     #[test]
     fn writes_create_folders_and_keep_endings() {
         let root = project("write");
-        let made = write_file(&root, "new/dir/f.txt", &json!({ "content": "a\nb\n" })).unwrap();
+        let mut seen = Seen::default();
+        let made = write_file(&root, "new/dir/f.txt", &json!({ "content": "a\nb\n" }), &mut seen).unwrap();
         assert!(made.starts_with("Created new/dir/f.txt"), "{made}");
         std::fs::write(root.join("crlf.txt"), "old\r\n").unwrap();
-        write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" })).unwrap();
+        // Not read yet: refused, by the preview too, so nobody is asked about it.
+        let unread = json!({ "path": "crlf.txt", "content": "new\nlines\n" });
+        assert!(write_file(&root, "crlf.txt", &unread, &mut seen).unwrap_err().contains("NOT written"));
+        assert!(preview(&root, "write_file", &unread, &SharedSeen::default()).is_err());
+        read_file(&root, "crlf.txt", &json!({}), &mut seen).unwrap();
+        write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" }), &mut seen).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("crlf.txt")).unwrap(), "new\r\nlines\r\n");
-        let same = write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" })).unwrap();
+        let same = write_file(&root, "crlf.txt", &json!({ "content": "new\nlines\n" }), &mut seen).unwrap();
         assert!(same.starts_with("No changes made"), "{same}");
-        assert!(write_file(&root, "../escape.txt", &json!({ "content": "x" })).is_err());
+        assert!(write_file(&root, "../escape.txt", &json!({ "content": "x" }), &mut seen).is_err());
         let listed = list_dir(&root, ".").unwrap();
         assert!(listed.contains("new/\n") && listed.contains("crlf.txt  ("), "{listed}");
         let _ = std::fs::remove_dir_all(&root);

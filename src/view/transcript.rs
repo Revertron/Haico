@@ -3,10 +3,10 @@
 //! Model output is untrusted, as in the Servo build: raw HTML shows as the text it is,
 //! only http(s) and mailto links stay links, and images in replies are never fetched.
 
-use super::{HaicoView, Mdi, Palette, duration_text, icon, icon_btn, math, pulse};
+use super::{HaicoView, Mdi, Palette, changes, composer, duration_text, icon, icon_btn, math, pulse};
 use crate::controller::MessageView;
 use crate::gate::Stage;
-use crate::store::{Judge, Role, Stats, Verdict};
+use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
@@ -27,6 +27,7 @@ pub const SIDE: f32 = 24.;
 struct Rows {
     chat_id: String,
     messages: Vec<Rc<MessageView>>,
+    compactions: Vec<Compaction>,
     busy: bool,
     open: HashSet<String>,
     editing: Option<usize>,
@@ -43,6 +44,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
     let rows = Rc::new(Rows {
         chat_id: chat.id.clone(),
         messages: chat.messages.clone(),
+        compactions: chat.compactions.clone(),
         busy: chat.busy,
         open: view.open.clone(),
         editing: view.editing,
@@ -63,7 +65,11 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
         .child(
             list(state.clone(), move |ix, _, cx| {
                 // The last row is the spacer under the messages (see `HaicoView::layout_pin`).
-                if ix == rows.messages.len() { div().h(spacer).into_any_element() } else { row(&rows, ix, cx) }
+                let row = if ix == rows.messages.len() { div().h(spacer).into_any_element() } else { row(&rows, ix, cx) };
+                match rows.compactions.iter().rposition(|c| c.at == ix) {
+                    Some(n) => div().w_full().child(summarized(&rows, ix, n)).child(row).into_any_element(),
+                    None => row,
+                }
             })
             .size_full(),
         )
@@ -93,7 +99,15 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
 }
 
 fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
-    let project = view.chat.as_ref().and_then(|c| c.project.as_ref().map(|dir| (c.title.clone(), dir.display().to_string())));
+    let project = view.project_dir().map(|dir| {
+        let name = view.project().map_or_else(|| dir_name(dir), |p| p.name.clone());
+        (name, dir.display().to_string())
+    });
+    let instructions = match &view.chat {
+        Some(chat) => chat.instructions,
+        None => view.new_instructions,
+    };
+    let in_project = project.is_some();
     let hint = if view.config.servers.is_empty() {
         "Add a server in Settings to start."
     } else if project.is_some() {
@@ -116,7 +130,54 @@ fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
         .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).mb(px(6.)).child(heading))
         .when_some(project, |d, (_, dir)| d.child(div().text_color(p.text_2).mb(px(4.)).child(dir)))
         .child(div().text_color(p.muted).child(hint))
+        .when(in_project, |d| {
+            d.child(div().text_color(p.muted).mt(px(4.)).child(match instructions {
+                Some(name) => format!("It follows the instructions in {name}."),
+                None => "Add an AGENTS.md or CLAUDE.md to give it instructions for this project.".to_string(),
+            }))
+        })
         .into_any_element()
+}
+
+/// The line above row `ix` where notes took the place of the messages before it in what the
+/// model is sent; it opens to the notes.
+fn summarized(rows: &Rows, ix: usize, n: usize) -> impl IntoElement {
+    let p = rows.p;
+    let key = format!("{}:notes{n}", rows.chat_id);
+    let open = rows.open.contains(&key);
+    let view = rows.view.clone();
+    let rule = || div().flex_1().h(px(1.)).bg(p.border);
+    div().w_full().flex().justify_center().px(px(SIDE)).pt(px(16.)).child(
+        div()
+            .w_full()
+            .max_w(px(COLUMN))
+            .child(
+                div().flex().items_center().gap(px(8.)).child(rule()).child(
+                    section_head(format!("notes-{n}"), Mdi::Collapse, &p)
+                        .flex_none()
+                        .cursor_pointer()
+                        .child("Earlier messages summarized for the model")
+                        .child(caret(open))
+                        .on_click(move |_, _, cx| {
+                            _ = view.update(cx, |this, cx| this.toggle_open(key.clone(), ix, cx));
+                        }),
+                )
+                .child(rule()),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .mt(px(6.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(7.))
+                        .bg(p.soft)
+                        .text_color(p.text_2)
+                        .text_size(px(13.5))
+                        .child(markdown(format!("{}/notes{n}", rows.chat_id), &rows.compactions[n].text)),
+                )
+            }),
+    )
 }
 
 fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
@@ -182,6 +243,31 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
                 .line_height(relative(1.5))
                 .child(SelectableText::new(SharedString::from(format!("{}/{ix}", rows.chat_id)), m.text.clone())),
         );
+    }
+    if !m.mentions.is_empty() {
+        body = body.child(div().flex().flex_wrap().justify_end().gap(px(6.)).mt(px(6.)).max_w(relative(0.85)).children(
+            m.mentions.iter().enumerate().map(|(n, (path, about))| {
+                let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                let tip = SharedString::from(format!("{path} ({about}): sent with the message"));
+                div()
+                    .id(SharedString::from(format!("mention-{ix}-{n}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .max_w(px(360.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(px(12.5))
+                    .text_color(p.text_2)
+                    .child(icon(if about == "folder" { Mdi::Folder } else { Mdi::FileDocument }, 14.).flex_none())
+                    .child(div().flex_none().max_w(px(200.)).truncate().child(name))
+                    .child(div().min_w_0().truncate().text_color(p.muted).child(about.clone()))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            }),
+        ));
     }
     let last = ix + 1 == rows.messages.len();
     let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(2.)).opacity(0.).group_hover(group, |s| s.opacity(1.));
@@ -299,8 +385,11 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
                 .border_1()
                 .border_color(p.border)
                 .text_size(px(13.))
-                .child(icon(Mdi::Alert, 17.))
-                .child(SelectableText::new(SharedString::from(format!("{}/{ix}/error", rows.chat_id)), error.clone())),
+                .child(icon(Mdi::Alert, 17.).flex_none())
+                .child(div().flex_1().min_w_0().child(SelectableText::new(
+                    SharedString::from(format!("{}/{ix}/error", rows.chat_id)),
+                    error.clone(),
+                ))),
         );
     }
 
@@ -311,10 +400,28 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
         body = body.child(div().mt(px(8.)).text_size(px(12.5)).text_color(p.muted).child("Stopped."));
     }
 
+    if !m.streaming && let Some(changed) = changes::of_reply(&rows.messages, ix, rows.busy) {
+        body = body.child(changes::card(ix, changed, rows.busy, &rows.view, &p));
+    }
+
     // A message that called tools is a step of the reply; the actions go under its end.
     if !m.streaming && (m.tools.is_empty() || m.stopped || m.error.is_some()) {
         let last = ix + 1 == rows.messages.len();
         let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(12.));
+        if last && !rows.busy && (m.stopped || m.error.is_some()) {
+            let view = rows.view.clone();
+            actions = actions.child(
+                Button::new("continue")
+                    .small()
+                    .icon(Icon::new(Mdi::Play))
+                    .label("Continue")
+                    .tooltip("Go on from here, keeping the steps done so far")
+                    .mr(px(6.))
+                    .on_click(move |_, _, cx| {
+                        _ = view.update(cx, |this, _| this.continue_turn());
+                    }),
+            );
+        }
         actions = actions.child(copy_btn(format!("copy-{ix}"), m.text.clone(), &p));
         if last && !rows.busy {
             actions = actions.child(regenerate_btn(rows, ix));
@@ -329,7 +436,8 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
                 .text_size(px(12.))
                 .text_color(faint)
                 .group_hover(group, move |s| s.text_color(muted))
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .child(stats_text(m.stats.as_ref())),
         );
         body = body.child(actions);
@@ -401,6 +509,10 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                 }
             })
             .child(div().min_w_0().max_w(px(560.)).truncate().child(call.label.clone()))
+            .when_some(call.change.as_ref(), |d, change| {
+                d.child(changes::counts(change.added, change.removed, &p))
+                    .when(change.undone, |d| d.child(div().flex_none().text_color(p.muted).child("undone")))
+            })
             .when(body.is_some(), |d| {
                 d.cursor_pointer().child(caret(open)).on_click(move |_, _, cx| {
                     _ = view.update(cx, |this, cx| this.toggle_open(toggle_key.clone(), ix, cx));
@@ -411,6 +523,12 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
             list = list.child(verdict_line(verdict, &p));
         }
         if open && let Some(result) = body {
+            // What a write came to is its diff; its result only says that it went through.
+            let content = match &call.change {
+                Some(change) => composer::diff_lines(&change.diff, &p).into_any_element(),
+                None => SelectableText::new(SharedString::from(format!("{}/{ix}/tool{i}", rows.chat_id)), result.clone())
+                    .into_any_element(),
+            };
             list = list.child(
                 div()
                     .id(SharedString::from(format!("tool-body-{ix}-{i}")))
@@ -426,10 +544,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                     .text_color(p.muted)
                     .text_size(px(12.))
                     .font_family("Cascadia Mono")
-                    .child(SelectableText::new(
-                        SharedString::from(format!("{}/{ix}/tool{i}", rows.chat_id)),
-                        result.clone(),
-                    )),
+                    .child(content),
             );
         }
     }
@@ -477,6 +592,8 @@ fn tool_look(name: &str) -> (Mdi, &str, &str) {
         "read_file" => (Mdi::FileDocument, "Reading", "Read"),
         "write_file" => (Mdi::FilePlus, "Writing", "Wrote"),
         "edit_file" => (Mdi::Pencil, "Editing", "Edited"),
+        "todo_write" => (Mdi::ListChecks, "Updating the task list", "Updated the task list"),
+        "ask_user" => (Mdi::Help, "Asking", "Asked"),
         other => (Mdi::Web, other, other),
     }
 }

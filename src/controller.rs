@@ -1,29 +1,46 @@
 //! The app's state and logic, as one actor on the tokio runtime.
 //!
 //! The view sends commands (`UiCmd`) and gets `Event`s back; nothing here knows about GPUI
-//! or the window. A turn runs as its own task and reports to the actor through the same
-//! channel, so the actor is the only owner of the chats. An agent loop with tools can later
-//! be a different turn runner speaking the same events.
+//! or the window. A turn runs as its own task (`turn.rs`) and reports to the actor through the
+//! same channel, so the actor is the only owner of the chats.
 
+use crate::changes::{self, FileChange, Undo};
+use crate::compact;
 use crate::files;
 use crate::gate::{Access, Answer, Approval, Gate, SharedAccess, Stage};
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
+use crate::mention;
+use crate::project;
+use crate::request;
+use crate::seen::SharedSeen;
 use crate::shell::Shell;
-use crate::store::{Chat, Config, Folder, Message, Mode, Policies, Policy, Role, Stats, Store, ToolCall, Verdict, now_ms, policy};
+use crate::store::{
+    Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, Stats, Status, Store,
+    Todo, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
+};
+use crate::tasks::{self, Question};
 use crate::tools::{self, WebTools};
-use serde_json::{Value, json};
+use crate::turn::{Need, Next, Runner};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 
 /// How often a streaming reply is re-rendered in the view.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 /// How much of a running command's output its card shows, from the end; the model gets the
 /// whole result (`command.rs`) once the command is done.
 const LIVE_TAIL: usize = 20_000;
+/// What a title may take, against a model that never stops. Some think first even when told not
+/// to, for a few hundred tokens: with room for the title only, their chats never got one.
+const TITLE_TOKENS: u64 = 2000;
+/// Characters of an answer, a question or a command a notification shows; Windows shows a few
+/// lines at most.
+const EXCERPT: usize = 200;
 pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "gif"];
 
 #[derive(Debug)]
@@ -32,32 +49,63 @@ pub enum UiCmd {
     OpenChat { id: String },
     DeleteChat { id: String },
     RenameChat { id: String, title: String },
-    /// `folder` files a new chat; a message to an existing chat leaves it where it is.
-    Send { chat_id: Option<String>, text: String, attachments: Vec<u64>, options: ChatOptions, folder: Option<String> },
+    /// `place` is where a new chat goes; a message to an existing chat leaves it where it is.
+    /// While a turn runs in the chat the message waits, and joins the conversation before the
+    /// next round.
+    Send { chat_id: Option<String>, text: String, attachments: Vec<u64>, options: ChatOptions, place: Place },
+    /// Sends what still waits in a chat whose turn was stopped or failed.
+    SendQueued { chat_id: String },
+    /// Takes a waiting message back.
+    Unqueue { chat_id: String, id: u64 },
     Stop { chat_id: String },
-    Regenerate { chat_id: String, options: ChatOptions },
-    EditLast { chat_id: String, text: String, options: ChatOptions },
+    /// Goes on with a turn that was stopped or failed, keeping the steps it has done.
+    Continue { chat_id: String, options: ChatOptions },
+    /// `undo` says whether the files the old reply changed go back too; None asks first
+    /// (`Event::AskUndo`) when it changed any.
+    Regenerate { chat_id: String, options: ChatOptions, undo: Option<bool> },
+    EditLast { chat_id: String, text: String, options: ChatOptions, undo: Option<bool> },
+    /// Puts the files back to how they were before message `from`; asks first unless `sure`.
+    Undo { chat_id: String, from: usize, sure: bool },
+    /// The user has looked at the changes made so far: the changes panel starts over.
+    KeepChanges { chat_id: String },
+    /// Asks for the chat's changed files as they are on disk now.
+    ListChanges { chat_id: String },
     DeleteMessage { chat_id: String, index: usize },
     ListModels { server: String },
     ProbeServer { server: crate::store::Server },
     SaveSettings { config: Config },
     SetTheme { theme: String },
     PickImages,
-    /// Asks for a directory and makes a project of it, starting with these options and filed
-    /// in `folder`.
-    PickProject { options: ChatOptions, folder: Option<String> },
-    /// Makes a folder, and files `with_chat` in it (its "Move to folder › New folder…").
-    CreateFolder { name: String, with_chat: Option<String> },
+    /// Asks for a directory and makes a project of it, filed in `folder`.
+    PickProject { folder: Option<String> },
+    /// Asks how a new chat in a project starts (`Event::Draft`). It is made once something is
+    /// sent, as any chat.
+    DraftIn { dir: PathBuf },
+    RenameProject { id: String, name: String },
+    /// Removes a project and its chats; what is in its directory stays.
+    DeleteProject { id: String },
+    SetProjectCollapsed { id: String, collapsed: bool },
+    /// Asks for the files and folders a message in this project can name.
+    ListFiles { dir: PathBuf },
+    /// Makes a folder, and files the chat or project `with` in it (its "Move to folder › New
+    /// folder…").
+    CreateFolder { name: String, with: Option<String> },
     RenameFolder { id: String, name: String },
     /// Removes a folder; its chats and projects go with it or are unfiled.
     DeleteFolder { id: String, with_contents: bool },
     SetFolderCollapsed { id: String, collapsed: bool },
-    /// Files a chat or project in a folder, or unfiles it with None.
-    MoveChat { id: String, folder: Option<String> },
+    /// Files a chat or a project, by its id, in a folder, or unfiles it with None.
+    Move { id: String, folder: Option<String> },
     RemoveAttachment { id: u64 },
     ExportChat { id: String },
     /// The user's answer to the call a chat is waiting on.
     Answer { chat_id: String, answer: Answer },
+    /// The user's answer to the model's question; None leaves it to the model.
+    Reply { chat_id: String, answer: Option<String> },
+    /// Frees the context now: notes take the place of the older messages in what is sent.
+    Compact { chat_id: String, options: ChatOptions },
+    /// Puts the model's task list away.
+    ClearTodos { chat_id: String },
     /// The mode or a tool's policy changed in a chat; it applies at once, mid-turn too.
     SetAccess { chat_id: String, mode: Mode, policies: Policies },
 }
@@ -73,13 +121,42 @@ pub struct ChatOptions {
     pub policies: Policies,
 }
 
+/// Where a new chat goes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Place {
+    #[default]
+    Unfiled,
+    /// The sidebar folder with this id.
+    Folder(String),
+    /// The project of this directory.
+    Project(PathBuf),
+}
+
+/// Why a chat wants the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Done,
+    Failed,
+    Approval,
+    Question,
+}
+
 /// What the view is told.
 pub enum Event {
-    Init { version: &'static str, config: Config, chats: Vec<ChatMeta>, folders: Vec<Folder> },
+    Init { version: &'static str, config: Config, chats: Vec<ChatMeta>, folders: Vec<Folder>, projects: Vec<Project> },
     Config(Config),
     Chats(Vec<ChatMeta>),
     Folders(Vec<Folder>),
-    /// A chat to show in full; `turn` when a reply has just started in it.
+    Projects(Vec<Project>),
+    /// A new chat in a project may be written: the options its last one had, and the
+    /// instruction file the model will be given, by name.
+    Draft { dir: PathBuf, options: Option<ChatOptions>, instructions: Option<&'static str> },
+    /// What a message in this project can name, for the composer's list.
+    Files { dir: PathBuf, files: Vec<String> },
+    /// A turn ended or waits for the user. Always sent; the view knows whether they are looking.
+    Attention { chat_id: String, title: String, why: Why, text: String },
+    /// A chat to show in full; `turn` when a reply has just started in it, which can happen in
+    /// one that isn't open: a waiting message starts the next turn by itself.
     Chat { chat: ChatView, turn: bool },
     /// One message of a chat changed: the one being written, or one just finished.
     Msg { chat_id: String, index: usize, msg: MessageView, context_tokens: Option<u64> },
@@ -92,6 +169,37 @@ pub enum Event {
     Probe(Result<usize, String>),
     /// A chat now waits for the user's answer about a call, or no longer does.
     Approval { chat_id: String, approval: Option<Approval> },
+    /// The messages waiting in a chat.
+    Queue { chat_id: String, queue: Vec<QueuedView> },
+    /// The model's task list, as it now stands.
+    Todos { chat_id: String, todos: Vec<Todo> },
+    /// The model asks the user something, or no longer does.
+    Question { chat_id: String, question: Option<Question> },
+    /// Notes on the older messages are being written, or no longer are.
+    Compacting { chat_id: String, on: bool },
+    Compactions { chat_id: String, compactions: Vec<Compaction>, context_tokens: Option<u64> },
+    /// The files the chat has changed. Worked out on the side, so a list can arrive after a
+    /// newer one: the higher `rev` counts.
+    Changes { chat_id: String, rev: u64, files: Vec<FileChange> },
+    /// Whether to put these files back, before what `then` says is done.
+    AskUndo { chat_id: String, files: Vec<Undo>, then: Then },
+}
+
+/// What waits for the user's word on undoing file changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    /// Nothing but the undo itself, back to message `from`.
+    Undo { from: usize },
+    Regenerate { options: ChatOptions },
+    Edit { text: String, options: ChatOptions },
+}
+
+/// A message sent while a turn ran, waiting for its next round.
+#[derive(Clone, Debug)]
+pub struct QueuedView {
+    pub id: u64,
+    pub text: String,
+    pub images: usize,
 }
 
 /// A chat as the sidebar lists it.
@@ -101,6 +209,9 @@ pub struct ChatMeta {
     pub title: String,
     pub updated: u64,
     pub busy: bool,
+    /// Its turn waits for the user: an approval or an answer.
+    pub waiting: bool,
+    /// Its project's directory.
     pub project: Option<PathBuf>,
     /// The sidebar folder's id; None when unfiled.
     pub folder: Option<String>,
@@ -110,7 +221,7 @@ pub struct ChatMeta {
 pub struct ChatView {
     pub id: String,
     pub title: String,
-    /// The folder, when the chat is a project.
+    /// Its project's directory.
     pub project: Option<PathBuf>,
     pub options: ChatOptions,
     pub context_tokens: Option<u64>,
@@ -118,6 +229,13 @@ pub struct ChatView {
     pub messages: Vec<MessageView>,
     /// The call the chat waits on the user about.
     pub approval: Option<Approval>,
+    pub queue: Vec<QueuedView>,
+    pub question: Option<Question>,
+    pub todos: Vec<Todo>,
+    pub compactions: Vec<Compaction>,
+    pub compacting: bool,
+    /// The project's instruction file the model is given, by name.
+    pub instructions: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +248,8 @@ pub struct MessageView {
     pub thinking: bool,
     pub streaming: bool,
     pub images: Vec<PathBuf>,
+    /// What the message named with an @: the path, and how much of it the model got.
+    pub mentions: Vec<(String, String)>,
     pub stats: Option<Stats>,
     pub error: Option<String>,
     pub stopped: bool,
@@ -161,6 +281,8 @@ pub struct ToolView {
     pub verdict: Option<Verdict>,
     /// A running command's output so far (the last `LIVE_TAIL` of it).
     pub live: Option<String>,
+    /// The file the call changed.
+    pub change: Option<Change>,
 }
 
 pub enum Input {
@@ -170,15 +292,27 @@ pub enum Input {
     /// A reply that called tools; they run next.
     Round { chat_id: String, reply: llm::Reply, stats: Stats },
     ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String> },
-    /// The tool results are in and the model is asked again.
-    NextRound { chat_id: String },
+    /// The model is about to be asked; `reply` gets the request to send, or what comes first.
+    NextRound { chat_id: String, need: Need, reply: oneshot::Sender<Next> },
+    /// The notes for the messages before `at`, or why there are none.
+    Compacted { chat_id: String, at: usize, notes: Result<String, String> },
+    /// A turn that only freed the context is over.
+    Freed { chat_id: String },
+    /// The model set its task list.
+    Todos { chat_id: String, todos: Vec<Todo> },
+    /// The model asks the user something; `reply` gets the answer, None when they pass.
+    Question { chat_id: String, question: Question, reply: oneshot::Sender<Option<String>> },
+    /// What the project's git repository looks like as its first turn starts.
+    Git { chat_id: String, state: String },
+    /// A call wrote a file; Err when what it replaced could not be kept.
+    Changed { chat_id: String, call_id: String, change: Result<Change, String> },
     Title { chat_id: String, title: String },
     Models { server: String, result: Result<Vec<ModelInfo>, String> },
     Attach(Vec<PathBuf>),
     /// An image pasted from the clipboard, as bytes in the format its extension names.
     Paste { ext: String, bytes: Vec<u8> },
     /// A directory to make a project of, and the sidebar folder to file it in.
-    NewProject { dir: PathBuf, options: ChatOptions, folder: Option<String> },
+    NewProject { dir: PathBuf, folder: Option<String> },
     /// A call that waits for the user, and where their answer goes.
     Ask { chat_id: String, approval: Approval, reply: tokio::sync::oneshot::Sender<Answer> },
     /// A call started or stopped being reviewed or waiting.
@@ -196,9 +330,22 @@ struct Attachment {
     bytes: Arc<Vec<u8>>,
 }
 
+/// A message sent while a turn ran.
+struct Queued {
+    id: u64,
+    text: String,
+    attachments: Vec<Attachment>,
+    options: ChatOptions,
+}
+
 struct Turn {
     task: tokio::task::JoinHandle<()>,
     started: Instant,
+    expert: Option<Expert>,
+    shell: Result<Shell, String>,
+    /// The system prompt, made for the first round and kept for the rest: one that changed
+    /// halfway would have the server read the whole conversation again.
+    system: Option<String>,
     reasoning_started: Option<Instant>,
     reasoning_ended: Option<Instant>,
     /// This round's tool calls as they stream in, name and arguments; shown, never saved.
@@ -207,6 +354,12 @@ struct Turn {
     stage: Option<(usize, Stage)>,
     /// The running command's output so far, by its call's index; shown, never saved.
     live: Option<(usize, String)>,
+    /// The context may be freed before the next request: it has been under the limit since it
+    /// last was.
+    may_compact: bool,
+    compacting: bool,
+    /// The turn asks nothing: the user had the context freed.
+    only_compact: bool,
 }
 
 pub struct Controller {
@@ -215,6 +368,7 @@ pub struct Controller {
     chats: Vec<Chat>,
     /// The sidebar's folders, by name.
     folders: Vec<Folder>,
+    projects: Vec<Project>,
     turns: HashMap<String, Turn>,
     /// New chats still to be named: the first message and the options it went with. Asked
     /// only once the reply is done, so the request neither races the model's loading nor
@@ -227,8 +381,17 @@ pub struct Controller {
     access: HashMap<String, SharedAccess>,
     /// The call each chat waits on the user about, and where the answer goes.
     asking: HashMap<String, (Approval, tokio::sync::oneshot::Sender<Answer>)>,
+    /// The question each chat's model waits on the user with, and where the answer goes.
+    questions: HashMap<String, (Question, oneshot::Sender<Option<String>>)>,
     /// Each project's background jobs, which outlive the turn that started them.
     jobs: HashMap<String, crate::command::SharedJobs>,
+    /// What each chat's model has read of its project's files.
+    seen: HashMap<String, SharedSeen>,
+    /// Messages sent while a turn ran, by chat, oldest first.
+    queued: HashMap<String, Vec<Queued>>,
+    next_queued: u64,
+    /// Counts the changes lists sent (`Event::Changes`).
+    changes_rev: u64,
     attachments: Vec<(u64, Attachment)>,
     next_attachment: u64,
     events: UnboundedSender<Event>,
@@ -241,7 +404,8 @@ pub struct Controller {
 impl Controller {
     pub fn new(store: Store, events: UnboundedSender<Event>, tx: UnboundedSender<Input>) -> Controller {
         let config = store.load_config();
-        let chats = store.load_chats();
+        let mut chats = store.load_chats();
+        let projects = store.load_projects(&mut chats);
         let mut folders = store.load_folders();
         sort_folders(&mut folders);
         Controller {
@@ -249,13 +413,19 @@ impl Controller {
             config,
             chats,
             folders,
+            projects,
             turns: HashMap::new(),
             untitled: HashMap::new(),
             dirty: HashSet::new(),
             dirty_live: HashSet::new(),
             access: HashMap::new(),
             asking: HashMap::new(),
+            questions: HashMap::new(),
             jobs: HashMap::new(),
+            seen: HashMap::new(),
+            queued: HashMap::new(),
+            next_queued: 1,
+            changes_rev: 0,
             attachments: Vec::new(),
             next_attachment: 1,
             events,
@@ -300,7 +470,7 @@ impl Controller {
             Input::Ui(cmd) => self.handle_ui(cmd),
             Input::Attach(paths) => self.attach(paths),
             Input::Paste { ext, bytes } => self.paste(ext, bytes),
-            Input::NewProject { dir, options, folder } => self.new_project(dir, options, folder),
+            Input::NewProject { dir, folder } => self.new_project(dir, folder),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
             Input::Round { chat_id, reply, stats } => {
@@ -335,7 +505,14 @@ impl Controller {
                     return;
                 }
                 self.emit(Event::Approval { chat_id: chat_id.clone(), approval: Some(approval.clone()) });
+                // Of a diff the file's name is in the title; a command is told by its text.
+                let text = match approval.diff {
+                    true => approval.title.clone(),
+                    false => format!("{} {}", approval.title, approval.detail),
+                };
+                self.attention(&chat_id, Why::Approval, &text);
                 self.asking.insert(chat_id, (approval, reply));
+                self.emit_chat_list();
             }
             Input::Stage { chat_id, index, stage } => {
                 let Some(turn) = self.turns.get_mut(&chat_id) else { return };
@@ -371,16 +548,51 @@ impl Controller {
                 }
                 self.dirty_live.insert(chat_id);
             }
-            Input::NextRound { chat_id } => {
-                let Some(turn) = self.turns.get_mut(&chat_id) else { return };
-                turn.reasoning_started = None;
-                turn.reasoning_ended = None;
-                turn.drafts.clear();
-                turn.stage = None;
-                turn.live = None;
+            Input::NextRound { chat_id, need, reply } => self.next_round(&chat_id, need, reply),
+            Input::Compacted { chat_id, at, notes } => self.compacted(&chat_id, at, notes),
+            Input::Freed { chat_id } => {
+                if self.turns.remove(&chat_id).is_some() {
+                    self.emit_busy(&chat_id);
+                    self.send_queued(&chat_id);
+                }
+            }
+            Input::Todos { chat_id, todos } => {
                 let Some(chat) = self.chat(&chat_id) else { return };
-                chat.messages.push(Message::assistant());
-                self.emit_last_message(&chat_id, true);
+                chat.todos = todos.clone();
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit(Event::Todos { chat_id, todos });
+            }
+            Input::Question { chat_id, question, reply } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                self.emit(Event::Question { chat_id: chat_id.clone(), question: Some(question.clone()) });
+                self.attention(&chat_id, Why::Question, &question.text);
+                self.questions.insert(chat_id, (question, reply));
+                self.emit_chat_list();
+            }
+            Input::Git { chat_id, state } => {
+                if let Some(chat) = self.chat(&chat_id) {
+                    chat.git = Some(state);
+                }
+            }
+            // Comes even after Stop, when the write had already landed.
+            Input::Changed { chat_id, call_id, change } => {
+                let change = match change {
+                    Ok(change) => change,
+                    Err(e) => return self.toast(format!("A file was changed, but it can't be undone here: {e}")),
+                };
+                let Some(chat) = self.chat(&chat_id) else { return };
+                // From the end: some servers number their calls anew every round.
+                let found = chat.messages.iter_mut().rev().flat_map(|m| m.tool_calls.iter_mut().rev()).find(|c| c.id == call_id);
+                if let Some(call) = found {
+                    call.change = Some(change);
+                }
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_last_message(&chat_id, false);
+                self.emit_changes(&chat_id);
             }
             Input::Title { chat_id, title } => {
                 if let Some(chat) = self.chat(&chat_id) {
@@ -411,17 +623,19 @@ impl Controller {
                 config: self.config.clone(),
                 chats: self.chat_list(),
                 folders: self.folders.clone(),
+                projects: self.project_list(),
             }),
             UiCmd::OpenChat { id } => {
                 if let Some(chat) = self.chats.iter().find(|c| c.id == id) {
                     self.emit(Event::Chat { chat: self.chat_view(chat), turn: false });
+                    self.emit_changes(&id);
                 }
             }
             UiCmd::DeleteChat { id } => {
                 self.delete_chat(&id);
                 self.emit_chat_list();
             }
-            UiCmd::CreateFolder { name, with_chat } => {
+            UiCmd::CreateFolder { name, with } => {
                 let name = name.trim().to_string();
                 if name.is_empty() {
                     return;
@@ -429,8 +643,8 @@ impl Controller {
                 let id = format!("{:x}", now_ms());
                 self.folders.push(Folder { id: id.clone(), name, collapsed: false });
                 self.save_folders();
-                if let Some(chat_id) = with_chat {
-                    self.move_chat(&chat_id, Some(id));
+                if let Some(moved) = with {
+                    self.file(&moved, Some(id));
                     self.emit_chat_list();
                 }
             }
@@ -448,12 +662,48 @@ impl Controller {
                     if with_contents {
                         self.delete_chat(&chat_id);
                     } else {
-                        self.move_chat(&chat_id, None);
+                        self.file(&chat_id, None);
+                    }
+                }
+                let filed: Vec<String> =
+                    self.projects.iter().filter(|p| p.folder.as_deref() == Some(id.as_str())).map(|p| p.id.clone()).collect();
+                for project in filed {
+                    if with_contents {
+                        self.delete_project(&project);
+                    } else if let Some(p) = self.projects.iter_mut().find(|p| p.id == project) {
+                        p.folder = None;
                     }
                 }
                 self.folders.retain(|f| f.id != id);
+                self.save_projects();
                 self.save_folders();
                 self.emit_chat_list();
+            }
+            UiCmd::DraftIn { dir } => self.draft_in(dir),
+            UiCmd::RenameProject { id, name } => {
+                let name = name.trim().to_string();
+                if let Some(project) = self.projects.iter_mut().find(|p| p.id == id).filter(|_| !name.is_empty()) {
+                    project.name = name;
+                    self.save_projects();
+                }
+            }
+            UiCmd::DeleteProject { id } => {
+                self.delete_project(&id);
+                self.save_projects();
+                self.emit_chat_list();
+            }
+            UiCmd::SetProjectCollapsed { id, collapsed } => {
+                if let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
+                    project.collapsed = collapsed;
+                    self.save_projects();
+                }
+            }
+            UiCmd::ListFiles { dir } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let files = files::index(&dir);
+                    let _ = events.send(Event::Files { dir, files });
+                });
             }
             UiCmd::SetFolderCollapsed { id, collapsed } => {
                 if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) {
@@ -464,8 +714,8 @@ impl Controller {
                     }
                 }
             }
-            UiCmd::MoveChat { id, folder } => {
-                self.move_chat(&id, folder);
+            UiCmd::Move { id, folder } => {
+                self.file(&id, folder);
                 self.emit_chat_list();
             }
             UiCmd::RenameChat { id, title } => {
@@ -481,15 +731,17 @@ impl Controller {
                     self.emit_chat_list();
                 }
             }
-            UiCmd::Send { chat_id, text, attachments, options, folder } => {
-                self.send(chat_id, text, attachments, options, folder)
-            }
+            UiCmd::Send { chat_id, text, attachments, options, place } => self.send(chat_id, text, attachments, options, place),
             UiCmd::Stop { chat_id } => {
                 self.stop_asking(&chat_id);
                 if let Some(turn) = self.turns.remove(&chat_id) {
                     turn.task.abort();
                     let elapsed = turn.started.elapsed();
-                    if let Some(chat) = self.chat(&chat_id) {
+                    if turn.compacting {
+                        self.emit(Event::Compacting { chat_id: chat_id.clone(), on: false });
+                    }
+                    // Freeing the context wrote no reply that could be marked as stopped.
+                    if !turn.only_compact && let Some(chat) = self.chat(&chat_id) {
                         if let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant) {
                             last.stopped = true;
                             last.stats = Some(Stats { duration_ms: elapsed.as_millis() as u64, model: chat.model.clone(), ..Default::default() });
@@ -499,30 +751,95 @@ impl Controller {
                         self.emit_last_message(&chat_id, false);
                     }
                     self.emit_busy(&chat_id);
+                    // A command may have changed files too.
+                    self.emit_changes(&chat_id);
                 }
             }
-            UiCmd::Regenerate { chat_id, options } => {
+            UiCmd::Regenerate { chat_id, options, undo } => {
                 if self.turns.contains_key(&chat_id) {
                     return;
                 }
                 let Some(chat) = self.chat(&chat_id) else { return };
-                while chat.messages.last().is_some_and(|m| m.role == Role::Assistant) {
-                    chat.messages.pop();
-                }
-                if chat.messages.is_empty() {
+                let from = chat.messages.iter().rposition(|m| m.role == Role::User).map_or(0, |i| i + 1);
+                if !self.settle_files(&chat_id, from, undo, Then::Regenerate { options: options.clone() }) {
                     return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                if from == 0 {
+                    return;
+                }
+                chat.truncate(from);
+                chat.todos.clear();
+                self.history_cut(&chat_id);
+                // The files may have changed since, by the undo for one.
+                self.read_mentions(&chat_id);
+                self.start_turn(&chat_id, options);
+            }
+            UiCmd::Undo { chat_id, from, sure } => {
+                if self.turns.contains_key(&chat_id) {
+                    return self.toast("Stop the running turn first");
+                }
+                if !self.settle_files(&chat_id, from, sure.then_some(true), Then::Undo { from }) {
+                    return;
+                }
+                let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
+                self.emit(Event::Chat { chat: self.chat_view(chat), turn: false });
+            }
+            UiCmd::KeepChanges { chat_id } => {
+                let Some(chat) = self.chat(&chat_id) else { return };
+                for call in chat.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
+                    if let Some(change) = &mut call.change {
+                        change.kept = true;
+                    }
+                }
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_changes(&chat_id);
+            }
+            UiCmd::ListChanges { chat_id } => self.emit_changes(&chat_id),
+            UiCmd::Continue { chat_id, options } => {
+                if self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant) else { return };
+                if !last.tool_calls.is_empty() {
+                    // Its calls are answered, so the model is just asked again.
+                    last.stopped = false;
+                    last.error = None;
+                } else if last.content.trim().is_empty() {
+                    chat.messages.pop();
+                } else {
+                    // Half an answer stays; it has to be asked for the rest, since many chat
+                    // templates refuse a conversation that ends with the assistant.
+                    chat.messages.push(Message::user("Continue from where you stopped.".into(), Vec::new()));
                 }
                 self.start_turn(&chat_id, options);
             }
-            UiCmd::EditLast { chat_id, text, options } => {
+            UiCmd::SendQueued { chat_id } => self.send_queued(&chat_id),
+            UiCmd::Unqueue { chat_id, id } => {
+                if let Some(queue) = self.queued.get_mut(&chat_id) {
+                    queue.retain(|q| q.id != id);
+                    self.emit_queue(&chat_id);
+                }
+            }
+            UiCmd::EditLast { chat_id, text, options, undo } => {
                 if self.turns.contains_key(&chat_id) || text.trim().is_empty() {
                     return;
                 }
                 let Some(chat) = self.chat(&chat_id) else { return };
                 let Some(index) = chat.messages.iter().rposition(|m| m.role == Role::User) else { return };
+                let then = Then::Edit { text: text.clone(), options: options.clone() };
+                if !self.settle_files(&chat_id, index, undo, then) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
                 let images = chat.messages[index].images.clone();
-                chat.messages.truncate(index);
+                chat.truncate(index);
+                chat.todos.clear();
                 chat.messages.push(Message::user(text, images));
+                self.history_cut(&chat_id);
+                self.read_mentions(&chat_id);
                 self.start_turn(&chat_id, options);
             }
             UiCmd::DeleteMessage { chat_id, index } => {
@@ -543,11 +860,12 @@ impl Controller {
                         end += 1;
                     }
                 }
-                chat.messages.drain(start..end);
+                chat.remove_messages(start..end);
                 // The meter showed the last exchange; it is known again after the next one.
                 chat.context_tokens = None;
                 let chat = chat.clone();
                 self.save(&chat);
+                self.history_cut(&chat_id);
                 self.store.prune_images(&chat);
                 self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
             }
@@ -581,12 +899,12 @@ impl Controller {
                     }
                 });
             }
-            UiCmd::PickProject { options, folder } => {
+            UiCmd::PickProject { folder } => {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let picked = rfd::AsyncFileDialog::new().set_title("Open a folder as a project").pick_folder().await;
                     if let Some(dir) = picked {
-                        let _ = tx.send(Input::NewProject { dir: dir.path().to_path_buf(), options, folder });
+                        let _ = tx.send(Input::NewProject { dir: dir.path().to_path_buf(), folder });
                     }
                 });
             }
@@ -596,7 +914,27 @@ impl Controller {
                 if let Some((_, reply)) = self.asking.remove(&chat_id) {
                     let _ = reply.send(answer);
                     self.emit(Event::Approval { chat_id, approval: None });
+                    self.emit_chat_list();
                 }
+            }
+            UiCmd::Reply { chat_id, answer } => {
+                if let Some((_, reply)) = self.questions.remove(&chat_id) {
+                    let _ = reply.send(answer.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()));
+                    self.emit(Event::Question { chat_id, question: None });
+                    self.emit_chat_list();
+                }
+            }
+            UiCmd::Compact { chat_id, options } => {
+                if !self.turns.contains_key(&chat_id) {
+                    self.start(&chat_id, options, true);
+                }
+            }
+            UiCmd::ClearTodos { chat_id } => {
+                let Some(chat) = self.chat(&chat_id) else { return };
+                chat.todos.clear();
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit(Event::Todos { chat_id, todos: Vec::new() });
             }
             UiCmd::SetAccess { chat_id, mode, policies } => {
                 if let Some(access) = self.access.get(&chat_id) {
@@ -637,6 +975,70 @@ impl Controller {
         if self.asking.remove(chat_id).is_some() {
             self.emit(Event::Approval { chat_id: chat_id.to_string(), approval: None });
         }
+        if self.questions.remove(chat_id).is_some() {
+            self.emit(Event::Question { chat_id: chat_id.to_string(), question: None });
+        }
+    }
+
+    /// Part of the history is gone from what the model is sent, so the files it read there
+    /// have to be read again before they are replaced.
+    fn forget_reads(&self, chat_id: &str) {
+        if let Some(seen) = self.seen.get(chat_id) {
+            seen.lock().unwrap().forget();
+        }
+    }
+
+    /// Messages were removed from a chat, with what they read and the changes they made.
+    fn history_cut(&mut self, chat_id: &str) {
+        self.forget_reads(chat_id);
+        if let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) {
+            self.store.prune_checkpoints(chat);
+        }
+        self.emit_changes(chat_id);
+    }
+
+    /// Deals with the files changed since message `from`, before what `then` says is done:
+    /// puts them back, leaves them, or with no word on it yet asks. False when the user is
+    /// asked, and `then` has to wait for the answer.
+    fn settle_files(&mut self, chat_id: &str, from: usize, undo: Option<bool>, then: Then) -> bool {
+        let store = self.store.clone();
+        let Some(chat) = self.chat(chat_id) else { return false };
+        if undo == Some(false) || !changes::any_standing(chat, from) {
+            return true;
+        }
+        let plan = changes::plan(chat, from);
+        if undo.is_none() {
+            self.emit(Event::AskUndo { chat_id: chat_id.to_string(), files: plan, then });
+            return false;
+        }
+        let (undone, failed) = changes::undo(chat, from, &plan, &store);
+        // A regenerated or edited turn is gone from the history, and its changes with it.
+        if matches!(then, Then::Undo { .. }) && !undone.is_empty() {
+            let note = format!(
+                "[haico] The user has put these files back to how they were before your changes: {}. Read them again \
+                 before you work on them.",
+                undone.join(", ")
+            );
+            chat.untold = Some(chat.untold.take().map_or(note.clone(), |before| format!("{before}\n{note}")));
+        }
+        let chat = chat.clone();
+        self.save(&chat);
+        for problem in failed {
+            self.toast(format!("Not undone: {problem}"));
+        }
+        self.emit_changes(chat_id);
+        true
+    }
+
+    /// Sends the chat's changed files, once they are read: they can be many and big.
+    fn emit_changes(&mut self, chat_id: &str) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id && c.project.is_some()).cloned() else { return };
+        self.changes_rev += 1;
+        let (rev, store, events) = (self.changes_rev, self.store.clone(), self.events.clone());
+        tokio::task::spawn_blocking(move || {
+            let files = changes::of_chat(&chat, &store);
+            let _ = events.send(Event::Changes { chat_id: chat.id, rev, files });
+        });
     }
 
     fn save(&self, chat: &Chat) {
@@ -654,6 +1056,8 @@ impl Controller {
         if let Some(jobs) = self.jobs.remove(id) {
             crate::command::stop_all(&jobs);
         }
+        self.seen.remove(id);
+        self.queued.remove(id);
         self.untitled.remove(id);
         self.chats.retain(|c| c.id != id);
         if let Err(e) = self.store.delete_chat(id) {
@@ -661,9 +1065,40 @@ impl Controller {
         }
     }
 
-    fn move_chat(&mut self, id: &str, folder: Option<String>) {
+    /// Removes a project and its chats, without saving the list of projects.
+    fn delete_project(&mut self, id: &str) {
+        let Some(pos) = self.projects.iter().position(|p| p.id == id) else { return };
+        let dir = self.projects.remove(pos).dir;
+        let own: Vec<String> =
+            self.chats.iter().filter(|c| c.project.as_ref() == Some(&dir)).map(|c| c.id.clone()).collect();
+        for chat in own {
+            self.delete_chat(&chat);
+        }
+    }
+
+    fn save_projects(&self) {
+        if let Err(e) = self.store.save_projects(&self.projects) {
+            self.toast(format!("Saving projects failed: {e:#}"));
+        }
+        self.emit(Event::Projects(self.project_list()));
+    }
+
+    /// The projects as the sidebar lists them; one whose folder is gone shows unfiled.
+    fn project_list(&self) -> Vec<Project> {
+        let mut projects = self.projects.clone();
+        for project in &mut projects {
+            project.folder.take_if(|f| !self.folders.iter().any(|x| x.id == *f));
+        }
+        projects
+    }
+
+    /// Puts a chat or a project in a sidebar folder, or takes it out of the one it is in.
+    fn file(&mut self, id: &str, folder: Option<String>) {
         let folder = folder.filter(|f| self.folders.iter().any(|x| &x.id == f));
-        if let Some(chat) = self.chat(id).filter(|c| c.folder != folder) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
+            project.folder = folder;
+            self.save_projects();
+        } else if let Some(chat) = self.chat(id).filter(|c| c.folder != folder && c.project.is_none()) {
             chat.folder = folder;
             let chat = chat.clone();
             self.save(&chat);
@@ -739,7 +1174,7 @@ impl Controller {
         text: String,
         attachment_ids: Vec<u64>,
         options: ChatOptions,
-        folder: Option<String>,
+        place: Place,
     ) {
         let mut attachments = Vec::new();
         for id in &attachment_ids {
@@ -751,85 +1186,249 @@ impl Controller {
             return;
         }
         let id = match chat_id.filter(|id| self.chats.iter().any(|c| &c.id == id)) {
-            Some(id) => {
-                if self.turns.contains_key(&id) {
-                    return;
-                }
-                id
-            }
+            Some(id) => id,
             None => {
                 let now = now_ms();
-                let chat = Chat {
+                let mut chat = Chat {
                     id: format!("{now:x}"),
-                    title: fallback_title(&text),
                     created: now,
                     updated: now,
                     server: options.server.clone(),
                     model: options.model.clone(),
                     expert: options.expert.clone(),
                     effort: options.effort.clone(),
-                    thinking: None,
                     mode: options.mode,
                     policies: options.policies.clone(),
-                    tools: Vec::new(),
-                    web: None,
-                    project: None,
-                    folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
-                    messages: Vec::new(),
-                    context_tokens: None,
+                    ..Default::default()
                 };
+                match place {
+                    Place::Unfiled => {}
+                    Place::Folder(id) => chat.folder = Some(id).filter(|f| self.folders.iter().any(|x| &x.id == f)),
+                    Place::Project(dir) => match self.projects.iter().find(|p| p.dir == dir) {
+                        Some(project) => chat.project = Some(project.dir.clone()),
+                        // Without it the model would answer with no files to look at.
+                        None => return self.toast(format!("There is no project for {} any more", dir.display())),
+                    },
+                }
                 let id = chat.id.clone();
+                // Opens it; the turn's own event only updates a chat that is open.
+                self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
                 self.chats.insert(0, chat);
-                self.untitled.insert(id.clone(), (text.clone(), options.clone()));
                 id
             }
         };
-        let mut images = Vec::new();
-        for a in attachments {
-            match self.store.save_image(&id, &a.bytes, &a.ext) {
-                Ok(file) => images.push(file),
-                Err(e) => self.toast(format!("{}: {e:#}", a.name)),
-            }
+        // Its first message names it, unless the user has.
+        let unnamed = |c: &Chat| c.messages.is_empty() && (c.title.is_empty() || c.title == fallback_title(""));
+        if let Some(chat) = self.chat(&id).filter(|c| unnamed(c)) {
+            chat.title = fallback_title(&text);
+            self.untitled.entry(id.clone()).or_insert((text.clone(), options.clone()));
         }
-        self.chat(&id).unwrap().messages.push(Message::user(text, images));
-        self.start_turn(&id, options);
+        // Through the queue either way, so what still waits from a stopped turn goes first.
+        let queued = Queued { id: self.next_queued, text, attachments, options };
+        self.next_queued += 1;
+        self.queued.entry(id.clone()).or_default().push(queued);
+        if self.turns.contains_key(&id) {
+            self.emit_queue(&id);
+        } else {
+            self.send_queued(&id);
+        }
     }
 
-    /// Makes a project of a folder and opens it. Unlike a chat it exists before its first
-    /// message, named after the folder, which is also why it isn't titled by the model.
-    fn new_project(&mut self, dir: PathBuf, options: ChatOptions, folder: Option<String>) {
+    /// Starts a turn with the messages waiting in a chat.
+    fn send_queued(&mut self, chat_id: &str) {
+        if self.turns.contains_key(chat_id) {
+            return;
+        }
+        let Some(options) = self.queued.get(chat_id).and_then(|q| q.last()).map(|q| q.options.clone()) else { return };
+        self.deliver_queue(chat_id);
+        self.start_turn(chat_id, options);
+    }
+
+    /// Moves the waiting messages into the conversation, as one: many chat templates refuse
+    /// two user messages in a row. True when there were any.
+    fn deliver_queue(&mut self, chat_id: &str) -> bool {
+        let Some(queue) = self.queued.remove(chat_id).filter(|q| !q.is_empty()) else { return false };
+        let (mut texts, mut images) = (Vec::new(), Vec::new());
+        for message in queue {
+            for a in message.attachments {
+                match self.store.save_image(chat_id, &a.bytes, &a.ext) {
+                    Ok(file) => images.push(file),
+                    Err(e) => self.toast(format!("{}: {e:#}", a.name)),
+                }
+            }
+            texts.push(message.text);
+        }
+        let running = self.turns.contains_key(chat_id);
+        if let Some(chat) = self.chat(chat_id) {
+            match chat.messages.last_mut().filter(|m| running && m.role == Role::User) {
+                // Sent before the turn's first request went out: part of the question still.
+                Some(question) => {
+                    question.content = format!("{}\n\n{}", question.content, texts.join("\n\n"));
+                    question.images.extend(images);
+                }
+                None => chat.messages.push(Message::user(texts.join("\n\n"), images)),
+            }
+        }
+        self.read_mentions(chat_id);
+        self.emit_queue(chat_id);
+        true
+    }
+
+    /// Reads what the chat's last message, a user's, names of its project.
+    fn read_mentions(&mut self, chat_id: &str) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+        let (Some(root), Some(last)) = (&chat.project, chat.messages.last_mut()) else { return };
+        let seen = self.seen.entry(chat_id.to_string()).or_default();
+        last.mentions = mention::read(root, &last.content, &mut seen.lock().unwrap());
+    }
+
+    fn queue_view(&self, chat_id: &str) -> Vec<QueuedView> {
+        let queue = self.queued.get(chat_id).map(Vec::as_slice).unwrap_or_default();
+        queue.iter().map(|q| QueuedView { id: q.id, text: q.text.clone(), images: q.attachments.len() }).collect()
+    }
+
+    fn emit_queue(&self, chat_id: &str) {
+        self.emit(Event::Queue { chat_id: chat_id.to_string(), queue: self.queue_view(chat_id) });
+    }
+
+    /// The turn is about to ask the model: what waited joins the conversation, a message is
+    /// made for the answer, and the task gets the request. Unless the context is too full for
+    /// that; then the task has notes written first, and asks again.
+    fn next_round(&mut self, chat_id: &str, need: Need, reply: oneshot::Sender<Next>) {
+        if !self.turns.contains_key(chat_id) {
+            return;
+        }
+        // Here every tool call has its result; any sooner, a user message would stand between
+        // the calls and their results, which servers refuse.
+        if need == Need::Round && self.deliver_queue(chat_id) {
+            self.emit_last_message(chat_id, false);
+        }
+        let Some(turn) = self.turns.get_mut(chat_id) else { return };
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+        // The message made for the answer that was refused; the next try makes its own.
+        let blank = |m: &Message| m.role == Role::Assistant && m.content.is_empty() && m.tool_calls.is_empty();
+        if need == Need::Room && chat.messages.last().is_some_and(blank) {
+            chat.messages.pop();
+        }
+        let system = turn.system.get_or_insert_with(|| project::system_prompt(chat, turn.expert.as_ref(), &turn.shell));
+        let window = self.context_lengths.get(&(chat.server.clone(), chat.model.clone())).copied();
+        let limit = window.map(|w| w * self.config.compact_at.min(100) / 100).filter(|l| *l > 0);
+        let used = compact::used(chat, system);
+        let over = limit.is_some_and(|l| used > l);
+        // A refusal says the window is smaller than what was sent, whatever was known of it.
+        let (window, limit) = match need {
+            Need::Room => (Some(window.map_or(used, |w| w.min(used))), Some(limit.map_or(used / 2, |l| l.min(used / 2)))),
+            _ => (window, limit),
+        };
+        turn.may_compact |= need == Need::Round && !over;
+        let wanted = match need {
+            Need::Round => turn.may_compact && over,
+            Need::Room => turn.may_compact && self.config.compact_at > 0,
+            Need::Compaction => true,
+        };
+        if wanted && let Some(plan) = compact::plan(chat, limit, window) {
+            // Not again until the context is under the limit: notes that freed too little would
+            // only be summarized themselves.
+            turn.may_compact = false;
+            turn.compacting = true;
+            self.emit(Event::Compacting { chat_id: chat_id.to_string(), on: true });
+            let _ = reply.send(Next::Compact { at: plan.at, body: plan.body });
+            return;
+        }
+        if need != Need::Round {
+            if need == Need::Compaction {
+                self.toast("There is nothing to summarize yet");
+            }
+            let _ = reply.send(Next::Full);
+            return;
+        }
+        turn.reasoning_started = None;
+        turn.reasoning_ended = None;
+        turn.drafts.clear();
+        turn.stage = None;
+        turn.live = None;
+        tell_untold(chat);
+        let body = request::body(chat, system, turn.expert.as_ref(), &self.store);
+        chat.messages.push(Message::assistant());
+        let chat = chat.clone();
+        self.save(&chat);
+        self.emit_last_message(chat_id, true);
+        let _ = reply.send(Next::Ask(body));
+    }
+
+    /// Puts the notes in place of the messages before `at`.
+    fn compacted(&mut self, chat_id: &str, at: usize, notes: Result<String, String>) {
+        let Some(turn) = self.turns.get_mut(chat_id) else { return };
+        turn.compacting = false;
+        match notes {
+            Ok(notes) => {
+                let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+                let compaction = compact::compaction(chat, at, &notes);
+                chat.compactions.push(compaction);
+                compact::recount(chat, turn.system.as_deref().unwrap_or_default());
+                let chat = chat.clone();
+                self.save(&chat);
+                self.forget_reads(chat_id);
+                self.emit(Event::Compactions {
+                    chat_id: chat_id.to_string(),
+                    compactions: chat.compactions,
+                    context_tokens: chat.context_tokens,
+                });
+            }
+            Err(e) => self.toast(format!("The conversation could not be summarized: {e}")),
+        }
+        self.emit(Event::Compacting { chat_id: chat_id.to_string(), on: false });
+    }
+
+    /// Makes a project of a directory, or finds the one it has, and offers a new chat in it.
+    fn new_project(&mut self, dir: PathBuf, folder: Option<String>) {
         if !dir.is_dir() {
             self.toast(format!("{} is not a folder", dir.display()));
             return;
         }
-        let now = now_ms();
-        let title = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
-        let chat = Chat {
-            id: format!("{now:x}"),
-            title,
-            created: now,
-            updated: now,
-            server: options.server,
-            model: options.model,
-            expert: options.expert,
-            effort: options.effort,
-            thinking: None,
-            mode: options.mode,
-            policies: options.policies,
-            tools: Vec::new(),
-            web: None,
-            project: Some(dir),
-            folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
-            messages: Vec::new(),
-            context_tokens: None,
+        let dir = match self.projects.iter_mut().find(|p| same_dir(&p.dir, &dir)) {
+            Some(project) => {
+                project.collapsed = false;
+                project.dir.clone()
+            }
+            None => {
+                let now = now_ms();
+                self.projects.push(Project {
+                    id: format!("{now:x}"),
+                    name: dir_name(&dir),
+                    dir: dir.clone(),
+                    created: now,
+                    folder: folder.filter(|f| self.folders.iter().any(|x| &x.id == f)),
+                    collapsed: false,
+                });
+                dir
+            }
         };
-        self.save(&chat);
-        self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
-        self.chats.insert(0, chat);
-        self.emit_chat_list();
+        self.save_projects();
+        self.draft_in(dir);
+    }
+
+    fn draft_in(&self, dir: PathBuf) {
+        // The newest chat's: who may edit and run what is decided per project, mostly.
+        let options = self.chats.iter().find(|c| c.project.as_ref() == Some(&dir)).map(options_of);
+        let instructions = project::instructions(&dir).map(|(name, _)| name);
+        self.emit(Event::Draft { dir, options, instructions });
+    }
+
+    /// Says that a chat's turn ended or waits for the user.
+    fn attention(&self, chat_id: &str, why: Why, text: &str) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
+        let project = self.projects.iter().find(|p| chat.project.as_ref() == Some(&p.dir));
+        let title = project.map_or(chat.title.clone(), |p| format!("{} · {}", p.name, chat.title));
+        self.emit(Event::Attention { chat_id: chat_id.to_string(), title, why, text: excerpt(text) });
     }
 
     fn start_turn(&mut self, chat_id: &str, options: ChatOptions) {
+        self.start(chat_id, options, false);
+    }
+
+    /// Starts a turn, or with `only_compact` just has the older messages summarized.
+    fn start(&mut self, chat_id: &str, options: ChatOptions, only_compact: bool) {
         let Some(server) = self.config.server(&options.server).cloned() else {
             self.toast("Add a server in Settings first");
             return;
@@ -854,8 +1453,7 @@ impl Controller {
             access.policies = options.policies.clone();
         }
         let shell = Shell::resolve(self.config.shell);
-        let store = self.store.clone();
-        let chat = self.chat(chat_id).unwrap();
+        let Some(chat) = self.chat(chat_id) else { return };
         chat.server = server.name.clone();
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
@@ -863,8 +1461,10 @@ impl Controller {
         chat.mode = options.mode;
         chat.policies = options.policies.clone();
         chat.updated = now_ms();
-        let body = request_body(chat, expert.as_ref(), &store);
-        chat.messages.push(Message::assistant());
+        // A finished list has nothing to say about the next question.
+        if !only_compact && chat.todos.iter().all(|t| t.status == Status::Done) {
+            chat.todos.clear();
+        }
         let chat = chat.clone();
         // Most recently used first.
         if let Some(pos) = self.chats.iter().position(|c| c.id == chat.id) {
@@ -874,106 +1474,69 @@ impl Controller {
         self.save(&chat);
 
         let client = Client::new(&server);
-        let tx = self.tx.clone();
-        let id = chat_id.to_string();
-        let model = options.model.clone();
-        let window = self.context_lengths.get(&(server.name.clone(), model.clone())).copied();
+        let window = self.context_lengths.get(&(server.name.clone(), chat.model.clone())).copied();
         // A tool set to Deny is not offered at all: a tool the model cannot see is one it does
         // not spend a round trying.
         let mut enabled: Vec<String> = tools::ALL.iter().map(|n| n.to_string()).collect();
         if chat.project.is_some() {
-            enabled.extend(files::ALL.iter().chain([&crate::command::NAME, &crate::command::BACKGROUND]).map(|n| n.to_string()));
+            let rest = [tasks::TODO, tasks::ASK, crate::command::NAME, crate::command::BACKGROUND];
+            enabled.extend(files::ALL.into_iter().chain(rest).map(str::to_string));
         }
         enabled.retain(|n| policy(&options.policies, n) != Policy::Deny);
-        let jobs = self.jobs.entry(chat_id.to_string()).or_default().clone();
-        let gate = Gate {
-            access,
-            tx: tx.clone(),
-            chat_id: id.clone(),
+        let seen = self.seen.entry(chat_id.to_string()).or_default().clone();
+        let runner = Runner {
+            tx: self.tx.clone(),
+            store: self.store.clone(),
+            chat_id: chat_id.to_string(),
             client: client.clone(),
-            model: model.clone(),
-            project: chat.project.clone(),
-        };
-        let web = (!enabled.is_empty()).then(|| {
-            // web_fetch extracts with the same model and effort the reply uses.
-            let mut base = json!({});
-            for key in ["model", "reasoning_effort", "chat_template_kwargs"] {
-                if let Some(v) = body.get(key) {
-                    base[key] = v.clone();
-                }
-            }
-            let setup = tools::Setup {
+            model: chat.model.clone(),
+            window,
+            gate: Gate {
+                access,
+                tx: self.tx.clone(),
+                chat_id: chat_id.to_string(),
+                client: client.clone(),
+                model: chat.model.clone(),
+                project: chat.project.clone(),
+                seen: seen.clone(),
+            },
+            web: self.web.clone(),
+            setup: tools::Setup {
                 enabled,
                 search: self.config.search.clone(),
-                client: client.clone(),
-                base,
+                client,
+                // web_fetch extracts with the same model and effort the reply uses.
+                base: request::model_fields(&chat),
                 project: chat.project.clone(),
-                shell,
-                jobs,
-            };
-            (self.web.clone(), setup)
-        });
-        let task = tokio::spawn(async move {
-            let mut body = body;
-            // Rounds are not capped: a last round offered no tools let models that still wanted to
-            // research write their tool calls as plain text, which ended the reply as its answer.
-            if let Some((_, setup)) = &web {
-                body["tools"] = tools::definitions(&setup.enabled, &setup.shell);
-            }
-            loop {
-                let result = stream_round(&client, body.clone(), &tx, &id, &model).await;
-                let (reply, stats) = match result {
-                    Ok(done) => done,
-                    Err(e) => {
-                        let _ = tx.send(Input::Done { chat_id: id, result: Err(format!("{e:#}")) });
-                        return;
-                    }
-                };
-                let Some((tools, setup)) = web.as_ref().filter(|_| !reply.tool_calls.is_empty()) else {
-                    let _ = tx.send(Input::Done { chat_id: id, result: Ok((reply, stats)) });
-                    return;
-                };
-                let calls = reply.tool_calls.clone();
-                body["messages"].as_array_mut().expect("messages").push(assistant_json(&reply.content, &calls));
-                // The model can't tell how full its context is, so each result says it; the
-                // server only counts up to its last reply, the results since are estimated.
-                let mut used = stats.prompt_tokens.zip(stats.completion_tokens).map(|(p, c)| p + c);
-                let _ = tx.send(Input::Round { chat_id: id.clone(), reply, stats });
-                for (index, call) in calls.iter().enumerate() {
-                    let out = match gate.clear(index, &call.name, &call.arguments).await {
-                        Ok(()) => {
-                            let (tx, id) = (tx.clone(), id.clone());
-                            let echo: crate::command::Echo = Arc::new(move |text| {
-                                let _ = tx.send(Input::ToolOutput { chat_id: id.clone(), index, text });
-                            });
-                            tools.call(setup, &call.name, &call.arguments, Some(echo)).await
-                        }
-                        Err(refused) => tools::Output::err(refused),
-                    };
-                    used = used.map(|n| n + estimate_tokens(&out.text));
-                    let note = used.zip(window).map(|(used, window)| context_note(used, window));
-                    body["messages"].as_array_mut().expect("messages").push(json!({
-                        "role": "tool", "tool_call_id": call.id, "content": with_note(&out.text, note.as_deref()),
-                    }));
-                    let _ = tx.send(Input::ToolResult { chat_id: id.clone(), index, text: out.text, error: out.error, note });
-                }
-                let _ = tx.send(Input::NextRound { chat_id: id.clone() });
-            }
-        });
+                shell: shell.clone(),
+                jobs: self.jobs.entry(chat_id.to_string()).or_default().clone(),
+                seen,
+            },
+            ask_git: chat.project.clone().filter(|_| chat.git.is_none()),
+            loop_limit: self.config.loop_limit,
+            only_compact,
+        };
+        let task = tokio::spawn(runner.run());
         self.turns.insert(
             chat_id.to_string(),
             Turn {
                 task,
                 started: Instant::now(),
+                expert,
+                shell,
+                system: None,
                 reasoning_started: None,
                 reasoning_ended: None,
                 drafts: Vec::new(),
                 stage: None,
                 live: None,
+                may_compact: true,
+                compacting: false,
+                only_compact,
             },
         );
         self.emit_chat_list();
-        self.emit(Event::Chat { chat: self.chat_view(&chat), turn: true });
+        self.emit(Event::Chat { chat: self.chat_view(&chat), turn: !only_compact });
     }
 
     fn on_chunk(&mut self, chat_id: String, chunk: Chunk) {
@@ -1016,6 +1579,7 @@ impl Controller {
             return;
         }
         self.dirty.remove(&chat_id);
+        let answered = result.is_ok();
         match result {
             Ok((reply, mut stats)) => {
                 // The answer's time covers the whole turn, tool rounds included, as Stop records it;
@@ -1043,6 +1607,23 @@ impl Controller {
         self.stop_asking(&chat_id);
         self.emit_last_message(&chat_id, false);
         self.emit_busy(&chat_id);
+        // Commands may have changed files too.
+        self.emit_changes(&chat_id);
+        // What was sent too late for a round of this turn. After a failure it waits for the
+        // user instead: the next request would most likely fail the same way.
+        if answered {
+            self.send_queued(&chat_id);
+        }
+        if self.turns.contains_key(&chat_id) {
+            return;
+        }
+        let last = self.chats.iter().find(|c| c.id == chat_id).and_then(|c| c.messages.last());
+        if let Some((why, text)) = last.map(|m| match &m.error {
+            Some(error) => (Why::Failed, error.clone()),
+            None => (Why::Done, m.content.clone()),
+        }) {
+            self.attention(&chat_id, why, &text);
+        }
     }
 
     /// Puts a completed model reply into the chat's last message and saves the chat.
@@ -1130,6 +1711,7 @@ impl Controller {
                 title: c.title.clone(),
                 updated: c.updated,
                 busy: self.turns.contains_key(&c.id),
+                waiting: self.asking.contains_key(&c.id) || self.questions.contains_key(&c.id),
                 project: c.project.clone(),
                 // One whose folder is gone shows unfiled rather than nowhere.
                 folder: c.folder.clone().filter(|f| self.folders.iter().any(|x| &x.id == f)),
@@ -1145,7 +1727,13 @@ impl Controller {
             .messages
             .iter()
             .enumerate()
-            .map(|(i, m)| message_view(&self.store, &chat.id, m, busy && i + 1 == count))
+            .map(|(i, m)| {
+                // Only an answer still being written: when a turn goes on, or the context is
+                // freed, the last message is a finished one until the next is made.
+                let ended = m.stats.is_some() || m.error.is_some() || m.stopped;
+                let unfinished = m.role == Role::Assistant && m.tool_calls.is_empty() && !ended;
+                message_view(&self.store, &chat.id, m, busy && i + 1 == count && unfinished)
+            })
             .collect();
         if let (Some(turn), Some(last)) = (turn, messages.last_mut()) {
             running_calls(last, turn);
@@ -1154,18 +1742,17 @@ impl Controller {
             id: chat.id.clone(),
             title: chat.title.clone(),
             project: chat.project.clone(),
-            options: ChatOptions {
-                server: chat.server.clone(),
-                model: chat.model.clone(),
-                expert: chat.expert.clone(),
-                effort: chat.effort.clone(),
-                mode: chat.mode,
-                policies: chat.policies.clone(),
-            },
+            options: options_of(chat),
             context_tokens: chat.context_tokens,
             busy,
             messages,
             approval: self.asking.get(&chat.id).map(|(a, _)| a.clone()),
+            queue: self.queue_view(&chat.id),
+            question: self.questions.get(&chat.id).map(|(q, _)| q.clone()),
+            todos: chat.todos.clone(),
+            compactions: chat.compactions.clone(),
+            compacting: turn.is_some_and(|t| t.compacting),
+            instructions: chat.project.as_deref().and_then(project::instructions).map(|(name, _)| name),
         }
     }
 
@@ -1191,11 +1778,11 @@ impl Controller {
                 { "role": "system", "content": "Write a title of at most six words for a conversation that starts with the user's message below. Reply with the title only: no quotes, no trailing period." },
                 { "role": "user", "content": excerpt },
             ],
-            "max_tokens": 48,
+            "max_tokens": TITLE_TOKENS,
             "temperature": 0.3,
             "stream": false,
         });
-        set_effort(&mut body, "none");
+        request::set_effort(&mut body, "none");
         if !options.model.is_empty() {
             body["model"] = json!(options.model);
         }
@@ -1240,91 +1827,20 @@ impl Controller {
     }
 }
 
-/// One model request of a turn, streamed to the actor, with its timing.
-async fn stream_round(
-    client: &Client,
-    body: Value,
-    tx: &UnboundedSender<Input>,
-    chat_id: &str,
-    model: &str,
-) -> anyhow::Result<(llm::Reply, Stats)> {
-    let started = Instant::now();
-    let mut first: Option<Instant> = None;
-    let reply = client
-        .stream_chat(body, |chunk| {
-            if first.is_none() && !matches!(chunk, Chunk::Retrying { .. }) {
-                first = Some(Instant::now());
-            }
-            let _ = tx.send(Input::Chunk { chat_id: chat_id.to_string(), chunk });
-        })
-        .await?;
-    let end = Instant::now();
-    let usage = reply.usage.clone().unwrap_or(Value::Null);
-    let completion = usage["completion_tokens"].as_u64();
-    let generating = first.map(|f| end - f).unwrap_or_default().as_secs_f64();
-    let stats = Stats {
-        prompt_tokens: usage["prompt_tokens"].as_u64(),
-        completion_tokens: completion,
-        ttft_ms: first.map(|f| (f - started).as_millis() as u64),
-        duration_ms: (end - started).as_millis() as u64,
-        tokens_per_sec: completion.filter(|_| generating > 0.05).map(|n| n as f64 / generating),
-        thinking_ms: None,
-        model: model.to_string(),
+/// Puts what the model has yet to be told with the last thing it will read: the question, or
+/// the last tool result when a turn goes on.
+fn tell_untold(chat: &mut Chat) {
+    let Some(last) = chat.messages.last_mut() else { return };
+    let note = match last.role {
+        Role::User => &mut last.note,
+        Role::Assistant => match last.tool_calls.last_mut() {
+            Some(call) => &mut call.note,
+            None => return,
+        },
     };
-    Ok((reply, stats))
-}
-
-/// An assistant message that called tools, as the API takes it back in the history.
-fn assistant_json(content: &str, calls: &[ToolCall]) -> Value {
-    let calls: Vec<Value> = calls
-        .iter()
-        .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
-        .collect();
-    json!({ "role": "assistant", "content": content, "tool_calls": calls })
-}
-
-/// A rough token count for text the server hasn't counted yet; about 4 characters per token
-/// in English, fewer in other scripts, so it errs low there.
-fn estimate_tokens(text: &str) -> u64 {
-    text.chars().count().div_ceil(4) as u64
-}
-
-fn context_note(used: u64, window: u64) -> String {
-    let pct = used * 100 / window.max(1);
-    format!("[Context: {} of {} tokens used ({pct}%)]", short_tokens(used), short_tokens(window))
-}
-
-fn with_note(text: &str, note: Option<&str>) -> String {
-    match note {
-        Some(note) => format!("{text}\n\n{note}"),
-        None => text.to_string(),
+    if let Some(untold) = chat.untold.take() {
+        *note = Some(note.take().map_or(untold.clone(), |before| format!("{before}\n\n{untold}")));
     }
-}
-
-/// 38200 → "38.2k", 65536 → "65.5k", 900 → "900".
-fn short_tokens(n: u64) -> String {
-    if n < 1000 {
-        return n.to_string();
-    }
-    let k = format!("{:.1}", n as f64 / 1000.0);
-    format!("{}k", k.strip_suffix(".0").unwrap_or(&k))
-}
-
-/// Today's date as YYYY-MM-DD (UTC), for the web prompt: without it a model searching for
-/// "latest" has no idea what now is.
-fn today() -> String {
-    let days = (now_ms() / 86_400_000) as i64;
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Folders show by name, case aside.
@@ -1332,9 +1848,25 @@ fn sort_folders(folders: &mut [Folder]) {
     folders.sort_by_cached_key(|f| f.name.to_lowercase());
 }
 
-fn fallback_title(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().take(6).collect();
-    if words.is_empty() { "New chat".into() } else { words.join(" ") }
+/// The start of a text as a notification shows it: on one line, without Markdown's marks.
+fn excerpt(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().filter(|w| !w.chars().all(|c| "#*-`>_|".contains(c))).collect();
+    let text = words.join(" ").replace(['*', '`'], "");
+    match text.char_indices().nth(EXCERPT) {
+        Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+        None => text,
+    }
+}
+
+fn options_of(chat: &Chat) -> ChatOptions {
+    ChatOptions {
+        server: chat.server.clone(),
+        model: chat.model.clone(),
+        expert: chat.expert.clone(),
+        effort: chat.effort.clone(),
+        mode: chat.mode,
+        policies: chat.policies.clone(),
+    }
 }
 
 fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> MessageView {
@@ -1348,6 +1880,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
         thinking: streaming && answer.trim().is_empty() && !reasoning.is_empty(),
         streaming,
         images: m.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),
+        mentions: m.mentions.iter().map(|n| (n.path.clone(), n.about.clone())).collect(),
         stats: m.stats.clone(),
         error: m.error.clone(),
         stopped: m.stopped,
@@ -1362,6 +1895,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 stage: None,
                 verdict: c.verdict.clone(),
                 live: None,
+                change: c.change.clone(),
             })
             .collect(),
         drafting: Vec::new(),
@@ -1383,137 +1917,7 @@ fn running_calls(msg: &mut MessageView, turn: &Turn) {
     }
 }
 
-/// The request for the next reply: the expert's system prompt and sampling, then the
-/// history. Failed replies are left out; a reply's reasoning is not sent back.
-fn request_body(chat: &Chat, expert: Option<&crate::store::Expert>, store: &Store) -> Value {
-    let mut messages = Vec::new();
-    let mut system = expert.map(|e| e.system_prompt.trim().to_string()).unwrap_or_default();
-    let on = |name: &str| policy(&chat.policies, name) != Policy::Deny;
-    let abilities: Vec<&str> = [
-        (on("web_search"), "search the web with web_search"),
-        (on("web_get"), "read a page with web_get"),
-        (on("web_fetch"), "have web_fetch extract a specific fact from a page"),
-    ]
-    .into_iter()
-    .filter_map(|(on, text)| on.then_some(text))
-    .collect();
-    if !abilities.is_empty() {
-        let note = format!(
-            "Today is {}. You can {}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
-            today(),
-            join_abilities(&abilities)
-        );
-        system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
-    }
-    if let Some(dir) = &chat.project {
-        let abilities: Vec<&str> = [
-            (on("list_dir"), "see what is in a folder with list_dir"),
-            (on("glob"), "find files by name with glob"),
-            (on("grep"), "search their contents with grep"),
-            (on("read_file"), "read a file with read_file"),
-            (on("edit_file"), "change part of a file with edit_file"),
-            (on("write_file"), "create or replace a file with write_file"),
-            (on(crate::command::NAME), "run shell commands in it with run_command"),
-            (on(crate::command::BACKGROUND), "keep a dev server or watcher running with run_background"),
-        ]
-        .into_iter()
-        .filter_map(|(on, text)| on.then_some(text))
-        .collect();
-        let mut note = format!("You are working in the project folder {}.", dir.display());
-        if !abilities.is_empty() {
-            note.push_str(&format!(
-                " You can {}; paths are relative to the project folder, and nothing outside it can be reached.",
-                join_abilities(&abilities)
-            ));
-        }
-        if on("read_file") {
-            note.push_str(" Look before you answer about the project's files, and read a file before you change it.");
-        }
-        // Told up front, or the model learns of a prompt only from a refusal it then argues with.
-        let asks: Vec<&str> = ["write_file", "edit_file", crate::command::NAME, crate::command::BACKGROUND]
-            .into_iter()
-            .filter(|n| policy(&chat.policies, n) == Policy::Ask)
-            .collect();
-        if !asks.is_empty() {
-            note.push_str(&format!(
-                " Calls to {} have to be approved before they run; one that is refused comes back saying why, and is \
-                 not to be retried as is.",
-                join_abilities(&asks)
-            ));
-        }
-        system = if system.is_empty() { note } else { format!("{system}\n\n{note}") };
-    }
-    if !system.is_empty() {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    for m in &chat.messages {
-        match m.role {
-            Role::User if m.images.is_empty() => messages.push(json!({ "role": "user", "content": m.content })),
-            Role::User => {
-                let mut parts = vec![json!({ "type": "text", "text": m.content })];
-                for name in &m.images {
-                    match store.image_data_url(&chat.id, name) {
-                        Ok(url) => parts.push(json!({ "type": "image_url", "image_url": { "url": url } })),
-                        // A missing file is left out rather than failing the whole request.
-                        Err(e) => eprintln!("chat {}: {e:#}", chat.id),
-                    }
-                }
-                messages.push(json!({ "role": "user", "content": parts }));
-            }
-            Role::Assistant if !m.tool_calls.is_empty() => {
-                messages.push(assistant_json(&m.content, &m.tool_calls));
-                // Every call needs an answer, even one a stop cut short.
-                for call in &m.tool_calls {
-                    let result = call.result.as_deref().unwrap_or("The call was interrupted before it finished.");
-                    let result = with_note(result, call.note.as_deref());
-                    messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
-                }
-            }
-            Role::Assistant if m.content.trim().is_empty() => {}
-            Role::Assistant => messages.push(json!({ "role": "assistant", "content": m.content })),
-        }
-    }
-    let mut body = json!({ "messages": messages });
-    if !chat.model.is_empty() {
-        body["model"] = json!(chat.model);
-    }
-    if let Some(e) = expert {
-        if let Some(t) = e.temperature {
-            body["temperature"] = json!(t);
-        }
-        if let Some(p) = e.top_p {
-            body["top_p"] = json!(p);
-        }
-        if let Some(n) = e.max_tokens {
-            body["max_tokens"] = json!(n);
-        }
-    }
-    if let Some(effort) = chat.effort.as_deref().filter(|e| !e.is_empty()) {
-        set_effort(&mut body, effort);
-    }
-    body
-}
 
-/// "a", "a and b", "a, b and c".
-fn join_abilities(items: &[&str]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// The effort goes out twice, because servers read different fields for it. LM Studio's
-/// OpenAI endpoint takes `reasoning_effort` in OpenAI's levels ("none" is off; "on"/"off" are
-/// refused with a 400), but checks the level against the model's metadata and may swap it
-/// before the template sees it. llama.cpp hands `reasoning_effort` to a template that may
-/// ignore it, and its templates obey `chat_template_kwargs` instead: `enable_thinking` for
-/// off, `reasoning_effort` for a level.
-fn set_effort(body: &mut Value, effort: &str) {
-    body["reasoning_effort"] = json!(effort);
-    body["chat_template_kwargs"] = if effort == "none" {
-        json!({ "enable_thinking": false })
-    } else {
-        json!({ "reasoning_effort": effort })
-    };
-}
+#[cfg(test)]
+#[path = "controller_tests.rs"]
+mod tests;

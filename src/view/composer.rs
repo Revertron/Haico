@@ -1,9 +1,10 @@
 //! The composer under the transcript, with its option chips, and the status bar under it.
 
-use super::{HaicoView, Mdi, Palette, format_tokens, icon, icon_btn, settings, transcript::{COLUMN, SIDE}};
+use super::{HaicoView, Mdi, OpenChat, Palette, format_tokens, icon, icon_btn, mentions, settings, transcript::{COLUMN, SIDE}};
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
-use crate::store::{Mode, Policy, ServerKind, policy};
+use crate::store::{Mode, Policy, ServerKind, Status, policy};
+use crate::tasks::{self, Question};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
@@ -62,9 +63,19 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             .max_w(px(COLUMN + 2. * OVERHANG))
             .flex()
             .flex_col()
+            .when(view.chat.as_ref().is_some_and(|c| c.compacting), |d| d.child(compacting_strip(&p)))
+            .when_some(view.chat.as_ref().filter(|c| shows_todos(c)), |d, chat| {
+                d.child(todo_panel(chat, view.todos_open, &p, cx))
+            })
+            .when_some(view.chat.as_ref().filter(|c| !c.queue.is_empty()), |d, chat| d.child(queue_panel(chat, &p, cx)))
+            .when_some(view.chat.as_ref().and_then(|c| c.question.clone()), |d, question| {
+                d.child(question_panel(view, question, &p, cx))
+            })
             .when_some(view.approval().cloned(), |d, approval| d.child(approval_panel(view, approval, &p, cx)))
             .child(
                 div()
+                    .relative()
+                    .children(mentions::list(view, &p, cx))
                     .border_1()
                     .border_color(if view.composer_focused { p.faint } else { p.border_strong })
                     .rounded(px(9.))
@@ -78,7 +89,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                     }])
                     .when(!view.attachments.is_empty(), |d| d.child(attachments(view, &p, cx)))
                     .child(
-                        div()
+                        mentions::with_keys(div(), cx)
                             // Only a little: the textarea brings its own padding (10 by 8).
                             .px(px(2.))
                             .pt(px(2.))
@@ -138,27 +149,27 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
     let p = *p;
     let busy = view.busy();
     let empty = view.composer.read(cx).value().trim().is_empty() && view.attachments.is_empty();
-    let send = div()
-        .id("send")
-        .size(px(30.))
-        .ml(px(4.))
-        .rounded(px(5.5))
-        .flex()
-        .items_center()
-        .justify_center()
+    let round = |id: &'static str, tip: &'static str| {
+        div().id(id).size(px(30.)).ml(px(4.)).rounded(px(5.5)).flex().flex_none().items_center().justify_center().tooltip(
+            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx),
+        )
+    };
+    let stop = round("stop", "Stop (Esc)")
+        .bg(p.text)
+        .text_color(p.bg)
+        .cursor_pointer()
+        .child(icon(Mdi::Stop, 15.))
+        .on_click(cx.listener(|this, _, _, _| this.stop()));
+    let send = round("send", if busy { "Send to the running turn (Enter)" } else { "Send (Enter)" })
         .map(|d| {
-            if busy {
-                d.bg(p.text).text_color(p.bg).cursor_pointer().child(icon(Mdi::Stop, 15.))
-            } else if empty {
-                d.bg(p.hover).text_color(p.faint).child(icon(Mdi::ArrowUp, 19.))
+            if empty {
+                d.bg(p.hover).text_color(p.faint)
             } else {
                 let hover = p.accent_hover;
-                d.bg(p.accent).text_color(rgb(0xffffff)).cursor_pointer().hover(move |s| s.bg(hover)).child(icon(Mdi::ArrowUp, 19.))
+                d.bg(p.accent).text_color(rgb(0xffffff)).cursor_pointer().hover(move |s| s.bg(hover))
             }
         })
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(if busy { "Stop" } else { "Send (Enter)" }).build(window, cx)
-        })
+        .child(icon(Mdi::ArrowUp, 19.))
         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
 
     div()
@@ -175,8 +186,203 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         .child(access_menu(view, &p, cx))
         .child(div().flex_1())
         .when(effort_shown(view), |d| d.child(effort_menu(view, &p, cx)))
-        .child(model_menu(view, cx))
-        .child(send)
+        // The one that gives way: beside the changes panel a long model name pushed Send out of
+        // the composer.
+        .child(div().min_w_0().overflow_hidden().child(model_menu(view, cx)))
+        .when(busy, |d| d.child(stop))
+        // Nothing to send while a turn runs: Stop alone, where it has always been.
+        .when(!busy || !empty, |d| d.child(send))
+}
+
+/// A panel above the composer.
+fn strip(p: &Palette) -> Div {
+    div().mb(px(8.)).border_1().border_color(p.border).rounded(px(9.)).bg(p.soft).px(px(12.)).py(px(8.)).flex().flex_col()
+}
+
+fn compacting_strip(p: &Palette) -> impl IntoElement {
+    let text = div().text_size(px(13.)).text_color(p.text_2).child("Summarizing older messages to free the context…");
+    strip(p).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(icon(Mdi::Collapse, 16.).text_color(p.muted))
+            .child(super::pulse(text, "compacting", 0.)),
+    )
+}
+
+/// A list with everything done goes away once the turn is over.
+fn shows_todos(chat: &OpenChat) -> bool {
+    !chat.todos.is_empty() && (chat.busy || chat.todos.iter().any(|t| t.status != Status::Done))
+}
+
+/// The model's task list: all of it, or folded to the task it is on.
+fn todo_panel(chat: &OpenChat, open: bool, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let done = chat.todos.iter().filter(|t| t.status == Status::Done).count();
+    let current = chat
+        .todos
+        .iter()
+        .find(|t| t.status == Status::Doing)
+        .or(chat.todos.iter().find(|t| t.status == Status::Open))
+        .map(|t| t.task.clone())
+        .unwrap_or_default();
+    let chat_id = chat.id.clone();
+    let head = div()
+        .id("todos-head")
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .child(icon(Mdi::ListChecks, 16.).text_color(p.muted))
+        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(format!("{done} of {} done", chat.todos.len())))
+        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).when(!open, |d| d.child(current)))
+        .child(icon(if open { Mdi::ChevronDown } else { Mdi::ChevronRight }, 15.).text_color(p.muted))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.todos_open = !this.todos_open;
+            cx.notify();
+        }))
+        // What a turn left unfinished can be put away; while it runs the list is the model's.
+        .when(!chat.busy, |d| {
+            d.child(icon_btn("todos-clear", Mdi::Close, 14., "Put away", &p).size(px(22.)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.send(UiCmd::ClearTodos { chat_id: chat_id.clone() });
+                },
+            )))
+        });
+    let rows = chat.todos.iter().map(|t| {
+        let (mark, color) = match t.status {
+            Status::Done => (Icon::new(IconName::Check).size(px(13.)).text_color(p.plus).into_any_element(), p.muted),
+            Status::Doing => (icon(Mdi::ChevronRight, 14.).text_color(p.accent_text).into_any_element(), p.text),
+            Status::Open => (div().size(px(5.)).rounded_full().bg(p.faint).into_any_element(), p.text_2),
+        };
+        div()
+            .flex()
+            .gap(px(8.))
+            .text_size(px(13.))
+            .text_color(color)
+            .when(t.status == Status::Doing, |d| d.font_weight(FontWeight::MEDIUM))
+            .child(div().w(px(16.)).h(px(20.)).flex_none().flex().items_center().justify_center().child(mark))
+            .child(div().min_w_0().child(t.task.clone()))
+    });
+    strip(&p).child(head).when(open, |d| {
+        d.child(div().id("todos").mt(px(6.)).max_h(px(180.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
+    })
+}
+
+/// The model's question, and the answers it offers.
+fn question_panel(view: &HaicoView, question: Question, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    strip(&p)
+        .border_color(p.accent)
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(icon(Mdi::Help, 18.).flex_none().mt(px(2.)).text_color(p.accent_text))
+                .child(
+                    div()
+                        .id("question")
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(SelectableText::new("question-text", question.text)),
+                ),
+        )
+        .child(div().id("answers").max_h(px(240.)).overflow_y_scroll().flex().flex_col().gap(px(4.)).children(
+            question.options.into_iter().enumerate().map(|(i, option)| {
+                let answer = option.clone();
+                div()
+                    .id(("answer", i))
+                    .flex()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .child(div().flex_none().text_color(p.muted).child(format!("{}.", i + 1)))
+                    .child(div().min_w_0().child(option))
+                    .on_click(cx.listener(move |this, _, window, cx| this.reply(Some(answer.clone()), window, cx)))
+            }),
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().child(Input::new(&view.own_answer).small()))
+                .child(Button::new("own-answer").small().primary().label("Answer").on_click(cx.listener(|this, _, window, cx| {
+                    let answer = this.own_answer.read(cx).value().to_string();
+                    if !answer.trim().is_empty() {
+                        this.reply(Some(answer), window, cx);
+                    }
+                })))
+                .child(
+                    Button::new("pass")
+                        .small()
+                        .label("You decide")
+                        .tooltip("The model picks, and says what it picked")
+                        .on_click(cx.listener(|this, _, window, cx| this.reply(None, window, cx))),
+                ),
+        )
+}
+
+/// The messages waiting for the running turn's next round. They stay when a turn is stopped or
+/// fails, to be sent or taken back.
+fn queue_panel(chat: &OpenChat, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let p = *p;
+    let heading = if chat.busy { "Sent after the current step" } else { "Not sent yet" };
+    let mut list = strip(&p)
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .child(icon(Mdi::Clock, 14.))
+                .child(div().flex_1().child(heading))
+                .when(!chat.busy, |d| {
+                    let chat_id = chat.id.clone();
+                    d.child(Button::new("send-queued").xsmall().primary().label("Send").on_click(cx.listener(
+                        move |this, _, _, _| this.send(UiCmd::SendQueued { chat_id: chat_id.clone() }),
+                    )))
+                }),
+        );
+    for item in &chat.queue {
+        let (chat_id, id) = (chat.id.clone(), item.id);
+        let images = match item.images {
+            0 => None,
+            1 => Some("1 image".to_string()),
+            n => Some(format!("{n} images")),
+        };
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                // On one line: a pasted page would push the composer off the window.
+                .child(div().flex_1().min_w_0().truncate().child(item.text.split_whitespace().collect::<Vec<_>>().join(" ")))
+                .when_some(images, |d, text| d.child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(text)))
+                .child(
+                    icon_btn(SharedString::from(format!("unqueue-{id}")), Mdi::Close, 14., "Take back", &p)
+                        .size(px(22.))
+                        .on_click(cx.listener(move |this, _, _, _| this.send(UiCmd::Unqueue { chat_id: chat_id.clone(), id }))),
+                ),
+        );
+    }
+    list
 }
 
 /// A chip of the composer bar: an icon, a label and a caret.
@@ -289,7 +495,7 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         let Some(view) = app.upgrade() else { return div() };
         let this = view.read(cx);
         let (mode, policies) = (this.opts.mode, this.opts.policies.clone());
-        let project = this.chat.as_ref().is_some_and(|c| c.project.is_some());
+        let project = this.project_dir().is_some();
         let weak = view.downgrade();
         let mut list = div().w(px(420.)).flex().flex_col().child(menu_label("Approvals", &p));
         let pick_mode = |value: Mode| {
@@ -335,7 +541,19 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         // A project's list is long enough to reach the window's bottom; the search settings
         // stay one click away in Settings.
         if project {
-            return rows(list.child(menu_sep(&p)).child(menu_label("Project", &p)), &PROJECT_TOOLS);
+            let list = rows(list.child(menu_sep(&p)).child(menu_label("Project", &p)), &PROJECT_TOOLS);
+            let ask = |value: Policy| {
+                let weak = weak.clone();
+                move |cx: &mut App| {
+                    _ = weak.update(cx, |this, cx| this.set_policy(tasks::ASK, value, cx));
+                }
+            };
+            // Asking whether the model may ask would make no sense.
+            let on_off = [(Policy::Allow, "Allow"), (Policy::Deny, "Deny")];
+            return list.child(
+                tool_row(Mdi::Help, "Ask you questions", "A question waits for your answer, in Auto too", &p)
+                    .child(segmented(tasks::ASK, &on_off, policy(&policies, tasks::ASK), px(24.), &p, ask)),
+            );
         }
         let app = view.downgrade();
         list.child(menu_sep(&p)).child(menu_row("web-settings".into(), Some(Mdi::Cog), "Search settings…", "", &p).on_click(
@@ -471,7 +689,7 @@ fn approval_panel(view: &HaicoView, approval: Approval, p: &Palette, cx: &mut Co
 }
 
 /// A unified diff, one colored line each.
-fn diff_lines(diff: &str, p: &Palette) -> impl IntoElement {
+pub fn diff_lines(diff: &str, p: &Palette) -> impl IntoElement + use<> {
     let total = diff.lines().count();
     let mut list = div().flex().flex_col();
     for line in diff.lines().take(DIFF_LINES_SHOWN) {
@@ -631,32 +849,45 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             ))
         });
 
-    let meter = info.and_then(|m| m.context_length).zip(view.chat.as_ref().and_then(|c| c.context_tokens)).map(
-        |(window, used)| {
-            let pct = (used * 100 / window.max(1)).min(100);
-            let fill = if pct >= 90 {
-                p.danger
-            } else if pct >= 70 {
-                p.warn
-            } else {
-                p.plus
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .w(px(72.))
-                        .h(px(5.))
-                        .rounded_full()
-                        .bg(p.hover)
-                        .overflow_hidden()
-                        .child(div().h_full().w(relative(pct.max(2) as f32 / 100.)).bg(fill)),
-                )
-                .child(format!("{pct}% · {} / {}", format_tokens(used), format_tokens(window)))
-        },
-    );
+    let window = info.and_then(|m| m.context_length);
+    let meter = view.chat.as_ref().and_then(|c| c.context_tokens).map(|used| {
+        let busy = view.busy();
+        let base = div()
+            .id("meter")
+            .px(px(6.))
+            .rounded(px(4.))
+            .when(!busy, |d| {
+                d.cursor_pointer().hover(move |s| s.bg(p.hover)).on_click(cx.listener(|this, _, _, _| this.compact()))
+            })
+            .tooltip(|window, cx| {
+                let text = "How full the model's context is. Click to replace older messages with notes in what it is sent.";
+                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+            });
+        let Some(window) = window else {
+            return base.child(format!("{} tokens", format_tokens(used)));
+        };
+        let pct = (used * 100 / window.max(1)).min(100);
+        let fill = if pct >= 90 {
+            p.danger
+        } else if pct >= 70 {
+            p.warn
+        } else {
+            p.plus
+        };
+        base.flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w(px(72.))
+                    .h(px(5.))
+                    .rounded_full()
+                    .bg(p.hover)
+                    .overflow_hidden()
+                    .child(div().h_full().w(relative(pct.max(2) as f32 / 100.)).bg(fill)),
+            )
+            .child(format!("{pct}% · {} / {}", format_tokens(used), format_tokens(window)))
+    });
 
     div()
         .flex()
@@ -667,9 +898,8 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         .text_size(px(12.5))
         .text_color(p.muted)
         .child(server)
-        .child(div().whitespace_nowrap().child(bits.join(" · ")))
-        .child(div().flex_1())
-        .children(meter)
+        .child(div().flex_1().min_w_0().truncate().child(bits.join(" · ")))
+        .children(meter.map(|m| m.flex_none().whitespace_nowrap()))
 }
 
 fn menu_row(

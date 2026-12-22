@@ -1,0 +1,176 @@
+//! A chat as the request that asks for its next reply. Built from the saved messages before
+//! every round, so a reply is sent back the same way in the round after it and a week later,
+//! and the server's prompt cache matches.
+
+use crate::mention;
+use crate::store::{Chat, Expert, Message, Role, Store, ToolCall};
+use serde_json::{Value, json};
+
+/// The request for the next reply: the system prompt and the expert's sampling, then the
+/// history. Failed replies are left out; a reply's reasoning is not sent back.
+pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -> Value {
+    let mut messages = Vec::new();
+    if !system.is_empty() {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    // Notes stand for the older messages of a long conversation (`compact.rs`). They come as
+    // the user's words, and with the question when one follows: many chat templates refuse
+    // two user messages in a row.
+    let (from, mut notes) = match chat.compactions.last() {
+        Some(c) => (c.at.min(chat.messages.len()), Some(c.text.as_str())),
+        None => (0, None),
+    };
+    let rest = &chat.messages[from..];
+    if rest.first().is_none_or(|m| m.role == Role::Assistant)
+        && let Some(notes) = notes.take()
+    {
+        messages.push(json!({ "role": "user", "content": notes }));
+    }
+    for m in rest {
+        match m.role {
+            Role::User => messages.push(json!({ "role": "user", "content": question(chat, m, notes.take(), store) })),
+            Role::Assistant if !m.tool_calls.is_empty() => {
+                messages.push(assistant(&m.content, &m.tool_calls));
+                // Every call needs an answer, even one a stop cut short.
+                for call in &m.tool_calls {
+                    let mut result =
+                        call.result.clone().unwrap_or_else(|| "The call was interrupted before it finished.".into());
+                    if let Some(note) = &call.note {
+                        result.push_str(&format!("\n\n{note}"));
+                    }
+                    messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
+                }
+            }
+            Role::Assistant if m.content.trim().is_empty() => {}
+            Role::Assistant => messages.push(json!({ "role": "assistant", "content": m.content })),
+        }
+    }
+    let mut body = model_fields(chat);
+    body["messages"] = json!(messages);
+    if let Some(e) = expert {
+        if let Some(t) = e.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = e.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(n) = e.max_tokens {
+            body["max_tokens"] = json!(n);
+        }
+    }
+    body
+}
+
+/// The fields that say which model answers and how hard it thinks.
+pub fn model_fields(chat: &Chat) -> Value {
+    let mut body = json!({});
+    if !chat.model.is_empty() {
+        body["model"] = json!(chat.model);
+    }
+    if let Some(effort) = chat.effort.as_deref().filter(|e| !e.is_empty()) {
+        set_effort(&mut body, effort);
+    }
+    body
+}
+
+/// A user message's content: its text, or its text and images; after the notes on what came
+/// before, if there are any.
+fn question(chat: &Chat, m: &Message, notes: Option<&str>, store: &Store) -> Value {
+    let named = mention::for_model(&m.mentions);
+    let text: Vec<&str> =
+        [notes, Some(m.content.as_str()), named.as_deref(), m.note.as_deref()].into_iter().flatten().collect();
+    let text = text.join("\n\n");
+    if m.images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = vec![json!({ "type": "text", "text": text })];
+    for name in &m.images {
+        match store.image_data_url(&chat.id, name) {
+            Ok(url) => parts.push(json!({ "type": "image_url", "image_url": { "url": url } })),
+            // A missing file is left out rather than failing the whole request.
+            Err(e) => eprintln!("chat {}: {e:#}", chat.id),
+        }
+    }
+    json!(parts)
+}
+
+/// An assistant message that called tools, as the API takes it back in the history.
+fn assistant(content: &str, calls: &[ToolCall]) -> Value {
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
+        .collect();
+    json!({ "role": "assistant", "content": content, "tool_calls": calls })
+}
+
+/// The effort goes out twice, because servers read different fields for it. LM Studio's
+/// OpenAI endpoint takes `reasoning_effort` in OpenAI's levels ("none" is off; "on"/"off" are
+/// refused with a 400), but checks the level against the model's metadata and may swap it
+/// before the template sees it. llama.cpp hands `reasoning_effort` to a template that may
+/// ignore it, and its templates obey `chat_template_kwargs` instead: `enable_thinking` for
+/// off, `reasoning_effort` for a level.
+pub fn set_effort(body: &mut Value, effort: &str) {
+    body["reasoning_effort"] = json!(effort);
+    body["chat_template_kwargs"] = if effort == "none" {
+        json!({ "enable_thinking": false })
+    } else {
+        json!({ "reasoning_effort": effort })
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(result: Option<&str>, note: Option<&str>) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: "grep".into(),
+            arguments: "{}".into(),
+            result: result.map(str::to_string),
+            note: note.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_call_is_answered_and_empty_replies_are_left_out() {
+        let step = |c: ToolCall| Message { tool_calls: vec![c], ..Message::assistant() };
+        let chat = Chat {
+            messages: vec![
+                Message::user("find it".into(), Vec::new()),
+                step(call(Some("a.rs"), Some("[Context: 5%]"))),
+                step(call(None, None)),
+                Message::assistant(),
+            ],
+            ..Default::default()
+        };
+        let body = body(&chat, "be brief", None, &Store::at(std::env::temp_dir()));
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant", "tool"]);
+        assert_eq!(messages[3]["content"], "a.rs\n\n[Context: 5%]");
+        assert!(messages[5]["content"].as_str().unwrap().contains("interrupted"));
+        assert!(body.get("model").is_none() && body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn notes_stand_for_the_messages_before_them() {
+        let user = |text: &str| Message::user(text.into(), Vec::new());
+        let step = Message { tool_calls: vec![call(Some("x"), None)], ..Message::assistant() };
+        let mut chat = Chat { messages: vec![user("old"), step.clone(), user("new"), step], ..Default::default() };
+        let shown = |chat: &Chat| -> Vec<String> {
+            let body = body(chat, "", None, &Store::at(std::env::temp_dir()));
+            let messages = body["messages"].as_array().unwrap();
+            messages.iter().map(|m| format!("{}: {}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect()
+        };
+        let mut notes = |at: usize| {
+            chat.compactions = vec![crate::store::Compaction { at, text: "NOTES".into() }];
+            shown(&chat)
+        };
+        // With the question that follows; before a step; and alone when nothing stayed.
+        assert_eq!(notes(2), ["user: NOTES\n\nnew", "assistant: ", "tool: x"]);
+        assert_eq!(notes(3), ["user: NOTES", "assistant: ", "tool: x"]);
+        assert_eq!(notes(4), ["user: NOTES"]);
+    }
+}

@@ -1,6 +1,6 @@
-//! Config (`config.toml`), chats (`chats/<id>.json`) and the sidebar's folders
-//! (`folders.json`) in the app's data directory. A chat's images are files in `chats/<id>/`,
-//! and its messages name them.
+//! Config (`config.toml`), chats (`chats/<id>.json`), projects (`projects.json`) and the
+//! sidebar's folders (`folders.json`) in the app's data directory. A chat's images are files in
+//! `chats/<id>/`, and its messages name them.
 
 use crate::shell::ShellChoice;
 use anyhow::{Context, Result};
@@ -39,6 +39,8 @@ pub fn default_policy(tool: &str) -> Policy {
         "web_search" | "web_get" | "web_fetch" => Policy::Deny,
         // Reading or stopping a job the model itself started is cleanup; starting one asks.
         "list_dir" | "glob" | "grep" | "read_file" | "background_output" | "background_stop" => Policy::Allow,
+        // Neither does anything but show the user something.
+        "todo_write" | "ask_user" => Policy::Allow,
         _ => Policy::Ask,
     }
 }
@@ -126,6 +128,9 @@ impl Default for Search {
     }
 }
 
+pub const DEFAULT_LOOP_LIMIT: u64 = 5;
+pub const DEFAULT_COMPACT_AT: u64 = 80;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -136,6 +141,14 @@ pub struct Config {
     pub search: Search,
     /// The shell a project's run_command hands its command lines to.
     pub shell: ShellChoice,
+    /// How many times in a row a model may make the same call before its turn is ended; 0 lets
+    /// it go on.
+    pub loop_limit: u64,
+    /// How full the context may get, in percent, before older messages are replaced by notes;
+    /// 0 leaves that to the user.
+    pub compact_at: u64,
+    /// Tell the user of a turn that ended or needs them while they look elsewhere.
+    pub notify: bool,
     pub last: Last,
     pub servers: Vec<Server>,
     pub experts: Vec<Expert>,
@@ -148,6 +161,9 @@ impl Default for Config {
             max_image_mb: 20,
             search: Search::default(),
             shell: ShellChoice::default(),
+            loop_limit: DEFAULT_LOOP_LIMIT,
+            compact_at: DEFAULT_COMPACT_AT,
+            notify: true,
             last: Last::default(),
             servers: vec![Server {
                 name: "LM Studio".into(),
@@ -231,9 +247,28 @@ pub struct Message {
     /// reply then continues in the next assistant message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
+    /// On a user message, what Haico tells the model with it (files the user has put back).
+    /// Kept apart from the text, which is the user's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The project's files and folders a user message names with an @, as they were when it was
+    /// sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A file or folder named in a message (`mention.rs`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mention {
+    /// Relative to the project folder.
+    pub path: String,
+    /// How much of it the model got, or why nothing; for the user.
+    pub about: String,
+    /// What the model is sent: the contents as read_file or list_dir gives them.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -251,6 +286,30 @@ pub struct ToolCall {
     /// How a call that had to be cleared was answered, and by whom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// The file the call wrote (`changes.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
+}
+
+/// One write to a project's file, and what it takes to undo it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Change {
+    /// Relative to the project folder.
+    pub path: String,
+    /// The checkpoint holding what the file was before; None when there was no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The hash of what was written, to tell whether somebody changed the file since.
+    pub after: u64,
+    /// The unified diff.
+    pub diff: String,
+    pub added: usize,
+    pub removed: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
+    /// The user has marked it as reviewed, so the changes panel leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -282,6 +341,8 @@ impl Message {
             error: None,
             stopped: false,
             tool_calls: Vec::new(),
+            note: None,
+            mentions: Vec::new(),
         }
     }
     pub fn assistant() -> Self {
@@ -289,7 +350,7 @@ impl Message {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Chat {
     pub id: String,
     pub title: String,
@@ -318,16 +379,121 @@ pub struct Chat {
     /// The single web switch saved before `tools`; read once and turned into tools by `load_chats`.
     #[serde(default, skip_serializing)]
     pub web: Option<bool>,
-    /// The folder of a project, where its file tools work; None for a plain chat.
+    /// The folder the chat's file tools work in, spelled as its project has it (`Project::dir`);
+    /// None for a plain chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
-    /// The id of the sidebar folder the chat is filed in (`Folder`); None when unfiled.
+    /// The id of the sidebar folder the chat is filed in (`Folder`); None when unfiled, and in a
+    /// project, which is filed as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The project's git state as the first turn found it. Kept rather than asked every turn:
+    /// it opens the system prompt, and a prompt that changes makes the server read the whole
+    /// conversation again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+    /// What the model still has to be told: it goes with the next request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
     pub messages: Vec<Message>,
+    /// The notes that stand for older messages in what the model is sent, oldest first; the
+    /// last one counts, since each builds on the one before (`compact.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compactions: Vec<Compaction>,
+    /// The model's task list, as it last set it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<Todo>,
     /// Tokens the last exchange occupied, for the context meter.
     #[serde(default)]
     pub context_tokens: Option<u64>,
+}
+
+/// Notes the model is sent in place of the messages before one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Compaction {
+    /// The first message still sent as it is; the number of messages when none was.
+    pub at: usize,
+    pub text: String,
+}
+
+impl Chat {
+    /// Removes messages, and keeps the notes in step with them.
+    pub fn remove_messages(&mut self, range: std::ops::Range<usize>) {
+        for c in &mut self.compactions {
+            if c.at >= range.end {
+                c.at -= range.len();
+            } else if c.at > range.start {
+                c.at = range.start;
+            }
+        }
+        self.messages.drain(range);
+    }
+
+    /// Goes back to before message `len`. Notes on what is gone go too, which has the model
+    /// sent the messages they stood for again.
+    pub fn truncate(&mut self, len: usize) {
+        self.messages.truncate(len);
+        self.compactions.retain(|c| c.at <= len);
+        // It counted what is gone; the next reply brings a new figure.
+        self.context_tokens = None;
+    }
+}
+
+/// An item of the model's task list.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Todo {
+    pub task: String,
+    pub status: Status,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Open,
+    Doing,
+    Done,
+}
+
+/// The task list as text, for the model.
+pub fn todo_lines(todos: &[Todo]) -> String {
+    let mark = |s| match s {
+        Status::Open => " ",
+        Status::Doing => ">",
+        Status::Done => "x",
+    };
+    todos.iter().map(|t| format!("[{}] {}", mark(t.status), t.task)).collect::<Vec<_>>().join("\n")
+}
+
+/// A folder on disk the user works on, and its place in the sidebar. Its chats are the ones
+/// whose `project` is its `dir`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub created: u64,
+    /// The id of the sidebar folder it is filed in; None when unfiled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+}
+
+/// What a project is called until it is renamed.
+pub fn dir_name(dir: &Path) -> String {
+    dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Whether two paths are the same folder, whatever case and slashes they are written with.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    parts(a) == parts(b)
+}
+
+/// A chat's title until the model has written one: the first words of its first message.
+pub fn fallback_title(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().take(6).collect();
+    if words.is_empty() { "New chat".into() } else { words.join(" ") }
 }
 
 /// A sidebar folder that chats and projects are filed in. Only a label: deleting one leaves
@@ -358,6 +524,11 @@ impl Store {
         let dir = base.join("haico_agent");
         std::fs::create_dir_all(dir.join("chats")).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Store { dir })
+    }
+
+    #[cfg(test)]
+    pub fn at(dir: PathBuf) -> Store {
+        Store { dir }
     }
 
     pub fn load_config(&self) -> Config {
@@ -411,6 +582,66 @@ impl Store {
         write_atomic(&self.dir.join("folders.json"), &serde_json::to_vec_pretty(folders)?)
     }
 
+    /// The projects, with one made for every chat's folder that has none. A project used to be a
+    /// single chat named after its folder: that name goes to the project, and the chat gets a
+    /// title of its own.
+    pub fn load_projects(&self, chats: &mut [Chat]) -> Vec<Project> {
+        let path = self.dir.join("projects.json");
+        let mut projects: Vec<Project> = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                eprintln!("{}: {e}; making the projects anew from the chats", path.display());
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        let known = projects.len();
+        for i in 0..chats.len() {
+            let Some(dir) = chats[i].project.clone() else { continue };
+            if let Some(project) = projects.iter().find(|p| same_dir(&p.dir, &dir)) {
+                chats[i].project = Some(project.dir.clone());
+                continue;
+            }
+            let own: Vec<usize> =
+                (i..chats.len()).filter(|&j| chats[j].project.as_deref().is_some_and(|d| same_dir(d, &dir))).collect();
+            // Several that were renamed apart: none of their names is the project's.
+            let name = match own.iter().all(|&j| chats[j].title == chats[i].title) {
+                true => chats[i].title.clone(),
+                false => dir_name(&dir),
+            };
+            let project = Project {
+                id: format!("{:x}n{}", now_ms(), projects.len()),
+                name,
+                dir: dir.clone(),
+                created: own.iter().map(|&j| chats[j].created).min().unwrap_or_else(now_ms),
+                folder: own.iter().find_map(|&j| chats[j].folder.clone()),
+                collapsed: false,
+            };
+            for j in own {
+                let chat = &mut chats[j];
+                chat.project = Some(dir.clone());
+                chat.folder = None;
+                if chat.title == project.name || chat.title == dir_name(&dir) {
+                    let first = chat.messages.iter().find(|m| m.role == Role::User);
+                    chat.title = fallback_title(first.map_or("", |m| &m.content));
+                }
+                if let Err(e) = self.save_chat(chat) {
+                    eprintln!("chat {}: {e:#}", chat.id);
+                }
+            }
+            projects.push(project);
+        }
+        if projects.len() > known
+            && let Err(e) = self.save_projects(&projects)
+        {
+            eprintln!("saving the projects: {e:#}");
+        }
+        projects
+    }
+
+    pub fn save_projects(&self, projects: &[Project]) -> Result<()> {
+        write_atomic(&self.dir.join("projects.json"), &serde_json::to_vec_pretty(projects)?)
+    }
+
     pub fn load_chats(&self) -> Vec<Chat> {
         let mut chats: Vec<Chat> = std::fs::read_dir(self.dir.join("chats"))
             .into_iter()
@@ -433,6 +664,15 @@ impl Store {
             let tools = std::mem::take(&mut chat.tools);
             if chat.policies.is_empty() {
                 chat.policies = legacy_policies(&tools);
+            }
+            // No turn survives the app, so a reply that was still calling tools was cut off by
+            // it closing. Marked as stopped, or it would look finished with no way to go on.
+            if let Some(last) = chat.messages.last_mut()
+                && last.role == Role::Assistant
+                && last.error.is_none()
+                && (!last.tool_calls.is_empty() || (last.stats.is_none() && last.content.is_empty()))
+            {
+                last.stopped = true;
             }
             self.move_out_images(chat);
         }
@@ -466,9 +706,11 @@ impl Store {
     }
 
     pub fn delete_chat(&self, id: &str) -> Result<()> {
-        match std::fs::remove_dir_all(self.images_dir(id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context("deleting the chat's images"),
-            _ => {}
+        for dir in [self.images_dir(id), self.checkpoints_dir(id)] {
+            match std::fs::remove_dir_all(dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context("deleting the chat's files"),
+                _ => {}
+            }
         }
         std::fs::remove_file(self.chat_path(id)).context("deleting chat")
     }
@@ -509,6 +751,37 @@ impl Store {
         Ok(format!("data:{};base64,{}", image_mime(name), base64::engine::general_purpose::STANDARD.encode(bytes)))
     }
 
+    /// Keeps what a project's file held before the model changed it, and returns the name to
+    /// ask for it by. The same contents are kept once.
+    pub fn save_checkpoint(&self, chat_id: &str, bytes: &[u8]) -> Result<String> {
+        let dir = self.checkpoints_dir(chat_id);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let name = format!("{:016x}-{}", crate::seen::hash(bytes), bytes.len());
+        let path = dir.join(&name);
+        if !path.exists() {
+            write_atomic(&path, bytes)?;
+        }
+        Ok(name)
+    }
+
+    pub fn checkpoint(&self, chat_id: &str, name: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "bad checkpoint name");
+        let path = self.checkpoints_dir(chat_id).join(name);
+        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Deletes the chat's checkpoints that no change names any more.
+    pub fn prune_checkpoints(&self, chat: &Chat) {
+        let Ok(entries) = std::fs::read_dir(self.checkpoints_dir(&chat.id)) else { return };
+        let calls = chat.messages.iter().flat_map(|m| &m.tool_calls);
+        let used: std::collections::HashSet<&str> = calls.filter_map(|c| c.change.as_ref()?.before.as_deref()).collect();
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().is_some_and(|n| used.contains(n)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Deletes the chat's image files that no message names any more.
     pub fn prune_images(&self, chat: &Chat) {
         let dir = self.images_dir(&chat.id);
@@ -530,6 +803,11 @@ impl Store {
 
     fn images_dir(&self, id: &str) -> PathBuf {
         self.dir.join("chats").join(safe_id(id))
+    }
+
+    /// Apart from the images, whose folder is cleared of everything no message shows.
+    fn checkpoints_dir(&self, id: &str) -> PathBuf {
+        self.dir.join("checkpoints").join(safe_id(id))
     }
 }
 
@@ -565,4 +843,44 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chats_that_were_projects_get_one_and_a_title_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("haico-store-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chats")).unwrap();
+        let store = Store::at(dir);
+        let chat = |id: &str, title: &str, at: &str, asked: &str| Chat {
+            id: id.into(),
+            title: title.into(),
+            project: Some(at.into()),
+            folder: Some("f1".into()),
+            messages: if asked.is_empty() { Vec::new() } else { vec![Message::user(asked.into(), Vec::new())] },
+            ..Default::default()
+        };
+        let mut chats = vec![
+            chat("a", "Shop", "C:/code/shop", "fix the cart please, it loses items"),
+            chat("b", "site", "C:/code/site", "add a page"),
+            chat("c", "Site redesign", "c:\\Code\\site\\", ""),
+            Chat { id: "d".into(), title: "plain".into(), ..Default::default() },
+        ];
+        let projects = store.load_projects(&mut chats);
+        // A renamed project keeps its name; two chats of one folder share a project.
+        let names: Vec<_> = projects.iter().map(|p| (p.name.as_str(), p.folder.as_deref())).collect();
+        assert_eq!(names, [("Shop", Some("f1")), ("site", Some("f1"))]);
+        let titles: Vec<_> = chats.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["fix the cart please, it loses", "add a page", "Site redesign", "plain"]);
+        assert_eq!(chats[2].project, chats[1].project);
+        assert!(chats.iter().all(|c| c.folder.is_none()));
+
+        // Done once: a chat the user names like its project keeps that name.
+        chats[0].title = "Shop".into();
+        assert_eq!(store.load_projects(&mut chats), projects);
+        assert_eq!(chats[0].title, "Shop");
+    }
 }

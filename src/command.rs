@@ -658,7 +658,7 @@ fn truncate_at_boundary(s: &str, max: usize) -> &str {
 
 /// `s` cut to about `max` bytes by removing its middle, at line boundaries where it can: a
 /// build says what it is doing first and what went wrong last.
-fn truncate_middle(s: &str, max: usize) -> String {
+pub fn truncate_middle(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }

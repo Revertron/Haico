@@ -1,0 +1,212 @@
+//! The list over the composer while a file or folder of the project is being named with an @.
+//! Which names there are comes from the controller (`UiCmd::ListFiles`), asked for each time the
+//! list opens; matching what is typed against them is done here.
+
+use super::{HaicoView, Mdi, Palette, icon};
+use crate::controller::UiCmd;
+use crate::mention;
+use gpui_kit::base::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use std::path::PathBuf;
+
+/// Rows the list draws; more matches than that are counted under it.
+const ROWS: usize = 50;
+const ROW: f32 = 28.;
+
+/// What the project of the open chat has to name.
+#[derive(Default)]
+pub struct Files {
+    pub dir: PathBuf,
+    /// None until the first list has come.
+    pub names: Option<Vec<String>>,
+}
+
+pub struct Menu {
+    /// Where the @ is.
+    start: usize,
+    typed: String,
+    /// The matches as indexes into the names, best first.
+    found: Vec<usize>,
+    selected: usize,
+    /// Put away with Escape, until another mention is begun.
+    hidden: bool,
+    scroll: ScrollHandle,
+}
+
+impl HaicoView {
+    /// Opens, narrows or closes the list to fit the text before the cursor. Done every frame,
+    /// since moving the cursor changes it too and is not reported.
+    pub fn track_mention(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        // Not `composer_focused`, which ends when the window goes to the back: looking something up
+        // in another program would close the list.
+        let focused = state.focus_handle(cx).is_focused(window);
+        let typed = mention::typed(&state.value(), state.cursor()).filter(|_| focused);
+        let (Some(dir), Some((range, typed))) = (self.project_dir().cloned(), typed) else {
+            self.mention = None;
+            return;
+        };
+        if self.files.dir != dir {
+            self.files = Files { dir: dir.clone(), names: None };
+        }
+        let same = self.mention.as_ref().filter(|m| m.start == range.start);
+        if same.is_none() {
+            self.send(UiCmd::ListFiles { dir });
+        }
+        if same.is_none_or(|m| m.typed != typed) {
+            let hidden = same.is_some_and(|m| m.hidden);
+            let scroll = same.map_or_else(ScrollHandle::new, |m| m.scroll.clone());
+            scroll.set_offset(point(px(0.), px(0.)));
+            self.mention = Some(Menu { start: range.start, typed, found: Vec::new(), selected: 0, hidden, scroll });
+            self.match_mention();
+        }
+    }
+
+    pub fn set_files(&mut self, dir: PathBuf, names: Vec<String>) {
+        if self.files.dir == dir {
+            self.files.names = Some(names);
+            self.match_mention();
+        }
+    }
+
+    fn match_mention(&mut self) {
+        if let (Some(menu), Some(names)) = (&mut self.mention, &self.files.names) {
+            menu.found = mention::matching(names, &menu.typed);
+            menu.selected = menu.selected.min(menu.found.len().saturating_sub(1));
+        }
+    }
+
+    /// The open list, when there is something in it to pick.
+    fn picking(&mut self) -> Option<&mut Menu> {
+        self.mention.as_mut().filter(|m| !m.hidden && !m.found.is_empty())
+    }
+
+    fn move_mention(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.picking() else { return };
+        let count = menu.found.len().min(ROWS);
+        menu.selected = if down { menu.selected + 1 } else { menu.selected + count - 1 } % count;
+        menu.scroll.scroll_to_item(menu.selected);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Writes the picked name into the text. `into` a folder goes on in it instead of ending
+    /// the name there.
+    fn pick_mention(&mut self, row: usize, into: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .mention
+            .as_ref()
+            .and_then(|m| m.found.get(row))
+            .and_then(|&i| self.files.names.as_ref()?.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.composer.update(cx, |state, cx| {
+            let text = state.value();
+            let Some((range, _)) = mention::typed(&text, state.cursor()) else { return };
+            let mut written = mention::written(&name);
+            if into && name.ends_with('/') {
+                // Open to the right, for the rest of the path.
+                written.truncate(written.trim_end_matches('"').len());
+            } else if !text[range.end..].starts_with(char::is_whitespace) {
+                written.push(' ');
+            }
+            state.set_selected_range(range, cx);
+            state.replace(written, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+}
+
+/// Wraps the composer's text so the open list gets the keys it is worked with before the text
+/// does.
+pub fn with_keys(text: Div, cx: &mut Context<HaicoView>) -> Div {
+    text.capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_mention(false, cx)))
+        .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_mention(true, cx)))
+        .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+            // Shift+Enter is still a new line.
+            if let Some(row) = this.picking().map(|m| m.selected).filter(|_| !enter.shift) {
+                cx.stop_propagation();
+                this.pick_mention(row, false, window, cx);
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+            if let Some(row) = this.picking().map(|m| m.selected) {
+                cx.stop_propagation();
+                this.pick_mention(row, true, window, cx);
+            }
+        }))
+        .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+            // Closes the list only: the same key stops a running turn.
+            if let Some(menu) = this.mention.as_mut().filter(|m| !m.hidden) {
+                menu.hidden = true;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+}
+
+/// The list, over whatever is above the composer.
+pub fn list(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Option<impl IntoElement + use<>> {
+    let p = *p;
+    let menu = view.mention.as_ref().filter(|m| !m.hidden)?;
+    let note = |text: String| div().px(px(10.)).py(px(6.)).text_size(px(12.)).text_color(p.muted).child(text);
+    let names = view.files.names.as_deref();
+    let rows = menu.found.iter().take(ROWS).filter_map(|&i| names?.get(i)).enumerate().map(|(row, name)| {
+        let path = name.trim_end_matches('/');
+        let (parent, own) = path.rsplit_once('/').unwrap_or(("", path));
+        let (own, parent) = (own.to_string(), parent.to_string());
+        div()
+            .id(("mention", row))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(ROW))
+            .px(px(8.))
+            .rounded(px(4.5))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .when(row == menu.selected, |d| d.bg(p.active))
+            .child(icon(if name.ends_with('/') { Mdi::Folder } else { Mdi::FileDocument }, 16.).flex_none().text_color(p.muted))
+            .child(div().flex_none().max_w(relative(0.7)).truncate().child(own))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(p.muted).child(parent))
+            .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(row, false, window, cx)))
+    });
+    let below = match (names, menu.found.len()) {
+        (None, _) => Some("Looking through the project…".to_string()),
+        (_, 0) => Some("No file or folder by that name.".to_string()),
+        (_, n) if n > ROWS => Some(format!("{} more match. Type on to narrow them down.", n - ROWS)),
+        _ => None,
+    };
+    Some(deferred(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(relative(1.))
+            .mb(px(6.))
+            .occlude()
+            .p(px(4.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.panel)
+            .shadow_md()
+            // A click here would take the focus from the text, and that closes the list.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .child(
+                div()
+                    .id("mentions")
+                    .max_h(px(8. * ROW))
+                    .overflow_y_scroll()
+                    .track_scroll(&menu.scroll)
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .when_some(below, |d, text| d.child(note(text))),
+    ))
+}

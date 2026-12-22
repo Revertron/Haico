@@ -4,7 +4,7 @@
 use super::{HaicoView, Mdi, Palette, icon, palette};
 use crate::controller::ChatOptions;
 use crate::shell::ShellChoice;
-use crate::store::{Config, Expert, Server, ServerKind};
+use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
     button::{Button, ButtonVariants as _},
@@ -17,13 +17,15 @@ pub enum Tab {
     Servers,
     Experts,
     Web,
+    Projects,
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 4] = [
+const TABS: [(Tab, &str, Mdi); 5] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
+    (Tab::Projects, "Projects", Mdi::CodeBlockBraces),
     (Tab::General, "General", Mdi::Cog),
 ];
 
@@ -50,6 +52,8 @@ struct Fields {
     searxng_url: Entity<InputState>,
     tinyfish_key: Entity<InputState>,
     image_mb: Entity<InputState>,
+    loop_limit: Entity<InputState>,
+    compact_at: Entity<InputState>,
 }
 
 pub struct Settings {
@@ -90,6 +94,8 @@ impl Settings {
             searxng_url: input("https://searx.example.org", window, cx),
             tinyfish_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
+            loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
+            compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
         };
 
         // Each field writes into the draft as it is typed in.
@@ -113,6 +119,10 @@ impl Settings {
         watch(&fields.searxng_url, |s, v| s.draft.search.searxng_url = v);
         watch(&fields.tinyfish_key, |s, v| s.draft.search.tinyfish_key = v);
         watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
+        watch(&fields.loop_limit, |s, v| s.draft.loop_limit = v.trim().parse().unwrap_or(DEFAULT_LOOP_LIMIT));
+        watch(&fields.compact_at, |s, v| {
+            s.draft.compact_at = v.trim().trim_end_matches('%').parse().map_or(DEFAULT_COMPACT_AT, |n: u64| n.min(100))
+        });
         subscriptions.push(cx.subscribe(&fields.expert_prompt, |this: &mut Settings, state, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let value = state.read(cx).value().to_string();
@@ -169,6 +179,8 @@ impl Settings {
         set(&f.searxng_url, self.draft.search.searxng_url.clone(), window, cx);
         set(&f.tinyfish_key, self.draft.search.tinyfish_key.clone(), window, cx);
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
+        set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
+        set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
     }
 
     pub fn probe_result(&mut self, result: Result<usize, String>, cx: &mut Context<Self>) {
@@ -246,6 +258,7 @@ impl Render for Settings {
             Tab::Servers => self.servers(&p, cx).into_any_element(),
             Tab::Experts => self.experts(&p, cx).into_any_element(),
             Tab::Web => self.web(&p, cx).into_any_element(),
+            Tab::Projects => self.projects(&p, cx).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
         div()
@@ -424,7 +437,28 @@ impl Settings {
                 None,
                 p,
             ))
+            .child(field(
+                "Notifications",
+                segmented(
+                    "notify",
+                    &[("on", "On"), ("off", "Off")],
+                    if self.draft.notify { "on" } else { "off" },
+                    p,
+                    cx,
+                    |this, v| this.draft.notify = v == "on",
+                ),
+                Some(
+                    "When a turn finishes, fails or waits for you: from Windows while you are in another program, in the \
+                     window while you are in another chat.",
+                ),
+                p,
+            ))
             .child(field("Largest image to attach (MB)", Input::new(&self.fields.image_mb), None, p))
+            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+    }
+
+    fn projects(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        form()
             .child(field(
                 "Shell for project commands",
                 segmented(
@@ -450,7 +484,21 @@ impl Settings {
                 Some("Auto uses Git Bash when it is installed, and cmd otherwise. PowerShell means pwsh when there is one."),
                 p,
             ))
-            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+            .child(field(
+                "End a turn after this many identical tool calls in a row",
+                Input::new(&self.fields.loop_limit),
+                Some("The model is told it repeats itself before that. 0 never ends a turn. Applies to chats with web tools too."),
+                p,
+            ))
+            .child(field(
+                "Summarize older messages when the context is this full (%)",
+                Input::new(&self.fields.compact_at),
+                Some(
+                    "In what the model is sent, its own notes take their place; you still see every message. Applies to all \
+                     chats. 0 leaves it to you: click the context meter under the message box.",
+                ),
+                p,
+            ))
     }
 }
 

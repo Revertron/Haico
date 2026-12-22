@@ -9,6 +9,7 @@ use crate::llm::Client;
 use crate::markdown;
 use crate::readable;
 use crate::store::Search;
+use crate::tasks;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,6 +98,7 @@ pub fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
         }));
     }
     list.extend(files::ALL.iter().filter(|n| on(n)).filter_map(|n| files::definition(n)));
+    list.extend([tasks::TODO, tasks::ASK].iter().filter(|n| on(n)).filter_map(|n| tasks::definition(n)));
     if on(command::NAME) {
         list.push(command::definition(shell));
     }
@@ -121,6 +123,8 @@ pub struct Setup {
     pub shell: Result<Shell, String>,
     /// The project chat's background jobs.
     pub jobs: command::SharedJobs,
+    /// What the model has read of the project's files.
+    pub seen: crate::seen::SharedSeen,
 }
 
 /// A project's command tools, which `call` runs in its folder.
@@ -150,6 +154,7 @@ fn label_key(name: &str) -> &'static str {
         "glob" | "grep" => "pattern",
         "web_get" | "web_fetch" => "url",
         command::NAME | command::BACKGROUND => "command",
+        tasks::ASK => "question",
         _ => "path",
     }
 }
@@ -162,6 +167,11 @@ pub fn label(name: &str, arguments: &str) -> String {
             Some(id) => format!("job {id}"),
             None => "all jobs".to_string(),
         };
+    }
+    if name == tasks::TODO {
+        let todos = tasks::todos(&args).unwrap_or_default();
+        let done = todos.iter().filter(|t| t.status == crate::store::Status::Done).count();
+        return format!("{done} of {} done", todos.len());
     }
     let key = label_key(name);
     match args[key].as_str() {
@@ -205,8 +215,16 @@ impl WebTools {
         WebTools { client: browser_client() }
     }
 
-    /// Runs one call; `echo` gets a running command's output as it arrives.
-    pub async fn call(&self, setup: &Setup, name: &str, arguments: &str, echo: Option<command::Echo>) -> Output {
+    /// Runs one call; `echo` gets a running command's output as it arrives, and `record` the
+    /// file it wrote.
+    pub async fn call(
+        &self,
+        setup: &Setup,
+        name: &str,
+        arguments: &str,
+        echo: Option<command::Echo>,
+        record: Option<files::Record>,
+    ) -> Output {
         // History can show calls to a tool switched off since, and models copy them.
         let offered = |n: &str| setup.enabled.iter().any(|e| e == n);
         let background_extra = [command::BACKGROUND_OUTPUT, command::BACKGROUND_STOP].contains(&name);
@@ -226,7 +244,7 @@ impl WebTools {
                 command::BACKGROUND => command::run_background(&setup.shell, root, &args, &setup.jobs).await,
                 command::BACKGROUND_OUTPUT => command::background_output(&args, &setup.jobs),
                 command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
-                _ => files::call(root, name, &args).await,
+                _ => files::call(root, name, &args, &setup.seen, record).await,
             };
         }
         let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());

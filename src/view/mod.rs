@@ -1,18 +1,24 @@
 //! The window: one GPUI view that mirrors what the controller tells it and sends commands
 //! back. It owns no chat data of its own beyond that mirror.
 
+mod changes;
 mod composer;
 mod icons;
 mod math;
+mod mentions;
+mod notices;
 mod palette;
 mod settings;
 mod sidebar;
 mod transcript;
 
-use crate::controller::{ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, UiCmd};
+use crate::controller::{
+    ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, Place, QueuedView, UiCmd,
+};
 use crate::gate::{Answer, Approval};
 use crate::llm::ModelInfo;
-use crate::store::{Config, Folder, Mode, Placement, Policy, Store};
+use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project, Store, Todo};
+use crate::tasks::Question;
 use gpui_kit::component::{
     Icon, IconNamed, WindowExt as _,
     input::{InputEvent, InputState, TextareaState},
@@ -26,14 +32,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-actions!(haico, [NewChat, NewProject, OpenSettings, StopReply]);
+actions!(haico, [NewChat, NewChatHere, NewProject, OpenSettings, StopReply]);
 
 /// The default window size, and the smallest it can be made.
 const WINDOW_SIZE: (f32, f32) = (1180., 780.);
 const WINDOW_MIN: (f32, f32) = (640., 420.);
 
+/// The narrowest the conversation gets beside the changes panel.
+const CHAT_MIN: f32 = 460.;
+
 /// The height of the line under the chat's title, which fades downward like a shadow.
 const HEADER_LINE: f32 = 4.;
+
+/// What the composer of a project's new chat says.
+const PROJECT_PROMPT: &str = "Ask about this project, or say what to change. @ names a file…";
 
 /// The room under the last message, when no question is pinned or the answer has outgrown it.
 const SPACER_MIN: Pixels = px(24.);
@@ -53,6 +65,7 @@ pub fn run(store: Store, core: UnboundedSender<Input>, events: UnboundedReceiver
         palette::install(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewChat, None),
+            KeyBinding::new("ctrl-t", NewChatHere, None),
             KeyBinding::new("ctrl-shift-n", NewProject, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", StopReply, Some("Haico")),
@@ -119,11 +132,23 @@ pub struct Models {
 pub struct OpenChat {
     pub id: String,
     pub title: SharedString,
-    /// The folder, when the chat is a project.
+    /// Its project's directory.
     pub project: Option<PathBuf>,
     pub busy: bool,
     pub context_tokens: Option<u64>,
     pub messages: Vec<Rc<MessageView>>,
+    /// Messages sent while the turn runs, waiting for its next round.
+    pub queue: Vec<QueuedView>,
+    /// What the model waits on the user's answer to.
+    pub question: Option<Question>,
+    /// The model's task list.
+    pub todos: Vec<Todo>,
+    /// The notes that stand for older messages in what the model is sent.
+    pub compactions: Vec<Compaction>,
+    /// Such notes are being written now.
+    pub compacting: bool,
+    /// The project's instruction file the model is given, by name.
+    pub instructions: Option<&'static str>,
 }
 
 /// An image waiting in the composer.
@@ -140,9 +165,22 @@ pub struct HaicoView {
     pub chats: Vec<ChatMeta>,
     /// The sidebar's folders, by name.
     pub folders: Vec<Folder>,
+    pub projects: Vec<Project>,
+    /// None while a new one is being written.
     pub chat: Option<OpenChat>,
-    /// The folder the next new chat goes into, when started from a folder's + menu.
-    pub new_in: Option<String>,
+    /// Where the next new chat goes.
+    pub new_in: Place,
+    /// The instruction file the model will be given in it, by name.
+    pub new_instructions: Option<&'static str>,
+    /// What a message can name with an @, and the list of it while one is typed.
+    pub files: mentions::Files,
+    pub mention: Option<mentions::Menu>,
+    /// Projects whose chats are all listed in the sidebar, by id.
+    pub all_chats: HashSet<String>,
+    /// Chats whose turn ended while the user looked elsewhere.
+    pub unseen: HashSet<String>,
+    /// Windows has been told Haico's name, which its notifications need.
+    named: bool,
     pub opts: ChatOptions,
     pub models: HashMap<String, Models>,
     pub attachments: Vec<Thumb>,
@@ -164,7 +202,14 @@ pub struct HaicoView {
     pub approvals: HashMap<String, Approval>,
     /// What the model should do instead, sent with a rejection.
     pub reject_note: Entity<InputState>,
+    /// The user's own answer to the model's question.
+    pub own_answer: Entity<InputState>,
+    /// The task list shows every task, not just the current one.
+    pub todos_open: bool,
     pub composer_focused: bool,
+    /// The open chat's changed files, and the panel that shows them.
+    pub changes: changes::Panel,
+    pub changes_scroll: UniformListScrollHandle,
     /// The transcript's rows: one per message, then the spacer.
     pub list: ListState,
     /// The question held at the top of the view while its answer comes in.
@@ -207,6 +252,7 @@ impl HaicoView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
         let reject_note = cx.new(|cx| InputState::new(window, cx).placeholder("Or tell it what to do instead…"));
+        let own_answer = cx.new(|cx| InputState::new(window, cx).placeholder("Or write your own answer…"));
         let composer_focus = composer.read(cx).focus_handle(cx);
 
         let subscriptions = vec![
@@ -236,6 +282,15 @@ impl HaicoView {
                     this.answer(Answer::Reject(note), window, cx);
                 }
             }),
+            cx.subscribe_in(&own_answer, window, |this, state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let answer = state.read(cx).value().to_string();
+                    // An empty answer would read as passing on the question.
+                    if !answer.trim().is_empty() {
+                        this.reply(Some(answer), window, cx);
+                    }
+                }
+            }),
             cx.subscribe_in(&search, window, |this, state, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.filter = state.read(cx).value().to_lowercase();
@@ -248,6 +303,7 @@ impl HaicoView {
                     cx.notify();
                 }
             }),
+            cx.observe_window_activation(window, |this, window, cx| this.attended(window, cx)),
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.config.theme == "system" {
                     palette::apply("system", window, cx);
@@ -279,6 +335,7 @@ impl HaicoView {
             }
         });
 
+        notices::listen(window, cx);
         let _ = core.send(Input::Ui(UiCmd::Ready));
         let view = HaicoView {
             core,
@@ -286,8 +343,15 @@ impl HaicoView {
             version: "",
             chats: Vec::new(),
             folders: Vec::new(),
+            projects: Vec::new(),
             chat: None,
-            new_in: None,
+            new_in: Place::Unfiled,
+            new_instructions: None,
+            files: mentions::Files::default(),
+            mention: None,
+            all_chats: HashSet::new(),
+            unseen: HashSet::new(),
+            named: false,
             opts: ChatOptions::default(),
             models: HashMap::new(),
             attachments: Vec::new(),
@@ -304,7 +368,11 @@ impl HaicoView {
             model_query: String::new(),
             approvals: HashMap::new(),
             reject_note,
+            own_answer,
+            todos_open: true,
             composer_focused: false,
+            changes: changes::Panel::default(),
+            changes_scroll: UniformListScrollHandle::new(),
             list: ListState::new(1, ListAlignment::Top, LIST_OVERDRAW),
             pin: None,
             pin_tries: 0,
@@ -324,10 +392,11 @@ impl HaicoView {
 
     fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            Event::Init { version, config, chats, folders } => {
+            Event::Init { version, config, chats, folders, projects } => {
                 self.version = version;
                 self.chats = chats;
                 self.folders = folders;
+                self.projects = projects;
                 self.set_config(config, window, cx);
                 self.new_chat(window, cx);
                 self.run_checks(window, cx);
@@ -347,7 +416,29 @@ impl HaicoView {
                 }
             }
             Event::Folders(folders) => self.folders = folders,
-            Event::Chat { chat, turn } => self.show_chat(chat, turn, window, cx),
+            Event::Projects(projects) => self.projects = projects,
+            Event::Draft { dir, options, instructions } => {
+                self.new_chat(window, cx);
+                if let Some(options) = options {
+                    self.opts = options;
+                    self.fix_opts();
+                    let server = self.opts.server.clone();
+                    self.ensure_models(&server);
+                }
+                self.new_in = Place::Project(dir);
+                self.new_instructions = instructions;
+                self.composer.update(cx, |s, cx| s.set_placeholder(PROJECT_PROMPT, window, cx));
+                self.send_check(window, cx);
+            }
+            Event::Files { dir, files } => self.set_files(dir, files),
+            Event::Attention { chat_id, title, why, text } => self.on_attention(chat_id, title, why, text, window, cx),
+            Event::Chat { chat, turn } => {
+                // A message that waited in another chat has started a turn there; showing it
+                // would take the user out of the chat they are in.
+                if !turn || self.chat.as_ref().is_some_and(|c| c.id == chat.id) {
+                    self.show_chat(chat, turn, window, cx);
+                }
+            }
             Event::Msg { chat_id, index, msg, context_tokens } => {
                 let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) else { return };
                 chat.context_tokens = context_tokens;
@@ -399,6 +490,42 @@ impl HaicoView {
                     self.approvals.remove(&chat_id);
                 }
             },
+            Event::Queue { chat_id, queue } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.queue = queue;
+                }
+            }
+            Event::Todos { chat_id, todos } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.todos = todos;
+                }
+            }
+            Event::Question { chat_id, question } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.question = question;
+                }
+            }
+            Event::Compacting { chat_id, on } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.compacting = on;
+                }
+            }
+            Event::Compactions { chat_id, compactions, context_tokens } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.context_tokens = context_tokens;
+                    chat.compactions = compactions;
+                    // The line where the notes begin is part of the row under it.
+                    let at = chat.compactions.last().map_or(0, |c| c.at);
+                    self.list.remeasure_items(at..at + 1);
+                }
+            }
+            Event::Changes { chat_id, rev, files } => {
+                if self.chat.as_ref().is_some_and(|c| c.id == chat_id) && rev > self.changes.rev {
+                    self.changes.rev = rev;
+                    self.changes.set(files);
+                }
+            }
+            Event::AskUndo { chat_id, files, then } => changes::ask_undo(chat_id, files, then, window, cx),
             Event::Probe(result) => {
                 if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
                     settings.update(cx, |s, cx| s.probe_result(result, cx));
@@ -423,24 +550,28 @@ impl HaicoView {
                 }
             }
             (None, Some(dir)) => {
-                let _ = self.core.send(Input::NewProject { dir: dir.into(), options: self.opts.clone(), folder: None });
+                let _ = self.core.send(Input::NewProject { dir: dir.into(), folder: None });
             }
-            (None, None) => {
-                if let Some(text) = self.checks.send.take() {
-                    self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
-                    self.submit(window, cx);
-                }
-            }
+            (None, None) => self.send_check(window, cx),
         }
         let tab = match env("HAICO_SETTINGS").as_deref() {
             Some("servers") => Some(settings::Tab::Servers),
             Some("experts") => Some(settings::Tab::Experts),
             Some("web") => Some(settings::Tab::Web),
+            Some("projects") => Some(settings::Tab::Projects),
             Some("general") => Some(settings::Tab::General),
             _ => None,
         };
         if let Some(tab) = tab {
             self.open_settings(tab, window, cx);
+        }
+    }
+
+    /// Sends HAICO_SEND's message, once.
+    fn send_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.checks.send.take() {
+            self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.submit(window, cx);
         }
     }
 
@@ -483,6 +614,8 @@ impl HaicoView {
         let first_open = self.chat.as_ref().is_none_or(|c| c.id != chat.id);
         if first_open {
             self.editing = None;
+            // The new chat's own list follows.
+            self.changes.set(Vec::new());
         }
         self.opts = chat.options.clone();
         self.fix_opts();
@@ -495,7 +628,7 @@ impl HaicoView {
         let count = chat.messages.len();
         let last_user = chat.messages.iter().rposition(|m| m.role == crate::store::Role::User);
         let placeholder = match (&chat.project, count) {
-            (Some(_), 0) => "Ask about this project, or say what to change…",
+            (Some(_), 0) => PROJECT_PROMPT,
             _ => "Continue this conversation…",
         };
         self.chat = Some(OpenChat {
@@ -505,6 +638,12 @@ impl HaicoView {
             busy: chat.busy,
             context_tokens: chat.context_tokens,
             messages: chat.messages.into_iter().map(Rc::new).collect(),
+            queue: chat.queue,
+            question: chat.question,
+            todos: chat.todos,
+            compactions: chat.compactions,
+            compacting: chat.compacting,
+            instructions: chat.instructions,
         });
         self.composer.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
@@ -523,15 +662,13 @@ impl HaicoView {
             self.list.set_follow_mode(FollowMode::Normal);
             self.list.scroll_to(kept);
         }
-        if let Some(text) = self.checks.send.take() {
-            self.composer.update(cx, |s, cx| s.set_value(text, window, cx));
-            self.submit(window, cx);
-        }
+        self.attended(window, cx);
+        self.send_check(window, cx);
     }
 
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat = None;
-        self.new_in = None;
+        self.new_in = Place::Unfiled;
         self.editing = None;
         let last = &self.config.last;
         self.opts = ChatOptions {
@@ -557,12 +694,42 @@ impl HaicoView {
     /// A new chat that is filed in `folder` once sent.
     pub fn new_chat_in(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
         self.new_chat(window, cx);
-        self.new_in = Some(folder);
+        self.new_in = Place::Folder(folder);
     }
 
-    /// Asks for a directory; the controller makes the project, files it in `folder` and opens it.
+    /// A new chat beside the open one: in its project, or in its folder.
+    pub fn new_chat_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dir) = self.project_dir().cloned() {
+            return self.send(UiCmd::DraftIn { dir });
+        }
+        let folder = match &self.chat {
+            Some(chat) => self.chats.iter().find(|c| c.id == chat.id).and_then(|c| c.folder.clone()),
+            None => None,
+        };
+        match folder {
+            Some(folder) => self.new_chat_in(folder, window, cx),
+            None => self.new_chat(window, cx),
+        }
+    }
+
+    /// The directory of the project the open or the new chat is in.
+    pub fn project_dir(&self) -> Option<&PathBuf> {
+        match (&self.chat, &self.new_in) {
+            (Some(chat), _) => chat.project.as_ref(),
+            (None, Place::Project(dir)) => Some(dir),
+            _ => None,
+        }
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        let dir = self.project_dir()?;
+        self.projects.iter().find(|p| &p.dir == dir)
+    }
+
+    /// Asks for a directory; the controller makes the project, files it in `folder` and offers
+    /// a chat in it.
     pub fn new_project(&mut self, folder: Option<String>) {
-        self.send(UiCmd::PickProject { options: self.opts.clone(), folder });
+        self.send(UiCmd::PickProject { folder });
     }
 
     /// Puts the question at the top of the view, for the answer to grow below it rather than
@@ -626,21 +793,26 @@ impl HaicoView {
         self.chat.as_ref().is_some_and(|c| c.busy)
     }
 
+    /// Sends what is in the composer; while a turn runs the controller has it wait for the next
+    /// round. Never stops the turn: Enter used to, which lost the work of whoever pressed it to
+    /// add something.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            self.stop();
-            return;
-        }
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() && self.attachments.is_empty() {
             return;
+        }
+        // Text typed while the model waits for an answer is the answer. Sent as a message it
+        // would wait for the round to end, and the round for the answer.
+        if self.attachments.is_empty() && self.chat.as_ref().is_some_and(|c| c.question.is_some()) {
+            self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+            return self.reply(Some(text), window, cx);
         }
         self.send(UiCmd::Send {
             chat_id: self.chat.as_ref().map(|c| c.id.clone()),
             text,
             attachments: self.attachments.iter().map(|a| a.id).collect(),
             options: self.opts.clone(),
-            folder: self.chat.is_none().then(|| self.new_in.clone()).flatten(),
+            place: self.new_in.clone(),
         });
         self.config.last = crate::store::Last {
             server: self.opts.server.clone(),
@@ -697,6 +869,25 @@ impl HaicoView {
         cx.notify();
     }
 
+    /// Answers the model's question; None leaves it to the model.
+    pub fn reply(&mut self, answer: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.as_mut().filter(|c| c.question.is_some()) else { return };
+        chat.question = None;
+        let chat_id = chat.id.clone();
+        self.send(UiCmd::Reply { chat_id, answer });
+        self.own_answer.update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Has the older messages summarized for the model, to free its context.
+    pub fn compact(&self) {
+        let options = self.opts.clone();
+        if !self.busy() {
+            self.send_for_chat(|chat_id| UiCmd::Compact { chat_id, options });
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(chat) = self.chat.as_ref().filter(|c| c.busy) {
             self.send(UiCmd::Stop { chat_id: chat.id.clone() });
@@ -705,7 +896,35 @@ impl HaicoView {
 
     pub fn regenerate(&mut self) {
         if let Some(chat) = &self.chat {
-            self.send(UiCmd::Regenerate { chat_id: chat.id.clone(), options: self.opts.clone() });
+            self.send(UiCmd::Regenerate { chat_id: chat.id.clone(), options: self.opts.clone(), undo: None });
+        }
+    }
+
+    fn send_for_chat(&self, cmd: impl FnOnce(String) -> UiCmd) {
+        if let Some(chat) = &self.chat {
+            self.send(cmd(chat.id.clone()));
+        }
+    }
+
+    /// Asks to put the files back to how they were before a message; the controller answers
+    /// with what that means, and the user confirms it.
+    pub fn undo_from(&self, from: usize) {
+        self.send_for_chat(|chat_id| UiCmd::Undo { chat_id, from, sure: false });
+    }
+
+    pub fn show_changes(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.changes.open = open;
+        if open {
+            // The files may have been edited elsewhere since the list was made.
+            self.send_for_chat(|chat_id| UiCmd::ListChanges { chat_id });
+        }
+        cx.notify();
+    }
+
+    /// Goes on with the open chat's turn, which was stopped or failed.
+    pub fn continue_turn(&mut self) {
+        if let Some(chat) = &self.chat {
+            self.send(UiCmd::Continue { chat_id: chat.id.clone(), options: self.opts.clone() });
         }
     }
 
@@ -732,7 +951,7 @@ impl HaicoView {
         if text.trim().is_empty() {
             return;
         }
-        self.send(UiCmd::EditLast { chat_id: chat.id.clone(), text, options: self.opts.clone() });
+        self.send(UiCmd::EditLast { chat_id: chat.id.clone(), text, options: self.opts.clone(), undo: None });
         self.editing = None;
         cx.notify();
     }
@@ -819,18 +1038,22 @@ impl HaicoView {
 }
 
 impl Render for HaicoView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_pin(cx);
+        self.track_mention(window, cx);
         let p = palette(cx);
         let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
-        let project = self.chat.as_ref().and_then(|c| c.project.as_ref()).map(|d| d.display().to_string());
+        let project = self.project_dir().map(|d| d.display().to_string());
+        let changes_open = self.changes.open && project.is_some() && self.chat.is_some();
+        // In a small window the two share what there is.
+        let beside_changes = changes_open && window.viewport_size().width >= px(2. * CHAT_MIN);
+        let changes_known = project.is_some() && self.chat.is_some() && !self.changes.files.is_empty();
         // Where a chat started from a folder's + menu will be filed.
-        let new_in = self
-            .new_in
-            .as_ref()
-            .filter(|_| self.chat.is_none())
-            .and_then(|id| self.folders.iter().find(|f| &f.id == id))
-            .map(|f| format!("in {}", f.name));
+        let new_in = match (&self.chat, &self.new_in) {
+            (None, Place::Folder(id)) => self.folders.iter().find(|f| &f.id == id).map(|f| format!("in {}", f.name)),
+            _ => None,
+        };
+        let in_project = project.is_some();
 
         h_flex_root()
             .id("haico")
@@ -840,6 +1063,7 @@ impl Render for HaicoView {
             .bg(p.app)
             .text_color(p.text)
             .on_action(cx.listener(|this, _: &NewChat, window, cx| this.new_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &NewChatHere, window, cx| this.new_chat_here(window, cx)))
             .on_action(cx.listener(|this, _: &NewProject, _, _| this.new_project(None)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(settings::Tab::Servers, window, cx)
@@ -850,7 +1074,7 @@ impl Render for HaicoView {
             .child(
                 v_flex_root()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(if beside_changes { px(CHAT_MIN) } else { px(0.) })
                     .h_full()
                     .bg(p.bg)
                     .when(self.sidebar_open, |d| d.border_l_1().border_color(p.border))
@@ -878,6 +1102,35 @@ impl Render for HaicoView {
                             })
                             .when_some(self.chat.as_ref().map(|c| c.id.clone()), |d, id| {
                                 d.child(sidebar::chat_menu("chat-menu".into(), id, cx))
+                            })
+                            .child(div().flex_1())
+                            .when(in_project && self.chat.is_some(), |d| {
+                                d.child(
+                                    icon_btn("new-chat-here", Mdi::Plus, 18., "New chat in this project (Ctrl+T)", &p)
+                                        .on_click(cx.listener(|this, _, window, cx| this.new_chat_here(window, cx))),
+                                )
+                            })
+                            .when(changes_known && !changes_open, |d| {
+                                let (added, removed) = self.changes.totals();
+                                d.child(
+                                    div()
+                                        .id("show-changes")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.hover))
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new("Show what the model changed").build(window, cx)
+                                        })
+                                        .child(changes::counts(added, removed, &p))
+                                        .child(icon(Mdi::DockRight, 18.).text_color(p.muted))
+                                        .on_click(cx.listener(|this, _, _, cx| this.show_changes(true, cx))),
+                                )
                             }),
                     )
                     .child(
@@ -897,6 +1150,7 @@ impl Render for HaicoView {
                     )
                     .child(composer::render(self, &p, cx)),
             )
+            .when(changes_open, |d| d.child(changes::panel(self, &p, cx)))
     }
 }
 
