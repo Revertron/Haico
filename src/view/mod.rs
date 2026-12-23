@@ -75,7 +75,7 @@ pub fn run(store: Store, core: UnboundedSender<Input>, events: UnboundedReceiver
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("Haico".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(concat!("Haico ", env!("CARGO_PKG_VERSION")).into()), ..Default::default() }),
             window_bounds: Some(initial_bounds(&store, cx)),
             window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
             ..Default::default()
