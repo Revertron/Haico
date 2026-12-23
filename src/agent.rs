@@ -427,13 +427,18 @@ impl Agent<'_> {
             let mut message = Message { content, tool_calls: reply.tool_calls, ..Message::assistant() };
             for (call, done) in calls.iter().zip(&mut message.tool_calls) {
                 guard.observe(&call.name, &call.arguments);
-                let out = self.call(*steps, call, record.clone()).await;
+                let (out, notes) = self.call(*steps, call, record.clone()).await;
                 *steps += 1;
                 done.result = Some(out.text);
                 done.error = out.error;
+                done.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
+                // It ends the whole turn, which has no use for a report any more.
+                if let Some(why) = self.gate.hooks.stopped() {
+                    return Err(why);
+                }
             }
-            if let Some(last) = message.tool_calls.last_mut() {
-                last.note = guard.nudge();
+            if let (Some(last), Some(nudge)) = (message.tool_calls.last_mut(), guard.nudge()) {
+                last.note = Some(last.note.take().map_or(nudge.clone(), |note| format!("{note}\n\n{nudge}")));
             }
             chat.messages.push(message);
             if guard.stuck().is_some() {
@@ -464,8 +469,8 @@ impl Agent<'_> {
         }
     }
 
-    /// Runs one of the helper's calls, its `step`th.
-    async fn call(&self, step: usize, call: &ToolCall, record: Record) -> Output {
+    /// Runs one of the helper's calls, its `step`th. Gives what hooks have to say of it too.
+    async fn call(&self, step: usize, call: &ToolCall, record: Record) -> (Output, Vec<String>) {
         let (chat_id, index) = (self.chat_id.to_string(), self.task.index);
         let label = tools::label(&call.name, &call.arguments);
         let label = match label.char_indices().nth(LABEL) {
@@ -474,20 +479,44 @@ impl Agent<'_> {
         };
         let begun = Step { tool: call.name.clone(), label, done: false, error: false, verdict: None };
         let _ = self.tx.send(Input::Step { chat_id: chat_id.clone(), index, step: begun });
+        let mut notes = Vec::new();
         let out = match self.may(call) {
             Err(why) => Output::err(why),
-            Ok(claim) => {
-                let out = match self.gate.clear(step, &call.name, &call.arguments).await {
-                    Err(refused) => Output::err(refused),
-                    Ok(()) => self.web.call(&self.setup, &call.name, &call.arguments, None, Some(record)).await,
-                };
-                if let Some(claim) = claim.filter(|_| out.error) {
-                    claim.failed();
+            Ok(claim) => match self.gate.clear(step, &call.name, &call.arguments).await {
+                Err(refused) => {
+                    claim.into_iter().for_each(Claim::failed);
+                    Output::err(refused)
                 }
-                out
-            }
+                Ok(cleared) => {
+                    notes = cleared.notes;
+                    let (out, ran) = match cleared.arguments {
+                        None => (self.run_claimed(call, claim, record).await, call.clone()),
+                        // Held to its places again, or a hook could move a write out of them.
+                        Some(arguments) => {
+                            claim.into_iter().for_each(Claim::failed);
+                            let call = ToolCall { arguments, ..call.clone() };
+                            let out = match self.may(&call) {
+                                Err(why) => Output::err(why),
+                                Ok(claim) => self.run_claimed(&call, claim, record).await,
+                            };
+                            (out, call)
+                        }
+                    };
+                    let mut out = out;
+                    notes.extend(self.gate.after(step, &ran.name, &ran.arguments, &mut out).await);
+                    out
+                }
+            },
         };
         let _ = self.tx.send(Input::StepDone { chat_id, index, step, error: out.error });
+        (out, notes)
+    }
+
+    async fn run_claimed(&self, call: &ToolCall, claim: Option<Claim<'_>>, record: Record) -> Output {
+        let out = self.web.call(&self.setup, &call.name, &call.arguments, None, Some(record)).await;
+        if let Some(claim) = claim.filter(|_| out.error) {
+            claim.failed();
+        }
         out
     }
 

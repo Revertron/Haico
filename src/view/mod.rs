@@ -16,6 +16,7 @@ use crate::controller::{
     ChatMeta, ChatOptions, ChatView, Event, IMAGE_EXTENSIONS, Input, MessageView, Place, QueuedView, UiCmd,
 };
 use crate::gate::{Answer, Approval};
+use crate::hooks;
 use crate::llm::ModelInfo;
 use crate::mcp::{self, McpServer};
 use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project, Store, Todo, policy};
@@ -150,6 +151,8 @@ pub struct OpenChat {
     pub compacting: bool,
     /// The next request waits for the last thinking to be shortened.
     pub shortening: bool,
+    /// The event whose hooks the turn waits for.
+    pub hooking: Option<&'static str>,
     /// The project's instruction file the model is given, by name.
     pub instructions: Option<&'static str>,
 }
@@ -179,6 +182,8 @@ pub struct HaicoView {
     pub files: mentions::Files,
     pub mention: Option<mentions::Menu>,
     pub skills: mentions::Skills,
+    /// The hooks there are where the open or the new chat is; None until the list has come.
+    pub hooks: Option<hooks::Listed>,
     /// Projects whose chats are all listed in the sidebar, by id.
     pub all_chats: HashSet<String>,
     /// Chats whose turn ended while the user looked elsewhere.
@@ -366,6 +371,7 @@ impl HaicoView {
             files: mentions::Files::default(),
             mention: None,
             skills: mentions::Skills::default(),
+            hooks: None,
             all_chats: HashSet::new(),
             unseen: HashSet::new(),
             named: false,
@@ -476,6 +482,9 @@ impl HaicoView {
             Event::Busy { chat_id, busy } => {
                 if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
                     chat.busy = busy;
+                    if !busy {
+                        chat.hooking = None;
+                    }
                     // The last row's actions come and go with it.
                     let last = chat.messages.len().saturating_sub(1);
                     self.list.remeasure_items(last..last + 1);
@@ -533,6 +542,20 @@ impl HaicoView {
             Event::Shortening { chat_id, on } => {
                 if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
                     chat.shortening = on;
+                }
+            }
+            Event::Hooking { chat_id, on } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.hooking = on;
+                }
+            }
+            Event::Hooks(listed) => {
+                // Of another project when a waiting message starts a turn there.
+                if listed.project.as_ref() == self.project_dir() {
+                    self.hooks = Some(listed);
+                }
+                if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    settings.update(cx, |_, cx| cx.notify());
                 }
             }
             Event::Compactions { chat_id, compactions, context_tokens } => {
@@ -603,6 +626,7 @@ impl HaicoView {
             Some("projects") => Some(settings::Tab::Projects),
             Some("mcp") => Some(settings::Tab::Mcp),
             Some("skills") => Some(settings::Tab::Skills),
+            Some("hooks") => Some(settings::Tab::Hooks),
             Some("general") => Some(settings::Tab::General),
             _ => None,
         };
@@ -688,6 +712,7 @@ impl HaicoView {
             compactions: chat.compactions,
             compacting: chat.compacting,
             shortening: chat.shortening,
+            hooking: chat.hooking,
             instructions: chat.instructions,
         });
         self.composer.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -1114,10 +1139,27 @@ impl HaicoView {
     pub fn open_settings(&mut self, tab: settings::Tab, window: &mut Window, cx: &mut Context<Self>) {
         // They may have been added to since the last time.
         self.list_skills();
+        self.list_hooks();
         let app = cx.entity().downgrade();
         let settings = cx.new(|cx| settings::Settings::new(self.config.clone(), &self.opts, tab, app, window, cx));
         self.settings = Some(settings.downgrade());
         settings::open(settings, window, cx);
+    }
+
+    pub fn list_hooks(&self) {
+        self.send(UiCmd::ListHooks { project: self.project_dir().cloned() });
+    }
+
+    /// The hooks where the open or the new chat is, not those of the one before it.
+    pub fn hooks_here(&self) -> Option<&hooks::Listed> {
+        self.hooks.as_ref().filter(|h| h.project.as_ref() == self.project_dir())
+    }
+
+    /// Gives the user's word on the project's hooks they are shown.
+    pub fn allow_hooks(&self, allow: bool) {
+        if let Some(hooks::Listed { project: Some(project), fingerprint, .. }) = self.hooks_here() {
+            self.send(UiCmd::AllowHooks { project: project.clone(), fingerprint: fingerprint.clone(), allow });
+        }
     }
 
     pub fn save_settings(&mut self, config: Config) {

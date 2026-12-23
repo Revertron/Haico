@@ -71,8 +71,46 @@ pub fn serve(script: Vec<Say>) -> Served {
     Served { url, asked }
 }
 
-/// Reads a request up to the end of its body, by its Content-Length.
+/// Answers one request with this, and gives the whole request as text.
+pub fn serve_http(status: &'static str, body: &'static str) -> (String, Arc<Mutex<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(String::new()));
+    let sink = got.clone();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        *sink.lock().unwrap() = String::from_utf8_lossy(&request(&mut stream)).into_owned();
+        let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    (url, got)
+}
+
+/// The command line of a hook that says this and exits with `code`. The texts are in files, or the
+/// shell would take the quotes out of JSON.
+pub fn hook_script(dir: &std::path::Path, name: &str, stdout: &str, stderr: &str, code: i32) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.out")), stdout).unwrap();
+    std::fs::write(dir.join(format!("{name}.err")), stderr).unwrap();
+    let (file, run, text) = if cfg!(windows) {
+        let text = format!("@echo off\r\ntype \"%~dp0{name}.out\"\r\ntype \"%~dp0{name}.err\" 1>&2\r\nexit /b {code}\r\n");
+        (dir.join(format!("{name}.cmd")), "", text)
+    } else {
+        let text = format!("d=$(dirname \"$0\")\ncat \"$d/{name}.out\"\ncat \"$d/{name}.err\" >&2\nexit {code}\n");
+        (dir.join(format!("{name}.sh")), "sh ", text)
+    };
+    std::fs::write(&file, text).unwrap();
+    format!("{run}\"{}\"", file.display())
+}
+
+/// The body of a request, as JSON.
 fn request_body(stream: &mut TcpStream) -> Value {
+    let request = request(stream);
+    let head = request.windows(4).position(|w| w == b"\r\n\r\n").map_or(request.len(), |head| head + 4);
+    serde_json::from_slice(&request[head..]).unwrap_or(Value::Null)
+}
+
+/// Reads a request up to the end of its body, by its Content-Length.
+fn request(stream: &mut TcpStream) -> Vec<u8> {
     let mut request = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -84,11 +122,11 @@ fn request_body(stream: &mut TcpStream) -> Value {
                 .find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
                 .unwrap_or(0);
             if request.len() >= head + 4 + length {
-                return serde_json::from_slice(&request[head + 4..]).unwrap_or(Value::Null);
+                return request;
             }
         }
         if n == 0 {
-            return Value::Null;
+            return Vec::new();
         }
     }
 }

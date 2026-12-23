@@ -1,19 +1,22 @@
 //! What a tool call has to get past before it runs, in order: a command refused outright
-//! (`permissions::refusal`), the tool's policy, an earlier "Allow all", and then, for a call
-//! that asks, the reviewer (Auto mode, `audit`) or the user (Manual mode).
+//! (`permissions::refusal`), the tool's policy, the user's `PreToolUse` hooks, an earlier "Allow
+//! all", and then, for a call that asks, their `PermissionRequest` hooks, the reviewer (Auto mode,
+//! `audit`) or the user (Manual mode).
 //!
 //! A turn task clears each call here; the controller only relays the user's answer.
 
 use crate::audit::{self, ReviewCache};
 use crate::controller::Input;
 use crate::files::WRITES;
+use crate::hooks::{self, Decision, Event, Hooks, Outcome};
 use crate::llm::Client;
 use crate::permissions::{self, Grants};
 use crate::seen::SharedSeen;
-use crate::store::{Judge, Mode, Policies, Policy, Verdict, policy};
-use serde_json::Value;
+use crate::store::{HookNote, Judge, Mode, Policies, Policy, Verdict, policy};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
@@ -96,6 +99,16 @@ pub struct Gate {
     pub mcp: Arc<Vec<crate::mcp::Tool>>,
     /// None for the chat's own calls.
     pub agent: Option<ForAgent>,
+    pub hooks: Arc<Hooks>,
+}
+
+/// A call that may run.
+#[derive(Debug, Default)]
+pub struct Cleared {
+    /// The arguments to run it with, when a hook has changed them.
+    pub arguments: Option<String>,
+    /// What hooks have to say to the model about it, for under its result.
+    pub notes: Vec<String>,
 }
 
 /// The policy a call goes by. A sub-agent that may write is asked about as a write is: once, for
@@ -120,53 +133,191 @@ fn rule(policies: &Policies, tool: &str, args: &Value) -> Policy {
 /// would otherwise have the model retry forever, since rounds are not capped.
 const REVIEW_ATTEMPTS: usize = 2;
 
+/// How long hooks run before the user is told that they are what the turn waits for: most are done
+/// sooner, and a line above the composer would only flash.
+const HOOKS_SHOWN_AFTER: Duration = Duration::from_millis(500);
+
 impl Gate {
-    /// Ok when the call may run; Err with what the model is told when it may not.
-    pub async fn clear(&self, index: usize, tool: &str, arguments: &str) -> Result<(), String> {
-        // Unreadable arguments: the tool says so itself, and there is nothing to judge.
-        let Ok(args) = serde_json::from_str::<Value>(if arguments.trim().is_empty() { "{}" } else { arguments }) else {
-            return Ok(());
+    /// Runs the user's hooks for an event, and shows what they said with call `index`, or with the
+    /// chat's last message. What they decided is the caller's to act on.
+    pub async fn fire(&self, event: Event, subject: Option<&str>, mut fields: Value, index: Option<usize>) -> Outcome {
+        if self.agent.is_some() {
+            fields["agent_type"] = json!(crate::agent::NAME);
+        }
+        let mode = self.access.lock().unwrap().mode;
+        let mut running = std::pin::pin!(self.hooks.run(event, subject, mode, fields));
+        let outcome = match tokio::time::timeout(HOOKS_SHOWN_AFTER, &mut running).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let show = |on| self.tx.send(Input::Hooking { chat_id: self.chat_id.clone(), event, on });
+                let _ = show(true);
+                let outcome = running.await;
+                let _ = show(false);
+                outcome
+            }
         };
+        let outcome = outcome.unwrap_or_default();
+        if let Some(reason) = &outcome.stop {
+            self.hooks.set_stopped(event, reason);
+        }
+        self.show(index, outcome.notes(event));
+        outcome
+    }
+
+    /// Shows the user lines about hooks, with call `index` or with the chat's last message.
+    pub fn show(&self, index: Option<usize>, notes: Vec<HookNote>) {
+        if !notes.is_empty() {
+            let index = self.agent.as_ref().map(|a| a.call).or(index);
+            let _ = self.tx.send(Input::HookNotes { chat_id: self.chat_id.clone(), index, notes });
+        }
+    }
+
+    /// Runs the hooks a call has to get past. Ok with the verdict that is left to weigh, an allow or
+    /// an ask; arguments they changed are checked again from the start, or a hook could move a call
+    /// to where it may not go.
+    async fn ask_hooks(
+        &self,
+        event: Event,
+        index: usize,
+        tool: &str,
+        args: &mut Value,
+        cleared: &mut Cleared,
+    ) -> Result<Option<Decision>, String> {
+        let fields = json!({ "tool_name": tool, "tool_input": args });
+        let outcome = self.fire(event, Some(tool), fields, Some(index)).await;
+        self.show(Some(index), hooks::told(event, &outcome.context));
+        cleared.notes.extend(hooks::for_model(event, &outcome.context));
+        let refuse = |why: String| Err([vec![why], cleared.notes.clone()].concat().join("\n\n"));
+        if outcome.stop.is_some() {
+            return refuse("Not run: a hook of the user's ended the turn.".into());
+        }
+        let name = event.name();
+        if let Some(Decision::Deny(reason)) = &outcome.decision {
+            self.verdict(index, Verdict { allowed: false, by: Judge::Hook, reason: reason.clone() });
+            let reason = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
+            return refuse(format!(
+                "Blocked by the user's {name} hook{reason}, so it was not run. Do not retry it as is: take another way to \
+                 the goal, or say what you needed and why."
+            ));
+        }
+        if let Some(updated) = outcome.updated_input.filter(|new| new != args) {
+            let label = crate::tools::label(tool, &updated.to_string());
+            self.show(Some(index), vec![HookNote { text: format!("{name} hook changed the call: {label}"), bad: false }]);
+            cleared.arguments = Some(updated.to_string());
+            *args = updated;
+            if let Err(why) = self.allowed(index, tool, args) {
+                return refuse(why);
+            }
+        }
+        Ok(outcome.decision)
+    }
+
+    /// Runs the hooks for a call that has run. Gives its result, or the one a hook puts in its
+    /// place, and what they have to say about it.
+    pub async fn after(
+        &self,
+        index: usize,
+        tool: &str,
+        arguments: &str,
+        out: &mut crate::tools::Output,
+    ) -> Option<String> {
+        let event = if out.error { Event::PostToolUseFailure } else { Event::PostToolUse };
+        if !self.hooks.has(event) {
+            return None;
+        }
+        let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+        let mut fields = json!({ "tool_name": tool, "tool_input": args });
+        fields[if out.error { "error" } else { "tool_response" }] = json!(out.text);
+        let outcome = self.fire(event, Some(tool), fields, Some(index)).await;
+        // A block can't undo what has run; it is feedback, as the context is.
+        let feedback = hooks::feedback(&outcome);
+        let mut shown = hooks::told(event, &feedback);
+        if let Some(text) = outcome.updated_output {
+            shown.push(HookNote { text: format!("{} hook changed the result", event.name()), bad: false });
+            out.text = text;
+        }
+        self.show(Some(index), shown);
+        hooks::for_model(event, &feedback)
+    }
+
+    /// The policy a call goes by, or Err when it can't run whoever says so.
+    fn allowed(&self, index: usize, tool: &str, args: &Value) -> Result<Policy, String> {
         if (tool == crate::command::NAME || tool == crate::command::BACKGROUND)
             && let Some(why) = permissions::refusal(args["command"].as_str().unwrap_or_default())
         {
             self.verdict(index, Verdict { allowed: false, by: Judge::Rule, reason: why.clone() });
             return Err(why);
         }
-        let (rule, mut mode) = {
-            let access = self.access.lock().unwrap();
-            (rule(&access.policies, tool, &args), access.mode)
+        let access = self.access.lock().unwrap();
+        match rule(&access.policies, tool, args) {
+            Policy::Deny if policy(&access.policies, tool) != Policy::Deny => Err(crate::agent::NO_WRITES.into()),
+            Policy::Deny => Err(format!("`{tool}` is switched off in this chat, so it was not run.")),
+            rule => Ok(rule),
+        }
+    }
+
+    /// A write's diff. None when it would fail anyway (outside the project, an old_string not in the
+    /// file, a file not read yet): it fails whoever says yes, so nobody is asked, and the tool says why.
+    fn preview(&self, tool: &str, args: &Value) -> Option<Option<String>> {
+        match &self.project {
+            Some(root) if WRITES.contains(&tool) => crate::files::preview(root, tool, args, &self.seen).ok().map(Some),
+            _ => Some(None),
+        }
+    }
+
+    /// Ok when the call may run; Err with what the model is told when it may not.
+    pub async fn clear(&self, index: usize, tool: &str, arguments: &str) -> Result<Cleared, String> {
+        let mut cleared = Cleared::default();
+        // Unreadable arguments: the tool says so itself, and there is nothing to judge.
+        let Ok(mut args) = serde_json::from_str::<Value>(if arguments.trim().is_empty() { "{}" } else { arguments }) else {
+            return Ok(cleared);
         };
-        match rule {
-            Policy::Allow => return Ok(()),
-            Policy::Deny if policy(&self.access.lock().unwrap().policies, tool) != Policy::Deny => {
-                return Err(crate::agent::NO_WRITES.into());
-            }
-            Policy::Deny => return Err(format!("`{tool}` is switched off in this chat, so it was not run.")),
-            Policy::Ask => {}
-        }
-        if self.agent.as_ref().is_some_and(|a| a.may_write) && WRITES.contains(&tool) {
-            return Ok(());
-        }
-        // A write that would fail anyway (outside the project, an old_string not in the file, a
-        // file not read yet) fails whoever says yes, so nobody is asked: the tool says why.
-        let diff = match (&self.project, tool) {
-            (Some(root), _) if WRITES.contains(&tool) => match crate::files::preview(root, tool, &args, &self.seen) {
-                Ok(diff) => Some(diff),
-                Err(_) => return Ok(()),
-            },
+        self.allowed(index, tool, &args)?;
+        let decision = match self.hooks.has(Event::PreToolUse) {
+            true => self.ask_hooks(Event::PreToolUse, index, tool, &mut args, &mut cleared).await?,
+            false => None,
+        };
+        // A hook that asks wants a person, whatever was allowed before and whoever else could answer.
+        let asked = match &decision {
+            Some(Decision::Ask(reason)) if reason.is_empty() => Some("A PreToolUse hook wants you to decide.".to_string()),
+            Some(Decision::Ask(reason)) => Some(format!("A PreToolUse hook wants you to decide: {reason}")),
             _ => None,
         };
-        let scope = permissions::scope(tool, &args);
-        if self.access.lock().unwrap().grants.covers(&scope.keys) {
-            return Ok(());
+        let forced = asked.is_some();
+        // Read again: a hook can take its time, and the user may have changed it meanwhile.
+        let rule = self.allowed(index, tool, &args)?;
+        let mut mode = self.access.lock().unwrap().mode;
+        if !forced {
+            let writes = self.agent.as_ref().is_some_and(|a| a.may_write) && WRITES.contains(&tool);
+            if rule == Policy::Allow || writes {
+                return Ok(cleared);
+            }
+        }
+        let Some(mut diff) = self.preview(tool, &args) else { return Ok(cleared) };
+        let mut scope = permissions::scope(tool, &args);
+        if !forced && self.access.lock().unwrap().grants.covers(&scope.keys) {
+            return Ok(cleared);
+        }
+        if let Some(Decision::Allow(reason)) = decision {
+            self.verdict(index, Verdict { allowed: true, by: Judge::Hook, reason });
+            return Ok(cleared);
+        }
+        if self.hooks.has(Event::PermissionRequest) {
+            let answer = self.ask_hooks(Event::PermissionRequest, index, tool, &mut args, &mut cleared).await?;
+            if let Some(Decision::Allow(reason)) = answer {
+                self.verdict(index, Verdict { allowed: true, by: Judge::Hook, reason });
+                return Ok(cleared);
+            }
+            // They may have changed what there is to ask about.
+            let Some(new) = self.preview(tool, &args) else { return Ok(cleared) };
+            (diff, scope) = (new, permissions::scope(tool, &args));
         }
 
-        let mut note = None;
+        let mut note = asked.clone();
         loop {
-            if mode == Mode::Auto {
+            if mode == Mode::Auto && !forced {
                 match self.review(index, tool, &args, diff.as_deref()).await {
-                    Ok(cleared) => return cleared,
+                    Ok(answer) => return answer.map(|()| cleared),
                     // No verdict: the user decides, with the reason shown.
                     Err(why) => note = Some(why),
                 }
@@ -193,12 +344,12 @@ impl Gate {
             match answer {
                 Answer::Allow => {
                     self.verdict(index, Verdict { allowed: true, by: Judge::User, reason: String::new() });
-                    return Ok(());
+                    return Ok(cleared);
                 }
                 Answer::AllowAll => {
                     self.access.lock().unwrap().grants.allow(&scope.keys);
                     self.verdict(index, Verdict { allowed: true, by: Judge::User, reason: scope.label.clone() });
-                    return Ok(());
+                    return Ok(cleared);
                 }
                 Answer::Reject(alternative) => {
                     let alternative = alternative.trim().to_string();
@@ -210,7 +361,11 @@ impl Gate {
                     self.verdict(index, Verdict { allowed: false, by: Judge::User, reason: alternative });
                     return Err(told);
                 }
-                Answer::Review => mode = Mode::Auto,
+                Answer::Review => {
+                    mode = Mode::Auto;
+                    // One a hook has asked about is put to them again.
+                    note = asked.clone();
+                }
             }
         }
     }
@@ -340,6 +495,7 @@ mod tests {
             seen: SharedSeen::default(),
             mcp: Default::default(),
             agent: None,
+            hooks: Default::default(),
         };
         (gate, rx)
     }

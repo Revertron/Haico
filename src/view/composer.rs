@@ -74,6 +74,10 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                 d.child(busy_strip("shortening", Mdi::Lightbulb, "Shortening the model's last thinking…".into(), &p))
             })
             .children(mcp_strip(view, &p))
+            .when_some(view.chat.as_ref().and_then(|c| c.hooking), |d, event| {
+                d.child(busy_strip("hooking", Mdi::Hook, format!("Waiting for a {event} hook…"), &p))
+            })
+            .children(hooks_panel(view, &p, cx))
             .when_some(view.chat.as_ref().filter(|c| shows_todos(c)), |d, chat| {
                 d.child(todo_panel(chat, view.todos_open, &p, cx))
             })
@@ -235,6 +239,61 @@ fn mcp_strip(view: &HaicoView, p: &Palette) -> Option<impl IntoElement> {
     let names: Vec<&str> = view.mcp_on().filter(starting).map(|s| s.name.as_str()).collect();
     (view.busy() && asked && !names.is_empty())
         .then(|| busy_strip("mcp-starting", Mdi::Plug, format!("Starting MCP servers: {}…", names.join(", ")), p))
+}
+
+/// A project's hooks that the user has yet to allow or leave off, each with what it runs.
+fn hooks_panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Option<impl IntoElement> {
+    let p = *p;
+    let listed = view.hooks_here().filter(|h| h.allowed.is_none() && !h.theirs.is_empty())?;
+    let rows = listed.theirs.iter().map(|hook| {
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .child(div().flex_none().text_color(p.muted).child(hook.when.clone()))
+            .child(div().min_w_0().child(hook.what.clone()))
+    });
+    let answer = |allow: bool| cx.listener(move |this: &mut HaicoView, _: &ClickEvent, _, _| this.allow_hooks(allow));
+    Some(
+        strip(&p)
+            .border_color(p.warn)
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(Mdi::Hook, 18.).flex_none().text_color(p.warn))
+                    .child(div().font_weight(FontWeight::MEDIUM).child("This project comes with hooks")),
+            )
+            .child(div().text_size(px(12.5)).text_color(p.text_2).child(
+                "Haico would run these by itself, with your rights and without asking again until .haico/hooks.json \
+                 changes. They stay off until you allow them.",
+            ))
+            .child(
+                div()
+                    .id("project-hooks")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(5.))
+                    .bg(p.panel)
+                    .text_size(px(12.5))
+                    .font_family("Cascadia Mono")
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(Button::new("allow-hooks").small().primary().label("Allow").on_click(answer(true)))
+                    .child(Button::new("leave-hooks").small().label("Leave off").on_click(answer(false))),
+            ),
+    )
 }
 
 /// A list with everything done goes away once the turn is over.

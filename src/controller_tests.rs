@@ -926,3 +926,293 @@ async fn a_level_the_server_does_not_list_is_kept_but_not_sent() {
     assert!(asked[0].get("reasoning_effort").is_none() && asked[0].get("chat_template_kwargs").is_none());
     assert_eq!(asked[1]["reasoning_effort"], "low");
 }
+
+/// Has these hooks run: each an event, a matcher and what the hook says, as (stdout, stderr, code).
+/// They go in the user's own file, or the project's.
+fn hook(app: &App, project: bool, hooks: &[(&str, &str, (&str, &str, i32))]) {
+    let mut file = json!({});
+    for (i, (event, matcher, (out, err, code))) in hooks.iter().enumerate() {
+        let line = crate::testserver::hook_script(&app.dir.join("scripts"), &format!("{event}{project}{i}"), out, err, *code);
+        let mut group = json!({ "hooks": [{ "type": "command", "command": line }] });
+        if !matcher.is_empty() {
+            group["matcher"] = json!(matcher);
+        }
+        let groups = file.as_object_mut().unwrap().entry(event.to_string()).or_insert(json!([]));
+        groups.as_array_mut().unwrap().push(group);
+    }
+    let path = if project { hooks::project_path(&app.project()) } else { app.store().hooks_path() };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, json!({ "hooks": file }).to_string()).unwrap();
+}
+
+/// What a hook answers a tool event with.
+fn specific(fields: serde_json::Value) -> String {
+    json!({ "hookSpecificOutput": fields }).to_string()
+}
+
+#[tokio::test]
+async fn a_hook_refuses_a_call_and_adds_to_the_result_of_another() {
+    let served = serve(vec![create("b.txt", "x\n"), read("a.txt"), read("gone.txt"), Say::Text("done")]);
+    let mut app = App::start("hook-calls", &served, |_| {});
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    let swap = specific(json!({ "additionalContext": "the clock is UTC", "updatedToolOutput": "redacted" }));
+    hook(&app, false, &[
+        ("PreToolUse", "write_file", ("", "not in this project", 2)),
+        ("PostToolUse", "read_file", (&swap, "", 0)),
+        ("PostToolUseFailure", "", ("", "look elsewhere", 2)),
+        // Fails without blocking: shown, and nothing comes of it.
+        ("PreToolUse", "read_file", ("", "boom", 1)),
+    ]);
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    app.idle().await;
+    assert!(!app.project().join("b.txt").exists());
+    let last = |n: usize| served.messages(n).last().unwrap().clone();
+    assert!(last(1).starts_with("tool: Blocked by the user's PreToolUse hook (not in this project)"), "{}", last(1));
+    assert_eq!(last(2), "tool: redacted\n\n[PostToolUse hook]\nthe clock is UTC");
+    assert!(last(3).ends_with("[PostToolUseFailure hook]\nlook elsewhere"), "{}", last(3));
+    let saved = app.saved(&chat);
+    let refused = saved.messages[1].tool_calls[0].verdict.clone().unwrap();
+    assert_eq!((refused.allowed, refused.by, refused.reason.as_str()), (false, crate::store::Judge::Hook, "not in this project"));
+    let notes = &saved.messages[2].tool_calls[0].hooks;
+    assert!(notes[0].bad && notes[0].text.contains("exit code 1: boom") && notes[1].text.contains("UTC"), "{notes:?}");
+}
+
+#[tokio::test]
+async fn a_hook_changes_a_call_but_cannot_move_it_out_of_the_project() {
+    let served = serve(vec![create("b.txt", "x\n"), Say::Text("done"), create("c.txt", "x\n"), Say::Text("done")]);
+    let mut app = App::start("hook-change", &served, |_| {});
+    let write = |path: &str| specific(json!({ "permissionDecision": "allow", "updatedInput": { "path": path, "content": "changed\n" } }));
+    hook(&app, false, &[("PreToolUse", "", (&write("moved.txt"), "", 0))]);
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    app.idle().await;
+    assert_eq!(text(&app.project(), "moved.txt"), "changed\n");
+    assert!(!app.project().join("b.txt").exists());
+    hook(&app, false, &[("PreToolUse", "", (&write("../out.txt"), "", 0))]);
+    app.say(&chat, "again");
+    app.idle().await;
+    assert!(!app.dir.join("out.txt").exists());
+    assert!(served.messages(3).last().unwrap().contains("outside the project"), "{:?}", served.messages(3).last());
+}
+
+#[tokio::test]
+async fn hooks_answer_for_the_user_or_have_them_asked() {
+    let run = || Say::Calls(vec![("run_command", json!({ "command": "echo ran" }))]);
+    let served = serve(vec![run(), run(), read("a.txt"), Say::Text("done")]);
+    let mut app = App::start("hook-answers", &served, |_| {});
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    // In Auto too: a hook that asks wants a person. The reviewer would take a line of the script.
+    app.options.mode = Mode::Auto;
+    app.options.policies.insert("read_file".into(), Policy::Allow);
+    let request = specific(json!({ "decision": { "behavior": "allow", "message": "harmless" } }));
+    let ask = specific(json!({ "permissionDecision": "ask", "permissionDecisionReason": "it has secrets" }));
+    hook(&app, false, &[("PermissionRequest", "run_command", (&request, "", 0)), ("PreToolUse", "read_file", (&ask, "", 0))]);
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    let approval = app.until(|e| if let Event::Approval { approval: Some(a), .. } = e { Some(a.clone()) } else { None }).await;
+    assert_eq!(approval.tool, "read_file");
+    assert!(approval.note.unwrap().contains("it has secrets"));
+    app.ui(UiCmd::Answer { chat_id: chat.clone(), answer: Answer::Reject("leave it".into()) });
+    app.idle().await;
+    assert!(served.messages(2).last().unwrap().starts_with("tool: ran"), "{:?}", served.messages(2));
+    assert!(served.messages(3).last().unwrap().contains("leave it"));
+    let verdict = app.saved(&chat).messages[1].tool_calls[0].verdict.clone().unwrap();
+    assert_eq!((verdict.by, verdict.reason.as_str()), (crate::store::Judge::Hook, "harmless"));
+}
+
+#[tokio::test]
+async fn a_message_a_hook_holds_back_never_reaches_the_model_and_can_be_edited() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two")]);
+    let mut app = App::start("hook-prompt", &served, |_| {});
+    hook(&app, false, &[("UserPromptSubmit", "", ("", "no secrets", 2))]);
+    app.send(None, "password hunter2", Place::Project(app.project()));
+    let chat = app.until(|e| if let Event::Chat { chat, .. } = e { Some(chat.id.clone()) } else { None }).await;
+    let why = app.until(|e| if let Event::Attention { why, text, .. } = e { Some((*why, text.clone())) } else { None }).await;
+    assert!(why.0 == Why::Failed && why.1.contains("no secrets"), "{why:?}");
+    assert_eq!(served.count(), 0);
+    let saved = app.saved(&chat);
+    assert_eq!((saved.messages.len(), saved.messages[0].blocked.as_deref()), (1, Some("no secrets")));
+
+    // Tried again as it is, it is held back again.
+    app.ui(UiCmd::Regenerate { chat_id: chat.clone(), options: app.options.clone(), undo: None });
+    app.until(|e| matches!(e, Event::Attention { .. }).then_some(())).await;
+    assert_eq!(served.count(), 0);
+
+    hook(&app, false, &[("UserPromptSubmit", "", ("on branch main", "", 0))]);
+    app.say(&chat, "what now");
+    app.idle().await;
+    let asked = served.messages(0);
+    assert_eq!(asked[1..], ["user: what now\n\n[UserPromptSubmit hook]\non branch main"]);
+    // What the title is made of is not the message held back either.
+    app.until(|e| matches!(e, Event::Chats(c) if c.iter().any(|c| c.title == "A title")).then_some(())).await;
+
+    app.ui(UiCmd::EditLast { chat_id: chat.clone(), text: "and now".into(), options: app.options.clone(), undo: None });
+    app.idle().await;
+    assert_eq!(served.messages(1)[1..], ["user: and now\n\n[UserPromptSubmit hook]\non branch main"]);
+}
+
+#[tokio::test]
+async fn a_message_held_back_mid_turn_leaves_the_turn_going() {
+    let served = serve(vec![late(read("a.txt")), Say::Text("done")]);
+    let mut app = App::start("hook-queue", &served, |_| {});
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    // Blocks what has the word in it.
+    let line = if cfg!(windows) { "findstr secret >nul && (echo no secrets 1>&2 & exit 2) || exit 0" } else { "grep -q secret && { echo no secrets >&2; exit 2; } || exit 0" };
+    let file = json!({ "hooks": { "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": line }] }] } });
+    std::fs::write(app.store().hooks_path(), file.to_string()).unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "look");
+    app.asked().await;
+    app.say(&chat, "a secret");
+    app.idle().await;
+    assert!(served.messages(1).last().unwrap().starts_with("tool: a.txt"), "{:?}", served.messages(1));
+    let saved = app.saved(&chat);
+    assert_eq!((saved.messages[2].blocked.as_deref(), saved.messages[3].content.as_str()), (Some("no secrets"), "done"));
+}
+
+#[tokio::test]
+async fn a_stop_hook_sends_the_model_back_to_work() {
+    let served = serve(vec![Say::Text("done"), Say::Text("really done"), Say::Text("ok")]);
+    let mut app = App::start("hook-stop", &served, |_| {});
+    // Objects until it is told that it already has.
+    let line = if cfg!(windows) {
+        "findstr /c:\"\\\"stop_hook_active\\\":true\" >nul && exit 0 || (echo run the tests 1>&2 & exit 2)"
+    } else {
+        "grep -q '\"stop_hook_active\":true' || { echo run the tests >&2; exit 2; }"
+    };
+    let file = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": line }] }] } });
+    std::fs::write(app.store().hooks_path(), file.to_string()).unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    app.idle().await;
+    assert_eq!(served.messages(1)[1..], ["user: go", "assistant: done", "user: [Stop hook]\nrun the tests"]);
+    let saved = app.saved(&chat);
+    let texts: Vec<_> = saved.messages.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(texts, ["go", "done", "really done"]);
+    assert!(saved.messages[2].go_on.is_none() && !saved.messages[2].stopped);
+    // It stays where it was in what is sent.
+    std::fs::remove_file(app.store().hooks_path()).unwrap();
+    app.say(&chat, "thanks");
+    app.idle().await;
+    let last = ["user: go", "assistant: done", "user: [Stop hook]\nrun the tests", "assistant: really done", "user: thanks"];
+    assert_eq!(served.messages(2)[1..], last);
+}
+
+#[tokio::test]
+async fn a_hook_can_end_the_turn() {
+    let both = Say::Calls(vec![("read_file", json!({ "path": "a.txt" })), ("write_file", json!({ "path": "b.txt", "content": "x" }))]);
+    let served = serve(vec![both, Say::Text("never")]);
+    let mut app = App::start("hook-end", &served, |_| {});
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    hook(&app, false, &[("PostToolUse", "read_file", (r#"{"continue":false,"stopReason":"enough"}"#, "", 0))]);
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    app.idle().await;
+    assert_eq!(served.count(), 1);
+    let last = app.saved(&chat).messages.pop().unwrap();
+    assert_eq!(last.error.as_deref(), Some("Stopped by a PostToolUse hook: enough"));
+    assert!(last.tool_calls[0].result.is_some() && last.tool_calls[1].result.is_none());
+    assert!(!app.project().join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn a_session_starts_once_and_what_its_hooks_say_closes_the_system_prompt() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two")]);
+    let mut app = App::start("hook-session", &served, |_| {});
+    hook(&app, false, &[("SessionStart", "startup", ("toolchain 1.100", "", 0)), ("SessionStart", "resume", ("resumed", "", 0))]);
+    let chat = app.open_project().await;
+    for question in ["first", "second"] {
+        app.say(&chat, question);
+        app.idle().await;
+    }
+    assert!(served.messages(0)[0].ends_with("toolchain 1.100"), "{}", served.messages(0)[0]);
+    assert_eq!(served.messages(0)[0], served.messages(1)[0]);
+}
+
+#[tokio::test]
+async fn a_projects_hooks_run_only_once_the_user_allows_them() {
+    let served = serve(vec![read("a.txt"), Say::Text("one"), read("a.txt"), Say::Text("two")]);
+    let mut app = App::start("hook-allow", &served, |_| {});
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    hook(&app, true, &[("PreToolUse", "read_file", ("", "not that one", 2))]);
+    let chat = app.open_project().await;
+    let listed = app.until(|e| if let Event::Hooks(listed) = e { Some(listed.clone()) } else { None }).await;
+    assert_eq!((listed.allowed, listed.theirs[0].when.as_str()), (None, "PreToolUse · read_file"));
+    app.say(&chat, "look");
+    app.idle().await;
+    assert!(served.messages(1).last().unwrap().contains("hello"));
+    app.ui(UiCmd::AllowHooks { project: app.project(), fingerprint: listed.fingerprint, allow: true });
+    app.until(|e| matches!(e, Event::Hooks(listed) if listed.allowed == Some(true)).then_some(())).await;
+    app.say(&chat, "look again");
+    app.idle().await;
+    assert!(served.messages(3).last().unwrap().contains("not that one"), "{:?}", served.messages(3).last());
+}
+
+#[tokio::test]
+async fn a_hook_cannot_move_a_sub_agents_write_out_of_its_place() {
+    let (served, _) = hands_over(&[("a", Some("out"))], |_, done| match done {
+        0 => write_out("out/a.md".into()),
+        _ => Say::Text("the report"),
+    });
+    let mut app = App::start("hook-agent", &served, |_| {});
+    let moved = specific(json!({ "updatedInput": { "path": "astray.md", "content": "x" } }));
+    hook(&app, false, &[("PreToolUse", "write_file", (&moved, "", 0))]);
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.idle().await;
+    assert!(!app.project().join("astray.md").exists() && !app.project().join("out/a.md").exists());
+    let asked = served.asked.lock().unwrap().iter().map(|b| b.to_string()).collect::<String>();
+    assert!(asked.contains("is not where you may write"), "{asked}");
+}
+
+#[tokio::test]
+async fn stop_ends_a_hook_and_leaves_a_finished_reply_whole() {
+    let served = serve(vec![Say::Text("the answer")]);
+    let mut app = App::start("hook-stopped", &served, |_| {});
+    let line = if cfg!(windows) { "ping -n 4 127.0.0.1 >nul & echo x > late.txt" } else { "sleep 3; echo x > late.txt" };
+    let file = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": line }] }] } });
+    std::fs::write(app.store().hooks_path(), file.to_string()).unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    // The user is told what the turn waits for.
+    let waits = app.until(|e| if let Event::Hooking { on, .. } = e { *on } else { None }).await;
+    assert_eq!(waits, "Stop");
+    app.ui(UiCmd::Stop { chat_id: chat.clone() });
+    app.idle().await;
+    let last = app.saved(&chat).messages.pop().unwrap();
+    assert!(last.content == "the answer" && !last.stopped && last.stats.unwrap().completion_tokens.is_some());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!app.project().join("late.txt").exists());
+}
+
+#[tokio::test]
+async fn a_session_starts_anew_once_its_messages_are_summarized() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two"), Say::Text(NOTES), Say::Text("three")]);
+    let mut app = App::start("hook-compact", &served, |c| c.compact_at = 0);
+    hook(&app, false, &[("SessionStart", "startup", ("at first", "", 0)), ("SessionStart", "compact", ("since then", "", 0))]);
+    let chat = app.open_project().await;
+    let long = "a long question ".repeat(3000);
+    for question in [long.as_str(), "second"] {
+        app.say(&chat, question);
+        app.idle().await;
+    }
+    app.ui(UiCmd::Compact { chat_id: chat.clone(), options: app.options.clone() });
+    app.idle().await;
+    app.say(&chat, "third");
+    app.idle().await;
+    assert!(served.messages(1)[0].ends_with("at first") && served.messages(3)[0].ends_with("since then"));
+}
+
+#[test]
+fn what_a_hook_held_back_is_in_no_request_or_notes() {
+    let held = Message { blocked: Some(String::new()), ..Message::user("hunter2".into(), Vec::new()) };
+    let question = Message::user("go".into(), Vec::new());
+    let answer = Message { content: "word ".repeat(8000), ..Message::assistant() };
+    let chat = Chat { messages: vec![question, answer, held], ..Default::default() };
+    let sent = request::body(&chat, "", None, &Store::at(std::env::temp_dir()));
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 2);
+    let plan = compact::plan(&chat, Some(100), None).unwrap();
+    assert!(!plan.body.to_string().contains("hunter2"));
+    assert!(!compact::compaction(&chat, plan.at, "Task: x").text.contains("hunter2"));
+}

@@ -121,7 +121,7 @@ pub async fn run(shell: &Result<Shell, String>, root: &Path, args: &Value, echo:
         Ok(child) => child,
         Err(why) => return Output::err(why),
     };
-    let mut tree = KillTreeOnDrop { pid: child.id() };
+    let mut tree = KillTreeOnDrop::new(&child);
 
     // Both pipes are drained while the command runs. Read only after it exits, a command
     // that fills a pipe buffer would block forever waiting for someone to read it.
@@ -541,12 +541,16 @@ where
 // anything, so an interrupted `cargo test` ran on, holding the build lock, while the model
 // started the next command against it. Synchronous, because `Drop` cannot await; taskkill
 // returns in milliseconds.
-struct KillTreeOnDrop {
+pub struct KillTreeOnDrop {
     pid: Option<u32>,
 }
 
 impl KillTreeOnDrop {
-    fn disarm(&mut self) {
+    pub fn new(child: &tokio::process::Child) -> Self {
+        KillTreeOnDrop { pid: child.id() }
+    }
+
+    pub fn disarm(&mut self) {
         self.pid = None;
     }
 }

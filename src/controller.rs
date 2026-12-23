@@ -9,6 +9,7 @@ use crate::changes::{self, FileChange, Undo};
 use crate::compact;
 use crate::files;
 use crate::gate::{Access, Answer, Approval, Gate, SharedAccess, Stage};
+use crate::hooks::{self, Hooks};
 use crate::llm::{self, Chunk, Client, ModelInfo};
 use crate::markdown;
 use crate::mcp::{self, McpServer};
@@ -19,7 +20,7 @@ use crate::seen::SharedSeen;
 use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{
-    AgentRun, Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
+    AgentRun, Change, Chat, Compaction, Config, Expert, Folder, HookNote, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
     Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
 };
 use crate::tasks::{self, Question};
@@ -125,6 +126,12 @@ pub enum UiCmd {
     ListSkills { project: Option<PathBuf> },
     /// Shows the folder for the user's own skills, made if need be.
     OpenSkills,
+    /// Asks for the hooks there are in this project, or without one.
+    ListHooks { project: Option<PathBuf> },
+    /// The user's word on a project's hooks, as they were shown them: `fingerprint` says which.
+    AllowHooks { project: PathBuf, fingerprint: String, allow: bool },
+    /// Opens the user's own hooks file, made if need be.
+    OpenHooks,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -191,6 +198,10 @@ pub enum Event {
     McpProbe(Result<Vec<String>, String>),
     /// All the skills there are in this project, those switched off in Settings too.
     Skills { project: Option<PathBuf>, skills: Vec<Skill> },
+    /// The hooks there are in a project or without one, and the user's word on the project's.
+    Hooks(hooks::Listed),
+    /// A chat's turn waits for hooks of this event, or no longer does.
+    Hooking { chat_id: String, on: Option<&'static str> },
     /// A chat now waits for the user's answer about a call, or no longer does.
     Approval { chat_id: String, approval: Option<Approval> },
     /// The messages waiting in a chat.
@@ -261,6 +272,8 @@ pub struct ChatView {
     pub compactions: Vec<Compaction>,
     pub compacting: bool,
     pub shortening: bool,
+    /// The event whose hooks the turn waits for.
+    pub hooking: Option<&'static str>,
     /// The project's instruction file the model is given, by name.
     pub instructions: Option<&'static str>,
 }
@@ -285,6 +298,11 @@ pub struct MessageView {
     pub tools: Vec<ToolView>,
     /// Tool calls the model is still writing out, while it streams.
     pub drafting: Vec<ToolDraft>,
+    /// Why a hook kept this message of the user's from the model.
+    pub blocked: Option<String>,
+    /// What a hook answered this reply with, for the model to go on.
+    pub go_on: Option<String>,
+    pub hooks: Vec<HookNote>,
 }
 
 /// A tool call still being generated.
@@ -314,17 +332,30 @@ pub struct ToolView {
     pub changes: Vec<Change>,
     /// The sub-agent it started, once it has.
     pub agent: Option<AgentRun>,
+    pub hooks: Vec<HookNote>,
 }
 
 pub enum Input {
     Ui(UiCmd),
     Chunk { chat_id: String, chunk: Chunk },
-    Done { chat_id: String, result: Result<(llm::Reply, Stats), String> },
-    /// A reply that called tools; they run next.
+    /// The turn is over, with its last reply (None when it came as a `Round`) or why there is none.
+    Done { chat_id: String, result: Result<Option<(llm::Reply, Stats)>, String> },
+    /// A reply the turn may go on from: it called tools, or hooks have yet to let it be the last.
     Round { chat_id: String, reply: llm::Reply, stats: Stats },
     ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String> },
     /// What the model is told with a result that was sent before this was known.
-    ToolNote { chat_id: String, index: usize, note: Option<String> },
+    ToolNote { chat_id: String, index: usize, note: String },
+    /// What hooks said, for the user: with a call, or with None the message they ran for.
+    HookNotes { chat_id: String, index: Option<usize>, notes: Vec<HookNote> },
+    /// Hooks have been running for a while, or are done.
+    Hooking { chat_id: String, event: hooks::Event, on: bool },
+    /// The `SessionStart` hooks have run, and said this for the system prompt.
+    Session { chat_id: String, context: Option<String> },
+    /// The `UserPromptSubmit` hooks have seen the first message they had not: why it is held back,
+    /// or what goes to the model with it.
+    Checked { chat_id: String, blocked: Option<String>, note: Option<String> },
+    /// The `Stop` hooks sent the model back to work with this.
+    GoOn { chat_id: String, text: String },
     /// The sub-agent of call `index` has a slot and starts.
     AgentStarted { chat_id: String, index: usize },
     /// The sub-agent of call `index` makes a call of its own, its next.
@@ -412,6 +443,10 @@ struct Turn {
     compacting: bool,
     /// The turn asks nothing: the user had the context freed.
     only_compact: bool,
+    /// The model has been asked at least once.
+    asked: bool,
+    /// The events whose hooks it waits for; several when sub-agents run side by side.
+    hooking: Vec<hooks::Event>,
 }
 
 pub struct Controller {
@@ -442,6 +477,12 @@ pub struct Controller {
     jobs: HashMap<String, crate::command::SharedJobs>,
     /// What each chat's model has read of its project's files.
     seen: HashMap<String, SharedSeen>,
+    /// Each chat's hooks, as its last turn found them.
+    hooks: HashMap<String, Arc<Hooks>>,
+    /// The chats whose `SessionStart` hooks have run since the app started.
+    sessions: HashSet<String>,
+    /// What was wrong with the hooks files when the user was last told.
+    hook_problems: Vec<String>,
     /// Messages sent while a turn ran, by chat, oldest first.
     queued: HashMap<String, Vec<Queued>>,
     next_queued: u64,
@@ -488,6 +529,9 @@ impl Controller {
             questions: HashMap::new(),
             jobs: HashMap::new(),
             seen: HashMap::new(),
+            hooks: HashMap::new(),
+            sessions: HashSet::new(),
+            hook_problems: Vec::new(),
             queued: HashMap::new(),
             next_queued: 1,
             changes_rev: 0,
@@ -574,8 +618,61 @@ impl Controller {
             }
             Input::ToolNote { chat_id, index, note } => {
                 if let Some(call) = self.running_call(&chat_id, index) {
-                    call.note = note;
+                    call.note = Some(call.note.take().map_or(note.clone(), |before| format!("{before}\n\n{note}")));
                 }
+            }
+            Input::HookNotes { chat_id, index: Some(index), notes } => {
+                let Some(call) = self.running_call(&chat_id, index) else { return };
+                call.hooks.extend(notes);
+                self.dirty_live.insert(chat_id);
+            }
+            Input::HookNotes { chat_id, index: None, notes } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                let index = unchecked(chat).unwrap_or(chat.messages.len().saturating_sub(1));
+                let Some(message) = chat.messages.get_mut(index) else { return };
+                message.hooks.extend(notes);
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_message(&chat_id, index);
+            }
+            Input::Hooking { chat_id, event, on } => {
+                let Some(turn) = self.turns.get_mut(&chat_id) else { return };
+                if on {
+                    turn.hooking.push(event);
+                } else if let Some(pos) = turn.hooking.iter().position(|e| *e == event) {
+                    turn.hooking.remove(pos);
+                }
+                let on = turn.hooking.first().map(|e| e.name());
+                self.emit(Event::Hooking { chat_id, on });
+            }
+            Input::Session { chat_id, context } => {
+                let Some(chat) = self.chat(&chat_id) else { return };
+                let changed = chat.hook_context != context;
+                chat.hook_context = context;
+                let chat = chat.clone();
+                self.sessions.insert(chat_id.clone());
+                if changed {
+                    self.save(&chat);
+                    if let Some(turn) = self.turns.get_mut(&chat_id) {
+                        turn.system = None;
+                    }
+                }
+            }
+            Input::Checked { chat_id, blocked, note } => self.checked(&chat_id, blocked, note),
+            Input::GoOn { chat_id, text } => {
+                if !self.turns.contains_key(&chat_id) {
+                    return;
+                }
+                let Some(chat) = self.chat(&chat_id) else { return };
+                if let Some(last) = chat.messages.last_mut() {
+                    last.go_on = Some(text);
+                }
+                let chat = chat.clone();
+                self.save(&chat);
+                self.emit_last_message(&chat_id, false);
             }
             Input::AgentStarted { chat_id, index } => {
                 let Some(call) = self.running_call(&chat_id, index) else { return };
@@ -741,9 +838,11 @@ impl Controller {
                 projects: self.project_list(),
             }),
             UiCmd::OpenChat { id } => {
-                if let Some(chat) = self.chats.iter().find(|c| c.id == id) {
+                if let Some(chat) = self.chats.iter().find(|c| c.id == id).cloned() {
+                    let chat = &chat;
                     self.emit(Event::Chat { chat: self.chat_view(chat), turn: false });
                     self.emit_changes(&id);
+                    self.list_hooks(chat.project.as_deref());
                 }
             }
             UiCmd::DeleteChat { id } => {
@@ -858,7 +957,9 @@ impl Controller {
                     }
                     // Freeing the context wrote no reply that could be marked as stopped.
                     if !turn.only_compact && let Some(chat) = self.chat(&chat_id) {
-                        if let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant) {
+                        // One that only waited for hooks to let it be the last is whole.
+                        let whole = |m: &Message| m.tool_calls.is_empty() && m.stats.is_some() && m.go_on.is_none();
+                        if let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant && !whole(m)) {
                             last.stopped = true;
                             last.stats = Some(Stats { duration_ms: elapsed.as_millis() as u64, model: chat.model.clone(), ..Default::default() });
                         }
@@ -876,7 +977,10 @@ impl Controller {
                     return;
                 }
                 let Some(chat) = self.chat(&chat_id) else { return };
-                let from = chat.messages.iter().rposition(|m| m.role == Role::User).map_or(0, |i| i + 1);
+                // The last question the model got, or the message a hook held back, to try it again.
+                let held = chat.messages.last().is_some_and(|m| m.blocked.is_some());
+                let asks = |m: &Message| m.role == Role::User && (held || m.blocked.is_none());
+                let from = chat.messages.iter().rposition(asks).map_or(0, |i| i + 1);
                 if !self.settle_files(&chat_id, from, undo, Then::Regenerate { options: options.clone() }) {
                     return;
                 }
@@ -886,6 +990,11 @@ impl Controller {
                 }
                 chat.truncate(from);
                 chat.todos.clear();
+                if let Some(last) = chat.messages.last_mut().filter(|m| m.blocked.is_some()) {
+                    last.blocked = None;
+                    last.unchecked = true;
+                    last.hooks.clear();
+                }
                 self.history_cut(&chat_id);
                 // The files may have changed since, by the undo for one.
                 self.read_mentions(&chat_id);
@@ -917,8 +1026,8 @@ impl Controller {
                 }
                 let Some(chat) = self.chat(&chat_id) else { return };
                 let Some(last) = chat.messages.last_mut().filter(|m| m.role == Role::Assistant) else { return };
-                if !last.tool_calls.is_empty() {
-                    // Its calls are answered, so the model is just asked again.
+                if !last.tool_calls.is_empty() || last.go_on.is_some() {
+                    // Its calls are answered, or a hook has answered it, so the model is just asked again.
                     last.stopped = false;
                     last.error = None;
                 } else if last.content.trim().is_empty() {
@@ -951,7 +1060,10 @@ impl Controller {
                 let images = chat.messages[index].images.clone();
                 chat.truncate(index);
                 chat.todos.clear();
-                chat.messages.push(Message::user(text, images));
+                chat.messages.push(Message { unchecked: true, ..Message::user(text.clone(), images) });
+                if index == 0 && let Some((first, _)) = self.untitled.get_mut(&chat_id) {
+                    *first = text;
+                }
                 self.history_cut(&chat_id);
                 self.read_mentions(&chat_id);
                 self.start_turn(&chat_id, options);
@@ -1085,6 +1197,21 @@ impl Controller {
                 let opened = std::fs::create_dir_all(&dir).and_then(|()| std::process::Command::new(program).arg(&dir).spawn());
                 if let Err(e) = opened {
                     self.toast(format!("{} can't be opened: {e}", dir.display()));
+                }
+            }
+            UiCmd::ListHooks { project } => self.list_hooks(project.as_deref()),
+            UiCmd::AllowHooks { project, fingerprint, allow } => {
+                if let Err(e) = hooks::set_word(&self.store, &project, fingerprint, allow) {
+                    self.toast(format!("Saving that failed: {e:#}"));
+                }
+                self.list_hooks(Some(&project));
+            }
+            UiCmd::OpenHooks => {
+                let path = self.store.hooks_path();
+                let made = if path.exists() { Ok(()) } else { std::fs::write(&path, "{\n  \"hooks\": {}\n}\n") };
+                let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                if let Err(e) = made.and_then(|()| std::process::Command::new(program).arg(&path).spawn()) {
+                    self.toast(format!("{} can't be opened: {e}", path.display()));
                 }
             }
             UiCmd::ProbeMcp { server, project } => {
@@ -1280,6 +1407,8 @@ impl Controller {
             crate::command::stop_all(&jobs);
         }
         self.seen.remove(id);
+        self.hooks.remove(id);
+        self.sessions.remove(id);
         self.queued.remove(id);
         self.untitled.remove(id);
         self.chats.retain(|c| c.id != id);
@@ -1447,6 +1576,10 @@ impl Controller {
             chat.title = fallback_title(&text);
             self.untitled.entry(id.clone()).or_insert((text.clone(), options.clone()));
         }
+        // The first one was held back by a hook (`checked`).
+        if let Some((first, _)) = self.untitled.get_mut(&id).filter(|(first, _)| first.is_empty()) {
+            *first = text.clone();
+        }
         // Through the queue either way, so what still waits from a stopped turn goes first.
         let queued = Queued { id: self.next_queued, text, attachments, options };
         self.next_queued += 1;
@@ -1484,13 +1617,14 @@ impl Controller {
         }
         let running = self.turns.contains_key(chat_id);
         if let Some(chat) = self.chat(chat_id) {
-            match chat.messages.last_mut().filter(|m| running && m.role == Role::User) {
+            match chat.messages.last_mut().filter(|m| running && m.role == Role::User && m.blocked.is_none()) {
                 // Sent before the turn's first request went out: part of the question still.
                 Some(question) => {
                     question.content = format!("{}\n\n{}", question.content, texts.join("\n\n"));
                     question.images.extend(images);
+                    question.unchecked = true;
                 }
-                None => chat.messages.push(Message::user(texts.join("\n\n"), images)),
+                None => chat.messages.push(Message { unchecked: true, ..Message::user(texts.join("\n\n"), images) }),
             }
         }
         self.read_mentions(chat_id);
@@ -1543,6 +1677,10 @@ impl Controller {
         if need == Need::Round && self.deliver_queue(chat_id) {
             self.emit_last_message(chat_id, false);
         }
+        if need == Need::Round && let Some(prompt) = self.to_check(chat_id) {
+            let _ = reply.send(Next::Check(prompt));
+            return;
+        }
         let window = self.chats.iter().find(|c| c.id == chat_id).and_then(|c| self.window(&c.server, &c.model));
         let Some(turn) = self.turns.get_mut(chat_id) else { return };
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
@@ -1587,6 +1725,7 @@ impl Controller {
         turn.drafts.clear();
         turn.stages.clear();
         turn.live = None;
+        turn.asked = true;
         tell_untold(chat);
         let body = request::body(chat, system, turn.expert.as_ref(), &self.store);
         chat.messages.push(Message::assistant());
@@ -1594,6 +1733,61 @@ impl Controller {
         self.save(&chat);
         self.emit_last_message(chat_id, true);
         let _ = reply.send(Next::Ask(body));
+    }
+
+    /// The first message of the user's that their hooks have yet to see, if they have any for it.
+    fn to_check(&mut self, chat_id: &str) -> Option<String> {
+        let hooked = self.hooks.get(chat_id).is_some_and(|h| h.has(hooks::Event::UserPromptSubmit));
+        let chat = self.chat(chat_id)?;
+        if !hooked {
+            chat.messages.iter_mut().for_each(|m| m.unchecked = false);
+        }
+        unchecked(chat).map(|i| chat.messages[i].content.clone())
+    }
+
+    /// The hooks have seen the message `to_check` gave. One they hold back stays in the chat, for the
+    /// user to edit; when it was all the turn had to answer, the turn is over.
+    fn checked(&mut self, chat_id: &str, blocked: Option<String>, note: Option<String>) {
+        let Some(asked) = self.turns.get(chat_id).map(|t| t.asked) else { return };
+        let Some(chat) = self.chat(chat_id) else { return };
+        let Some(index) = unchecked(chat) else { return };
+        let message = &mut chat.messages[index];
+        message.unchecked = false;
+        message.blocked = blocked.clone();
+        if let Some(note) = note.filter(|_| blocked.is_none()) {
+            message.note = Some(message.note.take().map_or(note.clone(), |before| format!("{before}\n\n{note}")));
+        }
+        let first = index == 0;
+        let left = chat.messages.iter().rev().take_while(|m| m.role == Role::User).any(|m| m.blocked.is_none());
+        let chat = chat.clone();
+        self.save(&chat);
+        self.emit_message(chat_id, index);
+        let Some(why) = blocked else { return };
+        // The files it names were read for the model, which never got them.
+        self.forget_reads(chat_id);
+        // The model must not get it as what to make a title of either.
+        if let Some((text, _)) = self.untitled.get_mut(chat_id).filter(|_| first) {
+            text.clear();
+        }
+        if asked || left {
+            return;
+        }
+        self.turns.remove(chat_id);
+        self.emit_busy(chat_id);
+        self.send_queued(chat_id);
+        if !self.turns.contains_key(chat_id) {
+            self.attention(chat_id, Why::Failed, &format!("A hook held your message back. {why}"));
+        }
+    }
+
+    /// Sends the hooks there are in a project, or without one.
+    fn list_hooks(&self, project: Option<&std::path::Path>) {
+        let (_, listed) = hooks::load(&self.store, project, self.hook_shell(), json!({}));
+        self.emit(Event::Hooks(listed));
+    }
+
+    fn hook_shell(&self) -> Result<Shell, String> {
+        self.config.hook_shell.map_or_else(|| Ok(Shell::platform_default()), Shell::resolve)
     }
 
     /// Has the last reply's thinking shortened, if the chat wants that and it is long enough.
@@ -1628,12 +1822,7 @@ impl Controller {
             chat.messages[index].short_reasoning = Some(short);
             let chat = chat.clone();
             self.save(&chat);
-            if index + 1 == chat.messages.len() {
-                self.emit_last_message(chat_id, false);
-            } else {
-                let msg = message_view(&self.store, chat_id, &chat.messages[index], false);
-                self.emit(Event::Msg { chat_id: chat_id.to_string(), index, msg, context_tokens: chat.context_tokens });
-            }
+            self.emit_message(chat_id, index);
         }
         if let Some(reply) = waiting {
             self.emit(Event::Shortening { chat_id: chat_id.to_string(), on: false });
@@ -1697,7 +1886,8 @@ impl Controller {
         // The newest chat's: who may edit and run what is decided per project, mostly.
         let options = self.chats.iter().find(|c| c.project.as_ref() == Some(&dir)).map(options_of);
         let instructions = project::instructions(&dir).map(|(name, _)| name);
-        self.emit(Event::Draft { dir, options, instructions });
+        self.emit(Event::Draft { dir: dir.clone(), options, instructions });
+        self.list_hooks(Some(&dir));
     }
 
     /// Says that a chat's turn ended or waits for the user.
@@ -1705,7 +1895,26 @@ impl Controller {
         let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
         let project = self.projects.iter().find(|p| chat.project.as_ref() == Some(&p.dir));
         let title = project.map_or(chat.title.clone(), |p| format!("{} · {}", p.name, chat.title));
-        self.emit(Event::Attention { chat_id: chat_id.to_string(), title, why, text: excerpt(text) });
+        let text = excerpt(text);
+        if let Some(hooks) = self.hooks.get(chat_id).filter(|h| h.has(hooks::Event::Notification)).cloned() {
+            let (kind, message) = match why {
+                Why::Done => ("idle_prompt", "Haico is waiting for your input".to_string()),
+                Why::Failed => ("idle_prompt", format!("The turn failed: {text}")),
+                Why::Approval => ("permission_prompt", format!("Haico needs your approval: {text}")),
+                Why::Question => ("question", format!("Haico asks you: {text}")),
+            };
+            let fields = json!({ "notification_type": kind, "title": title, "message": message });
+            let (mode, events) = (chat.mode, self.events.clone());
+            // Nothing waits for them: they make a sound or send a message somewhere.
+            tokio::spawn(async move {
+                let event = hooks::Event::Notification;
+                let outcome = hooks.run(event, Some(kind), mode, fields).await.unwrap_or_default();
+                for note in outcome.notes(event) {
+                    let _ = events.send(Event::Toast(note.text));
+                }
+            });
+        }
+        self.emit(Event::Attention { chat_id: chat_id.to_string(), title, why, text });
     }
 
     fn start_turn(&mut self, chat_id: &str, options: ChatOptions) {
@@ -1781,6 +1990,23 @@ impl Controller {
         if told || (policy(&options.policies, skills::NAME) != Policy::Deny && chat.messages.iter().any(|m| skills::named(&m.mentions))) {
             enabled.push(skills::NAME.into());
         }
+        let about = json!({
+            "session_id": chat.id,
+            "transcript_path": self.store.chat_path(&chat.id).display().to_string(),
+            "model": chat.model,
+        });
+        let (hooks, listed) = hooks::load(&self.store, chat.project.as_deref(), self.hook_shell(), about);
+        if listed.problems != self.hook_problems {
+            for problem in &listed.problems {
+                self.toast(problem.clone());
+            }
+            self.hook_problems = listed.problems.clone();
+        }
+        self.emit(Event::Hooks(listed));
+        let hooks = Arc::new(hooks);
+        self.hooks.insert(chat_id.to_string(), hooks.clone());
+        let answered = chat.messages.iter().any(|m| m.role == Role::Assistant);
+        let session = (!self.sessions.contains(chat_id)).then_some(if answered { "resume" } else { "startup" });
         let helpers = (policy(&options.policies, agent::NAME) != Policy::Deny && agent::has_tools(&enabled)).then(|| Helpers {
             chat: Chat { messages: Vec::new(), compactions: Vec::new(), todos: Vec::new(), context_tokens: None, ..chat.clone() },
             expert: expert.clone(),
@@ -1812,6 +2038,7 @@ impl Controller {
                 seen: seen.clone(),
                 mcp: Default::default(),
                 agent: None,
+                hooks,
             },
             web: self.web.clone(),
             setup: tools::Setup {
@@ -1831,6 +2058,7 @@ impl Controller {
             mcp_servers,
             mcp: self.mcp.clone(),
             ask_git: chat.project.clone().filter(|_| chat.git.is_none()),
+            session,
             loop_limit: self.config.loop_limit,
             only_compact,
         };
@@ -1852,6 +2080,8 @@ impl Controller {
                 may_compact: true,
                 compacting: false,
                 only_compact,
+                asked: false,
+                hooking: Vec::new(),
             },
         );
         self.emit_chat_list();
@@ -1893,26 +2123,37 @@ impl Controller {
         self.dirty.insert(chat_id);
     }
 
-    fn on_done(&mut self, chat_id: String, result: Result<(llm::Reply, Stats), String>) {
+    fn on_done(&mut self, chat_id: String, result: Result<Option<(llm::Reply, Stats)>, String>) {
         if !self.turns.contains_key(&chat_id) {
             return;
         }
         self.dirty.remove(&chat_id);
         let answered = result.is_ok();
         match result {
-            Ok((reply, mut stats)) => {
+            Ok(reply) => {
+                if let Some((reply, stats)) = reply {
+                    self.finish_reply(&chat_id, reply, stats);
+                }
                 // The answer's time covers the whole turn, tool rounds included, as Stop records it;
                 // the earlier rounds' messages keep their own.
-                if let Some(turn) = self.turns.get(&chat_id) {
-                    stats.duration_ms = turn.started.elapsed().as_millis() as u64;
+                let took = self.turns.get(&chat_id).map_or(0, |t| t.started.elapsed().as_millis() as u64);
+                if let Some(chat) = self.chat(&chat_id) {
+                    if let Some(stats) = chat.messages.last_mut().and_then(|m| m.stats.as_mut()) {
+                        stats.duration_ms = took;
+                    }
+                    let chat = chat.clone();
+                    self.save(&chat);
                 }
-                self.finish_reply(&chat_id, reply, stats);
-                if let Some((text, options)) = self.untitled.remove(&chat_id) {
+                if let Some((text, options)) = self.untitled.remove(&chat_id).filter(|(text, _)| !text.is_empty()) {
                     self.spawn_title(&chat_id, &text, &options);
                 }
             }
             Err(error) => {
                 if let Some(chat) = self.chat(&chat_id) {
+                    // A hook ended it before the model was asked.
+                    if chat.messages.last().is_some_and(|m| m.role == Role::User) {
+                        chat.messages.push(Message::assistant());
+                    }
                     if let Some(last) = chat.messages.last_mut() {
                         last.error = Some(error);
                     }
@@ -1988,6 +2229,15 @@ impl Controller {
         for chat_id in std::mem::take(&mut self.dirty_live) {
             self.emit_last_message(&chat_id, false);
         }
+    }
+
+    fn emit_message(&self, chat_id: &str, index: usize) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) else { return };
+        if index + 1 >= chat.messages.len() {
+            return self.emit_last_message(chat_id, false);
+        }
+        let msg = message_view(&self.store, chat_id, &chat.messages[index], false);
+        self.emit(Event::Msg { chat_id: chat_id.to_string(), index, msg, context_tokens: chat.context_tokens });
     }
 
     fn emit_last_message(&self, chat_id: &str, streaming: bool) {
@@ -2073,6 +2323,7 @@ impl Controller {
             compactions: chat.compactions.clone(),
             compacting: turn.is_some_and(|t| t.compacting),
             shortening: self.shortening.get(&chat.id).is_some_and(|s| s.waiting.is_some()),
+            hooking: turn.and_then(|t| t.hooking.first()).map(|e| e.name()),
             instructions: chat.project.as_deref().and_then(project::instructions).map(|(name, _)| name),
         }
     }
@@ -2151,7 +2402,7 @@ impl Controller {
 /// Puts what the model has yet to be told with the last thing it will read: the question, or
 /// the last tool result when a turn goes on.
 fn tell_untold(chat: &mut Chat) {
-    let Some(last) = chat.messages.last_mut() else { return };
+    let Some(last) = chat.messages.iter_mut().rev().find(|m| m.blocked.is_none()) else { return };
     let note = match last.role {
         Role::User => &mut last.note,
         Role::Assistant => match last.tool_calls.last_mut() {
@@ -2162,6 +2413,11 @@ fn tell_untold(chat: &mut Chat) {
     if let Some(untold) = chat.untold.take() {
         *note = Some(note.take().map_or(untold.clone(), |before| format!("{before}\n\n{untold}")));
     }
+}
+
+/// Where the first message is that the user's hooks have yet to see.
+fn unchecked(chat: &Chat) -> Option<usize> {
+    chat.messages.iter().position(|m| m.unchecked)
 }
 
 /// Folders show by name, case aside.
@@ -2220,9 +2476,14 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 live: None,
                 changes: c.changes.clone(),
                 agent: c.agent.clone(),
+                hooks: c.hooks.clone(),
             })
             .collect(),
         drafting: Vec::new(),
+        blocked: m.blocked.clone(),
+        // Shown to the user without the model's label for it.
+        go_on: m.go_on.as_ref().map(|text| text.strip_prefix("[Stop hook]\n").unwrap_or(text).to_string()),
+        hooks: m.hooks.clone(),
     }
 }
 

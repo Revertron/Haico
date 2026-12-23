@@ -2,6 +2,7 @@
 //! sidebar's folders (`folders.json`) in the app's data directory. A chat's images are files in
 //! `chats/<id>/`, and its messages name them.
 
+use crate::hooks::Words;
 use crate::mcp::{self, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills::{self, Skill};
@@ -190,6 +191,10 @@ pub struct Config {
     pub search: Search,
     /// The shell a project's run_command hands its command lines to.
     pub shell: ShellChoice,
+    /// The shell hooks run in; None is cmd (sh elsewhere). Not `shell`: a hook is written for one
+    /// shell, and choosing another for the model must not change what it means.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_shell: Option<ShellChoice>,
     /// How many times in a row a model may make the same call before its turn is ended; 0 lets
     /// it go on.
     pub loop_limit: u64,
@@ -244,6 +249,7 @@ impl Default for Config {
             max_image_mb: 20,
             search: Search::default(),
             shell: ShellChoice::default(),
+            hook_shell: None,
             loop_limit: DEFAULT_LOOP_LIMIT,
             compact_at: DEFAULT_COMPACT_AT,
             compress_over: DEFAULT_COMPRESS_OVER,
@@ -364,6 +370,30 @@ pub struct Message {
     /// sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<Mention>,
+    /// The user's `UserPromptSubmit` hooks have yet to see this message of theirs. Saved, or one
+    /// whose turn was stopped while they ran would go to the model unseen with the next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// Why such a hook held this message back. It stays for the user to edit, and the model never
+    /// gets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    /// What the `Stop` hooks answered this reply with, sending the model back to work. It goes out
+    /// after the reply as the user's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_on: Option<String>,
+    /// What hooks had to say, for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookNote>,
+}
+
+/// A line from a hook, or about one, under the message or the call it ran for.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HookNote {
+    pub text: String,
+    /// The hook failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bad: bool,
 }
 
 /// A file or folder named in a message with an @ (`mention.rs`), or a skill with a / (`skills.rs`).
@@ -408,6 +438,9 @@ pub struct ToolCall {
     /// The sub-agent the call started (`agent.rs`); None until it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentRun>,
+    /// What hooks had to say about it, for the user; a sub-agent's call has those of its own calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookNote>,
 }
 
 fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<Change>, D::Error> {
@@ -489,6 +522,8 @@ pub enum Judge {
     Reviewer,
     /// A command refused outright, whatever its policy (`permissions::destructive_command`).
     Rule,
+    /// One of the user's hooks (`hooks.rs`).
+    Hook,
 }
 
 impl Message {
@@ -505,6 +540,10 @@ impl Message {
             tool_calls: Vec::new(),
             note: None,
             mentions: Vec::new(),
+            unchecked: false,
+            blocked: None,
+            go_on: None,
+            hooks: Vec::new(),
         }
     }
     pub fn assistant() -> Self {
@@ -560,6 +599,9 @@ pub struct Chat {
     /// conversation again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<String>,
+    /// What the `SessionStart` hooks last said, which closes the system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_context: Option<String>,
     /// What the model still has to be told: it goes with the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untold: Option<String>,
@@ -701,6 +743,26 @@ impl Store {
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Store {
         Store { dir, home: None }
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// The user's own hooks (`hooks.rs`).
+    pub fn hooks_path(&self) -> PathBuf {
+        self.dir.join("hooks.json")
+    }
+
+    /// What the user has said of each project's hooks.
+    pub fn hook_words(&self) -> Words {
+        let text = std::fs::read_to_string(self.dir.join("hook-approvals.json")).unwrap_or_default();
+        // Unreadable, it allows nothing, and the user is asked again.
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save_hook_words(&self, words: &Words) -> Result<()> {
+        write_atomic(&self.dir.join("hook-approvals.json"), &serde_json::to_vec_pretty(words)?)
     }
 
     /// Where the user's skills for Haico go.
@@ -979,7 +1041,7 @@ impl Store {
         let _ = std::fs::remove_dir(&dir);
     }
 
-    fn chat_path(&self, id: &str) -> PathBuf {
+    pub fn chat_path(&self, id: &str) -> PathBuf {
         self.dir.join("chats").join(format!("{}.json", safe_id(id)))
     }
 

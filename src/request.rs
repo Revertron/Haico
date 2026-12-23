@@ -15,21 +15,20 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
     }
     // Notes stand for the older messages of a long conversation (`compact.rs`). They come as
     // the user's words, and with the question when one follows: many chat templates refuse
-    // two user messages in a row.
-    let (from, mut notes) = match chat.compactions.last() {
-        Some(c) => (c.at.min(chat.messages.len()), Some(c.text.as_str())),
+    // two user messages in a row. What a hook answered a reply with goes out the same way.
+    let (from, mut before) = match chat.compactions.last() {
+        Some(c) => (c.at.min(chat.messages.len()), Some(c.text.clone())),
         None => (0, None),
     };
-    let rest = &chat.messages[from..];
-    if rest.first().is_none_or(|m| m.role == Role::Assistant)
-        && let Some(notes) = notes.take()
-    {
-        messages.push(json!({ "role": "user", "content": notes }));
-    }
-    for m in rest {
+    let alone = |text: Option<String>| text.map(|text| json!({ "role": "user", "content": text }));
+    for m in chat.messages[from..].iter().filter(|m| m.blocked.is_none()) {
         match m.role {
-            Role::User => messages.push(json!({ "role": "user", "content": question(chat, m, notes.take(), store) })),
+            Role::User => {
+                let content = question(chat, m, before.take().as_deref(), store);
+                messages.push(json!({ "role": "user", "content": content }));
+            }
             Role::Assistant if !m.tool_calls.is_empty() => {
+                messages.extend(alone(before.take()));
                 messages.push(assistant(chat, m));
                 // Every call needs an answer, even one a stop cut short.
                 for call in &m.tool_calls {
@@ -42,9 +41,16 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
                 }
             }
             Role::Assistant if m.content.trim().is_empty() => {}
-            Role::Assistant => messages.push(assistant(chat, m)),
+            Role::Assistant => {
+                messages.extend(alone(before.take()));
+                messages.push(assistant(chat, m));
+            }
+        }
+        if let Some(go_on) = &m.go_on {
+            before = Some(before.map_or(go_on.clone(), |b| format!("{b}\n\n{go_on}")));
         }
     }
+    messages.extend(alone(before));
     let mut body = model_fields(chat);
     body["messages"] = json!(messages);
     if let Some(e) = expert {
@@ -88,12 +94,12 @@ pub fn model_fields(chat: &Chat) -> Value {
     body
 }
 
-/// A user message's content: its text, or its text and images; after the notes on what came
-/// before, if there are any.
-fn question(chat: &Chat, m: &Message, notes: Option<&str>, store: &Store) -> Value {
+/// A user message's content: its text, or its text and images; after what has to be said before
+/// it, if anything.
+fn question(chat: &Chat, m: &Message, before: Option<&str>, store: &Store) -> Value {
     let named = mention::for_model(&m.mentions);
     let text: Vec<&str> =
-        [notes, Some(m.content.as_str()), named.as_deref(), m.note.as_deref()].into_iter().flatten().collect();
+        [before,Some(m.content.as_str()), named.as_deref(), m.note.as_deref()].into_iter().flatten().collect();
     let text = text.join("\n\n");
     if m.images.is_empty() {
         return json!(text);

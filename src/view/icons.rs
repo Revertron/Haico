@@ -33,6 +33,7 @@ mdi! {
     Clock => "clock-outline",
     Collapse => "arrow-collapse-vertical",
     Help => "help-circle-outline",
+    Hook => "hook",
     ListChecks => "format-list-checks",
     Play => "play-outline",
     CodeBlockBraces => "code-block-braces",

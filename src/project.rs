@@ -98,6 +98,7 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
     }
     let Some(dir) = &chat.project else {
         parts.extend(skills);
+        parts.extend(chat.hook_context.clone());
         return parts.join("\n\n");
     };
 
@@ -172,6 +173,7 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
     }
     // After them, and with no word on which goes first: a skill is a way to do one kind of task.
     parts.extend(skills);
+    parts.extend(chat.hook_context.clone());
     parts.join("\n\n")
 }
 

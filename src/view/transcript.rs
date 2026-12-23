@@ -9,7 +9,7 @@ use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::mcp;
 use crate::skills;
-use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
+use crate::store::{Compaction, HookNote, Judge, Role, Stats, Verdict, dir_name};
 use crate::turn::estimate_tokens;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -187,7 +187,7 @@ fn summarized(rows: &Rows, ix: usize, n: usize) -> impl IntoElement {
 
 fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
     let Some(m) = rows.messages.get(ix) else { return div().into_any_element() };
-    let is_step = |m: &MessageView| m.role == Role::Assistant && !m.tools.is_empty();
+    let is_step = |m: &MessageView| m.role == Role::Assistant && (!m.tools.is_empty() || m.go_on.is_some());
     // A reply that used tools spans several messages; they read as one.
     let after_step = ix > 0 && m.role == Role::Assistant && rows.messages.get(ix - 1).is_some_and(|m| is_step(m));
     let (mut top, bottom) = match m.role {
@@ -279,6 +279,15 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
             }),
         ));
+    }
+    // Not a line like the others: it says that the model never got the message.
+    let held = m.blocked.as_ref().map(|why| {
+        let why = if why.is_empty() { String::new() } else { format!(": {why}") };
+        HookNote { text: format!("A hook held this message back, so the model never got it{why}"), bad: true }
+    });
+    if held.is_some() || !m.hooks.is_empty() {
+        let notes = hook_notes(rows, ix, &format!("{}:{ix}", rows.chat_id), held.iter().chain(&m.hooks));
+        body = body.child(div().flex().flex_col().items_end().mt(px(6.)).max_w(relative(0.85)).children(notes));
     }
     let last = ix + 1 == rows.messages.len();
     let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(2.)).opacity(0.).group_hover(group, |s| s.opacity(1.));
@@ -423,6 +432,10 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
     if !m.tools.is_empty() {
         body = body.child(tools(rows, ix, m, &key));
     }
+    let go_on = m.go_on.as_ref().map(|why| HookNote { text: format!("Stop hook sent the model back to work: {why}"), bad: false });
+    if go_on.is_some() || !m.hooks.is_empty() {
+        body = body.child(div().mt(px(8.)).children(hook_notes(rows, ix, &key, m.hooks.iter().chain(&go_on))));
+    }
     if m.stopped {
         body = body.child(div().mt(px(8.)).text_size(px(12.5)).text_color(p.muted).child("Stopped."));
     }
@@ -431,8 +444,9 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
         body = body.child(changes::card(ix, changed, rows.busy, &rows.view, &p));
     }
 
-    // A message that called tools is a step of the reply; the actions go under its end.
-    if !m.streaming && (m.tools.is_empty() || m.stopped || m.error.is_some()) {
+    // A message that called tools, or that a hook answered, is a step of the reply; the actions go
+    // under its end.
+    if !m.streaming && (m.tools.is_empty() && m.go_on.is_none() || m.stopped || m.error.is_some()) {
         let last = ix + 1 == rows.messages.len();
         let mut actions = div().flex().items_center().gap(px(2.)).h(px(30.)).mt(px(12.));
         if last && !rows.busy && (m.stopped || m.error.is_some()) {
@@ -568,6 +582,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         if let Some(verdict) = &call.verdict {
             list = list.child(verdict_line(verdict, &p));
         }
+        list = list.child(div().ml(px(28.)).children(hook_notes(rows, ix, &format!("{key}:tool{i}"), call.hooks.iter())));
         if open && let Some(result) = body {
             // What a write came to is its diff; its result only says that it went through.
             let content = match change {
@@ -631,6 +646,7 @@ fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView,
     files.dedup();
     let (added, removed) = call.changes.iter().fold((0, 0), |(a, r), c| (a + c.added, r + c.removed));
     let has_body = !steps.is_empty() || call.result.is_some();
+    let notes = hook_notes(rows, ix, &key, call.hooks.iter());
     let (view, toggle_key) = (rows.view.clone(), key);
     let head = section_head(format!("tool-{ix}-{i}"), Mdi::Robot, &p)
         .max_w_full()
@@ -658,6 +674,7 @@ fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView,
     if let Some(verdict) = &call.verdict {
         card = card.child(verdict_line(verdict, &p));
     }
+    card = card.child(div().ml(px(28.)).children(notes));
     if !open || !has_body {
         return card;
     }
@@ -724,6 +741,10 @@ fn verdict_line(verdict: &Verdict, p: &Palette) -> impl IntoElement {
         (Judge::Reviewer, true) => format!("Allowed by the reviewer: {}", verdict.reason),
         (Judge::Reviewer, false) => format!("Refused by the reviewer: {}", verdict.reason),
         (Judge::Rule, _) => verdict.reason.clone(),
+        (Judge::Hook, allowed) => {
+            let done = if allowed { "Allowed by a hook" } else { "Refused by a hook" };
+            if verdict.reason.is_empty() { done.to_string() } else { format!("{done}: {}", verdict.reason) }
+        }
     };
     let (look, color) = if verdict.allowed { (Mdi::ShieldCheck, p.muted) } else { (Mdi::ShieldOff, p.danger) };
     div()
@@ -736,6 +757,36 @@ fn verdict_line(verdict: &Verdict, p: &Palette) -> impl IntoElement {
         .text_color(color)
         .child(icon(look, 14.).flex_none().mt(px(1.)))
         .child(div().min_w_0().max_w(px(620.)).child(who))
+}
+
+/// Lines of a long hook note shown until it is opened: a hook can say pages.
+const NOTE_LINES: usize = 3;
+
+/// What hooks said about a message or a call, a line each; a click shows a long one whole.
+fn hook_notes<'a>(rows: &Rows, ix: usize, key: &str, notes: impl Iterator<Item = &'a HookNote>) -> Vec<Stateful<Div>> {
+    let p = rows.p;
+    let line = |(i, note): (usize, &HookNote)| {
+        let key = format!("{key}:hook{i}");
+        let open = rows.open.contains(&key);
+        let long = note.text.lines().count() > NOTE_LINES || note.text.chars().count() > 90 * NOTE_LINES;
+        let view = rows.view.clone();
+        div()
+            .id(SharedString::from(key.clone()))
+            .flex()
+            .items_start()
+            .gap(px(6.))
+            .mb(px(4.))
+            .text_size(px(12.))
+            .text_color(if note.bad { p.danger } else { p.muted })
+            .child(icon(Mdi::Hook, 14.).flex_none().mt(px(1.)))
+            .child(div().min_w_0().max_w(px(620.)).when(!open, |d| d.line_clamp(NOTE_LINES).text_ellipsis()).child(note.text.clone()))
+            .when(long, |d| {
+                d.cursor_pointer().child(caret(open)).on_click(move |_, _, cx| {
+                    _ = view.update(cx, |this, cx| this.toggle_open(key.clone(), ix, cx));
+                })
+            })
+    };
+    notes.enumerate().map(line).collect()
 }
 
 /// A tool's icon and its verbs while running and once done.

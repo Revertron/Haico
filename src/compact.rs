@@ -138,15 +138,15 @@ pub fn compaction(chat: &Chat, at: usize, notes: &str) -> Compaction {
         "[haico] The conversation so far was summarized to make room. These notes stand for it:\n\n{}",
         notes.trim()
     );
-    let kept = chat.messages.get(at..).unwrap_or_default();
+    let kept = chat.messages.get(at..).unwrap_or_default().iter().find(|m| m.blocked.is_none());
     if let Some(last) = question_to_keep(chat, at) {
         text.push_str(&format!("\n\nThe user's latest message, word for word:\n{}", last.content));
     }
     if !chat.todos.is_empty() {
         text.push_str(&format!("\n\nThe task list as it stands:\n{}", todo_lines(&chat.todos)));
     }
-    if kept.first().is_none_or(|m| m.role == Role::Assistant) {
-        text.push_str(match kept.is_empty() {
+    if kept.is_none_or(|m| m.role == Role::Assistant) {
+        text.push_str(match kept.is_none() {
             true => "\n\nGo on from the next step. Read a file again before you change it.",
             false => "\n\nThe latest steps follow as they happened. Read a file again before you change it.",
         });
@@ -157,7 +157,7 @@ pub fn compaction(chat: &Chat, at: usize, notes: &str) -> Compaction {
 /// The user's latest message, when it is among those before `at`: it is what the model works
 /// on, so it goes along word for word.
 fn question_to_keep(chat: &Chat, at: usize) -> Option<&Message> {
-    let last = chat.messages.iter().rposition(|m| m.role == Role::User).filter(|&i| i < at)?;
+    let last = chat.messages.iter().rposition(|m| m.role == Role::User && m.blocked.is_none()).filter(|&i| i < at)?;
     chat.messages.get(last)
 }
 
@@ -181,10 +181,13 @@ fn first_kept(chat: &Chat, start: usize, budget: u64) -> usize {
 }
 
 /// What came after the last reply, whose tokens the server has counted: the results of its
-/// calls and the user's messages since.
+/// calls, what a hook answered it with, and the user's messages since.
 fn since_last_reply(chat: &Chat) -> u64 {
     let last = chat.messages.iter().rposition(|m| m.role == Role::Assistant);
-    let results: u64 = last.map_or(0, |i| chat.messages[i].tool_calls.iter().map(result_tokens).sum());
+    let results: u64 = last.map_or(0, |i| {
+        let reply = &chat.messages[i];
+        reply.tool_calls.iter().map(result_tokens).sum::<u64>() + pushed_back(reply)
+    });
     results + chat.messages[last.map_or(0, |i| i + 1)..].iter().map(|m| tokens(chat, m)).sum::<u64>()
 }
 
@@ -206,14 +209,23 @@ pub fn recount(chat: &mut Chat, system: &str) {
 
 /// About how many tokens a message takes in a request, tool results included.
 fn tokens(chat: &Chat, m: &Message) -> u64 {
+    if m.blocked.is_some() {
+        return 0;
+    }
     let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(c)).sum();
     let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text)).sum();
     let thoughts = request::thoughts(chat, m).map_or(0, estimate_tokens);
-    estimate_tokens(&m.content) + thoughts + named + calls
+    // A note can be long: what a hook says goes in it whole.
+    let note = m.note.as_deref().map_or(0, estimate_tokens);
+    estimate_tokens(&m.content) + thoughts + named + note + calls + pushed_back(m)
+}
+
+fn pushed_back(m: &Message) -> u64 {
+    m.go_on.as_deref().map_or(0, estimate_tokens)
 }
 
 fn result_tokens(call: &ToolCall) -> u64 {
-    estimate_tokens(call.result.as_deref().unwrap_or_default())
+    [&call.result, &call.note].into_iter().flatten().map(|text| estimate_tokens(text)).sum()
 }
 
 fn render(messages: &[Message], budget: Option<usize>) -> String {
@@ -234,6 +246,10 @@ fn render(messages: &[Message], budget: Option<usize>) -> String {
 fn render_one(m: &Message, full: bool) -> String {
     let who = if m.role == Role::User { "user" } else { "assistant" };
     let mut out = String::new();
+    // A hook has kept it from the model, which is who reads this.
+    if m.blocked.is_some() {
+        return out;
+    }
     // The reasons and the dead ends are in the thinking, and nowhere else.
     if full && !m.reasoning.trim().is_empty() {
         out.push_str(&format!("{who} (thinking): {}\n\n", m.reasoning.trim()));
@@ -252,6 +268,9 @@ fn render_one(m: &Message, full: bool) -> String {
         let result = call.result.as_deref().unwrap_or("(interrupted)");
         let shown = truncate_middle(result, if full { FULL_RESULT } else { BRIEF_RESULT });
         out.push_str(&format!("[called {}: {}]\n{shown}\n\n", call.name, arguments(call, full)));
+    }
+    if let Some(go_on) = &m.go_on {
+        out.push_str(&format!("{go_on}\n\n"));
     }
     out
 }

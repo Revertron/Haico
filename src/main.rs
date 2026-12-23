@@ -8,6 +8,7 @@ mod compact;
 mod controller;
 mod files;
 mod gate;
+mod hooks;
 mod llm;
 mod markdown;
 mod mcp;

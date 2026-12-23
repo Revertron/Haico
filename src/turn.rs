@@ -5,12 +5,13 @@
 use crate::agent::{self, Agent, Claims, Helpers, Task};
 use crate::controller::Input;
 use crate::gate::{ForAgent, Gate};
+use crate::hooks::{self, Event};
 use crate::llm::{self, Chunk, Client};
 use crate::mcp;
 use crate::store::{Policy, Stats, Store, ToolCall, policy};
 use crate::tasks;
 use crate::tools::{self, WebTools};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,9 @@ pub struct Runner {
     pub mcp: mcp::Hub,
     /// The project's folder when its git state is still to be found out.
     pub ask_git: Option<std::path::PathBuf>,
+    /// What the `SessionStart` hooks are told the turn opens, when it is the chat's first since the
+    /// app started: `startup` for a new chat, `resume` for one gone on with.
+    pub session: Option<&'static str>,
     pub loop_limit: u64,
     /// The user asked for the context to be freed: that is the whole turn.
     pub only_compact: bool,
@@ -59,6 +63,8 @@ pub enum Next {
     Ask(Value),
     /// Have notes written with this request, for the messages before `at`.
     Compact { at: usize, body: Value },
+    /// Have the `UserPromptSubmit` hooks see this message of the user's.
+    Check(String),
     /// There is nothing to free.
     Full,
 }
@@ -91,8 +97,36 @@ impl Runner {
         self.gate.mcp = self.setup.mcp.clone();
     }
 
-    /// The turn's end: its last reply, or why there is none. None when the chat is gone.
-    async fn rounds(&self) -> Option<Result<(llm::Reply, Stats), String>> {
+    /// Runs the `SessionStart` hooks; what they say goes into the system prompt.
+    async fn session_start(&self, source: &'static str) {
+        let outcome = self.gate.fire(Event::SessionStart, Some(source), json!({ "source": source }), None).await;
+        self.gate.show(None, hooks::told(Event::SessionStart, &outcome.context));
+        let context = (!outcome.context.is_empty()).then(|| outcome.context.join("\n\n"));
+        let _ = self.tx.send(Input::Session { chat_id: self.chat_id.clone(), context });
+    }
+
+    /// What the `Stop` hooks have the model go on with, if they don't let it end; `again` when they
+    /// have already sent it back in this turn, for a hook that always objects to know.
+    async fn sent_back(&self, last: &str, again: bool) -> Option<String> {
+        let fields = json!({ "stop_hook_active": again, "last_assistant_message": last });
+        let outcome = self.gate.fire(Event::Stop, None, fields, None).await;
+        let mut reasons = hooks::feedback(&outcome);
+        // As in Claude Code, context alone sends it back too.
+        if outcome.stop.is_some() || outcome.block.is_none() && reasons.is_empty() {
+            return None;
+        }
+        if reasons.is_empty() {
+            reasons.push("A hook of the user's says the work is not finished. Carry on.".into());
+        }
+        hooks::for_model(Event::Stop, &reasons)
+    }
+
+    /// The turn's end: its last reply (None when the chat has it already), or why there is none.
+    /// None when the turn is over for the controller too, as when the chat is gone.
+    async fn rounds(&self) -> Option<Result<Option<(llm::Reply, Stats)>, String>> {
+        if let Some(source) = self.session {
+            self.session_start(source).await;
+        }
         if let Some(dir) = self.ask_git.clone() {
             // Not in the controller, which would stand still for every chat meanwhile.
             let state = tokio::task::spawn_blocking(move || crate::project::git_state(&dir)).await.unwrap_or_default();
@@ -107,23 +141,32 @@ impl Runner {
         let mut guard = LoopGuard::new(self.loop_limit);
         // Set when a request was refused for its length, with the refusal, until one goes through.
         let mut refused: Option<String> = None;
+        // The Stop hooks have sent the model back to work. How often they may is theirs to say.
+        let mut sent_back = false;
         // Rounds are not capped: a last round offered no tools let models that still wanted to
         // research write their tool calls as plain text, which ended the reply as its answer.
         loop {
-            let need = if refused.is_some() { Need::Room } else { Need::Round };
-            let mut body = match self.next(need).await? {
+            let next = match refused {
+                Some(_) => self.next(Need::Room).await?,
+                None => match self.next_round().await? {
+                    Ok(next) => next,
+                    Err(why) => return Some(Err(why)),
+                },
+            };
+            let mut body = match next {
                 Next::Ask(body) => body,
                 Next::Compact { at, body } => {
                     // Room was made or it was not: either way the request is tried once more,
                     // and the server's own refusal is the honest end of it.
                     self.compact(at, body).await;
-                    match self.next(Need::Round).await? {
-                        Next::Ask(body) => body,
+                    match self.next_round().await? {
+                        Ok(Next::Ask(body)) => body,
+                        Err(why) => return Some(Err(why)),
                         // The controller compacts once in a row.
                         _ => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
                     }
                 }
-                Next::Full => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
+                _ => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
             };
             if offered {
                 body["tools"] = definitions.clone();
@@ -141,7 +184,17 @@ impl Runner {
             };
             refused = None;
             if !offered || reply.tool_calls.is_empty() {
-                return Some(Ok((reply, stats)));
+                if !self.gate.hooks.has(Event::Stop) {
+                    return Some(Ok(Some((reply, stats))));
+                }
+                // The chat gets it before the hooks run: they can take minutes, and stopped then the
+                // reply would count as cut short.
+                let last = crate::markdown::split_think(&reply.content).1.trim().to_string();
+                let _ = self.tx.send(Input::Round { chat_id: self.chat_id.clone(), reply, stats });
+                let Some(text) = self.sent_back(&last, sent_back).await else { return Some(Ok(None)) };
+                sent_back = true;
+                let _ = self.tx.send(Input::GoOn { chat_id: self.chat_id.clone(), text });
+                continue;
             }
             let calls = reply.tool_calls.clone();
             // The model can't tell how full its context is, so each result says it; the server
@@ -161,9 +214,39 @@ impl Runner {
         next.await.ok()
     }
 
+    /// What comes next, once the hooks have seen the messages that have come for it. Err when a hook
+    /// has ended the turn, with why.
+    async fn next_round(&self) -> Option<Result<Next, String>> {
+        loop {
+            if let Some(why) = self.gate.hooks.stopped() {
+                return Some(Err(why));
+            }
+            match self.next(Need::Round).await? {
+                Next::Check(prompt) => self.check(prompt).await,
+                next => return Some(Ok(next)),
+            }
+        }
+    }
+
     async fn compact(&self, at: usize, body: Value) {
         let notes = crate::compact::write(&self.client, body).await.map_err(|e| format!("{e:#}"));
+        let done = notes.is_ok();
         let _ = self.tx.send(Input::Compacted { chat_id: self.chat_id.clone(), at, notes });
+        // The server reads everything anew now anyway, so the system prompt may change.
+        if done && self.gate.hooks.has(Event::SessionStart) {
+            self.session_start("compact").await;
+        }
+    }
+
+    /// Has the `UserPromptSubmit` hooks see the user's message, before the model does.
+    async fn check(&self, prompt: String) {
+        let outcome = self.gate.fire(Event::UserPromptSubmit, None, json!({ "prompt": prompt }), None).await;
+        let blocked = outcome.block.or(outcome.stop);
+        if blocked.is_none() {
+            self.gate.show(None, hooks::told(Event::UserPromptSubmit, &outcome.context));
+        }
+        let note = hooks::for_model(Event::UserPromptSubmit, &outcome.context);
+        let _ = self.tx.send(Input::Checked { chat_id: self.chat_id.clone(), blocked, note });
     }
 
     /// The tools that only concern the user: the task list and a question. None for any other.
@@ -194,10 +277,13 @@ impl Runner {
     }
 
     /// Runs a round's calls in order, sub-agents called one after another side by side. Some when
-    /// the model is going round in circles, saying so.
+    /// the turn has to end, saying why: the model is going round in circles, or a hook says so.
     async fn run_calls(&self, calls: &[ToolCall], mut used: Option<u64>, guard: &mut LoopGuard) -> Option<String> {
         let mut next = 0;
         while let Some(call) = calls.get(next) {
+            if let Some(why) = self.gate.hooks.stopped() {
+                return Some(why);
+            }
             let index = next;
             if let Some(helpers) = self.helpers.as_ref().filter(|_| call.name == agent::NAME) {
                 next += calls[index..].iter().take_while(|c| c.name == agent::NAME).count();
@@ -206,28 +292,34 @@ impl Runner {
                 }
                 let tokens = self.run_agents(helpers, calls, index..next).await;
                 used = used.map(|n| n + tokens);
-                let note = self.note(used, (next == calls.len()).then_some(&*guard));
-                let _ = self.tx.send(Input::ToolNote { chat_id: self.chat_id.clone(), index: next - 1, note });
+                if let Some(note) = self.note(Vec::new(), used, (next == calls.len()).then_some(&*guard)) {
+                    let _ = self.tx.send(Input::ToolNote { chat_id: self.chat_id.clone(), index: next - 1, note });
+                }
                 continue;
             }
             next += 1;
             guard.observe(&call.name, &call.arguments);
+            let mut notes = Vec::new();
             let out = match self.gate.clear(index, &call.name, &call.arguments).await {
-                Ok(()) => {
+                Ok(cleared) => {
+                    let arguments = cleared.arguments.as_ref().unwrap_or(&call.arguments);
                     let (tx, chat_id) = (self.tx.clone(), self.chat_id.clone());
                     let echo: crate::command::Echo = Arc::new(move |text| {
                         let _ = tx.send(Input::ToolOutput { chat_id: chat_id.clone(), index, text });
                     });
                     let record = self.recorder(call.id.clone());
-                    match self.user_tool(&call.name, &call.arguments).await {
+                    let mut out = match self.user_tool(&call.name, arguments).await {
                         Some(out) => out,
-                        None => self.web.call(&self.setup, &call.name, &call.arguments, Some(echo), Some(record)).await,
-                    }
+                        None => self.web.call(&self.setup, &call.name, arguments, Some(echo), Some(record)).await,
+                    };
+                    notes = cleared.notes;
+                    notes.extend(self.gate.after(index, &call.name, arguments, &mut out).await);
+                    out
                 }
                 Err(refused) => tools::Output::err(refused),
             };
-            used = used.map(|n| n + estimate_tokens(&out.text));
-            let note = self.note(used, (next == calls.len()).then_some(&*guard));
+            used = used.map(|n| n + estimate_tokens(&out.text) + notes.iter().map(|t| estimate_tokens(t)).sum::<u64>());
+            let note = self.note(notes, used, (next == calls.len()).then_some(&*guard));
             let _ = self.tx.send(Input::ToolResult {
                 chat_id: self.chat_id.clone(),
                 index,
@@ -236,13 +328,13 @@ impl Runner {
                 note,
             });
         }
-        guard.stuck()
+        self.gate.hooks.stopped().or(guard.stuck())
     }
 
-    /// What goes with a call's result; `last` is given with the round's last one, which is the
-    /// last thing the model reads.
-    fn note(&self, used: Option<u64>, last: Option<&LoopGuard>) -> Option<String> {
-        let mut notes: Vec<String> = last.and_then(LoopGuard::nudge).into_iter().collect();
+    /// What goes with a call's result, after what hooks have to say of it; `last` is given with the
+    /// round's last one, which is the last thing the model reads.
+    fn note(&self, mut notes: Vec<String>, used: Option<u64>, last: Option<&LoopGuard>) -> Option<String> {
+        notes.extend(last.and_then(LoopGuard::nudge));
         notes.extend(used.zip(self.window).map(|(used, window)| context_note(used, window)));
         (!notes.is_empty()).then(|| notes.join("\n\n"))
     }
@@ -251,23 +343,39 @@ impl Runner {
     /// Gives the tokens the results take.
     async fn run_agents(&self, helpers: &Helpers, calls: &[ToolCall], range: Range<usize>) -> u64 {
         let tokens = AtomicU64::new(0);
-        let result = |index: usize, out: tools::Output| {
-            tokens.fetch_add(estimate_tokens(&out.text), Ordering::Relaxed);
+        let result = |index: usize, out: tools::Output, notes: Vec<String>| {
+            let note = (!notes.is_empty()).then(|| notes.join("\n\n"));
+            tokens.fetch_add(estimate_tokens(&out.text) + note.as_deref().map_or(0, estimate_tokens), Ordering::Relaxed);
             let (chat_id, text, error) = (self.chat_id.clone(), out.text, out.error);
-            let _ = self.tx.send(Input::ToolResult { chat_id, index, text, error, note: None });
+            let _ = self.tx.send(Input::ToolResult { chat_id, index, text, error, note });
         };
         // All are cleared before any starts, so the user can answer for them and walk away.
         let mut tasks = Vec::new();
         for index in range {
-            let call = &calls[index];
-            let cleared = match Task::read(index, call, &self.setup) {
-                Ok(task) => self.gate.clear(index, &call.name, &call.arguments).await.map(|()| task),
+            let mut call = calls[index].clone();
+            // A hook has ended the turn: what it leaves out shows as not run.
+            if self.gate.hooks.stopped().is_some() {
+                break;
+            }
+            let cleared = match Task::read(index, &call, &self.setup) {
+                Ok(task) => self.gate.clear(index, &call.name, &call.arguments).await.map(|cleared| (task, cleared)),
                 Err(why) => Err(why),
             };
+            // Read again when a hook has changed it, for the places it may write to.
+            let cleared = cleared.and_then(|(task, cleared)| match cleared.arguments {
+                Some(arguments) => {
+                    call.arguments = arguments;
+                    Task::read(index, &call, &self.setup).map(|task| (task, cleared.notes))
+                }
+                None => Ok((task, cleared.notes)),
+            });
             match cleared {
-                Ok(task) => tasks.push(task),
-                Err(why) => result(index, tools::Output::err(why)),
+                Ok((task, notes)) => tasks.push((task, notes, call.arguments)),
+                Err(why) => result(index, tools::Output::err(why), Vec::new()),
             }
+        }
+        if self.gate.hooks.stopped().is_some() {
+            return tokens.into_inner();
         }
         // Not waited for: the slots take the new number whenever it comes.
         if let Some(server) = helpers.ask.clone().filter(|_| !tasks.is_empty()) {
@@ -283,10 +391,14 @@ impl Runner {
         }
         let claims = Claims::default();
         let (result, claims) = (&result, &claims);
-        let running = tasks.into_iter().map(|task| async move {
-            let _slot = helpers.slots.take().await;
-            let _ = self.tx.send(Input::AgentStarted { chat_id: self.chat_id.clone(), index: task.index });
-            result(task.index, self.agent(helpers, &task, claims).run().await);
+        let running = tasks.into_iter().map(|(task, mut notes, arguments)| async move {
+            let mut out = {
+                let _slot = helpers.slots.take().await;
+                let _ = self.tx.send(Input::AgentStarted { chat_id: self.chat_id.clone(), index: task.index });
+                self.agent(helpers, &task, claims).run().await
+            };
+            notes.extend(self.gate.after(task.index, agent::NAME, &arguments, &mut out).await);
+            result(task.index, out, notes);
         });
         agent::together(running.collect()).await;
         tokens.load(Ordering::Relaxed)

@@ -3,6 +3,7 @@
 
 use super::{HaicoView, Mdi, Palette, format_tokens, icon, palette};
 use crate::controller::{ChatOptions, UiCmd};
+use crate::hooks::Shown;
 use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
@@ -25,16 +26,18 @@ pub enum Tab {
     Web,
     Mcp,
     Skills,
+    Hooks,
     Projects,
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 7] = [
+const TABS: [(Tab, &str, Mdi); 8] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
     (Tab::Mcp, "MCP", Mdi::Plug),
     (Tab::Skills, "Skills", Mdi::School),
+    (Tab::Hooks, "Hooks", Mdi::Hook),
     (Tab::Projects, "Projects", Mdi::CodeBlockBraces),
     (Tab::General, "General", Mdi::Cog),
 ];
@@ -175,6 +178,7 @@ pub struct Settings {
     expert_scroll: ScrollHandle,
     mcp_scroll: ScrollHandle,
     skills_scroll: ScrollHandle,
+    hooks_scroll: ScrollHandle,
     fields: Fields,
     app: WeakEntity<HaicoView>,
     _subscriptions: Vec<Subscription>,
@@ -301,6 +305,7 @@ impl Settings {
             expert_scroll: ScrollHandle::new(),
             mcp_scroll: ScrollHandle::new(),
             skills_scroll: ScrollHandle::new(),
+            hooks_scroll: ScrollHandle::new(),
             fields,
             app,
             _subscriptions: subscriptions,
@@ -508,6 +513,7 @@ impl Render for Settings {
             Tab::Web => self.web(&p, cx).into_any_element(),
             Tab::Mcp => self.mcp(&p, cx).into_any_element(),
             Tab::Skills => self.skills(&p, cx).into_any_element(),
+            Tab::Hooks => self.hooks(&p, cx).into_any_element(),
             Tab::Projects => self.projects(&p, cx).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
@@ -858,6 +864,89 @@ impl Settings {
             .collect();
         let form = form().pr(px(16.)).child(note(intro, &p)).child(note(&count, &p)).child(buttons).children(rows);
         scrolled("skills", &self.skills_scroll, form)
+    }
+
+    /// The hooks there are where the open chat is, and the user's word on the project's.
+    fn hooks(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *p;
+        let listed = self.app.upgrade().and_then(|a| a.read(cx).hooks_here().cloned()).unwrap_or_default();
+        let button = |id: &'static str, label: &'static str, run: fn(&mut HaicoView)| {
+            Button::new(id).small().label(label).on_click(cx.listener(move |this, _, _, cx| {
+                _ = this.app.update(cx, |app, _| run(app));
+            }))
+        };
+        let heading = |text: &str| div().mt(px(8.)).font_weight(FontWeight::MEDIUM).child(text.to_string());
+        let rows = |hooks: &[Shown], on: bool| -> Vec<Div> {
+            let row = |hook: &Shown| {
+                div()
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(p.border)
+                    .when(!on, |d| d.opacity(0.55))
+                    .child(div().text_size(px(12.5)).text_color(p.text_2).child(hook.when.clone()))
+                    .child(div().text_size(px(12.5)).font_family("Cascadia Mono").child(hook.what.clone()))
+            };
+            hooks.iter().map(row).collect()
+        };
+        let allowed = listed.allowed == Some(true);
+        let theirs = (!listed.theirs.is_empty()).then(|| {
+            let (says, act) = match allowed {
+                true => ("They run in this project's chats.", button("hooks-off", "Turn off", |app| app.allow_hooks(false))),
+                false => ("They are off: allow them only if you trust them.", button("hooks-on", "Allow", |app| app.allow_hooks(true))),
+            };
+            div()
+                .child(heading("From this project"))
+                .child(div().flex().items_center().gap(px(10.)).my(px(4.)).child(act).child(note(says, &p)))
+                .children(rows(&listed.theirs, allowed))
+        });
+        let form = form()
+            .pr(px(16.))
+            .child(note(
+                "A hook is a command of yours that Haico runs at a fixed point: before or after a tool call, when you send a \
+                 message, when the model wants to stop. It can add to what the model knows, change a call, or refuse it. The \
+                 file has Claude Code's format; the tools go by Haico's names, such as run_command and edit_file. Your own \
+                 hooks run in every chat, a project's come from its .haico/hooks.json. Changes count from the next message.",
+                &p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .my(px(6.))
+                    .child(button("open-hooks", "Open hooks.json", |app| app.send(UiCmd::OpenHooks)))
+                    .child(button("reload-hooks", "Look again", |app| app.list_hooks())),
+            )
+            .child(field(
+                "Shell for hooks",
+                segmented(
+                    "hook-shell",
+                    &[("cmd", "cmd"), ("powershell", "PowerShell"), ("bash", "bash")],
+                    match self.draft.hook_shell {
+                        None | Some(ShellChoice::Cmd | ShellChoice::Sh) => "cmd",
+                        Some(ShellChoice::Powershell) => "powershell",
+                        Some(ShellChoice::Bash | ShellChoice::Auto) => "bash",
+                    },
+                    &p,
+                    cx,
+                    |this, v| {
+                        this.draft.hook_shell = match v {
+                            "powershell" => Some(ShellChoice::Powershell),
+                            "bash" => Some(ShellChoice::Bash),
+                            _ => None,
+                        }
+                    },
+                ),
+                Some("Set apart from the model's shell, so that changing that one doesn't break your hooks."),
+                &p,
+            ))
+            .children(listed.problems.iter().map(|problem| {
+                div().py(px(3.)).text_size(px(12.5)).text_color(p.danger).child(problem.clone())
+            }))
+            .child(heading("Yours"))
+            .when(listed.own.is_empty(), |d| d.child(note("None yet.", &p)))
+            .children(rows(&listed.own, true))
+            .children(theirs);
+        scrolled("hooks", &self.hooks_scroll, form)
     }
 
     fn general(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
