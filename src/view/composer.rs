@@ -981,7 +981,9 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             };
             let mut menu = div().w(px(360.)).flex().flex_col();
             if list.len() > MODEL_SEARCH_FROM {
-                menu = menu.child(div().px(px(4.)).pt(px(4.)).pb(px(6.)).child(Input::new(&this.model_search).small()));
+                menu = menu
+                    .child(div().px(px(4.)).pt(px(4.)).pb(px(10.)).child(Input::new(&this.model_search).small()))
+                    .child(menu_line(&p));
             }
             let pick = |id: String| {
                 let (view, popover) = (view.downgrade(), popover.clone());
@@ -993,7 +995,9 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
                     popover.update(cx, |s, cx| s.dismiss(window, cx));
                 }
             };
-            let mut rows = div().id("model-list").max_h(px(380.)).overflow_y_scroll().flex().flex_col();
+            // The space around the rows scrolls with them: outside the list it left a gap between
+            // the line and where a row was cut off.
+            let mut rows = div().flex().flex_col().py(px(5.));
             if query.is_empty() {
                 rows = rows
                     .child(
@@ -1011,13 +1015,14 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             }
             let shown: Vec<_> = list
                 .iter()
-                .filter(|m| query.is_empty() || m.name.to_lowercase().contains(&query) || m.id.to_lowercase().contains(&query))
+                .filter(|m| [Some(&m.name), Some(&m.id), m.publisher.as_ref()].into_iter().flatten().any(|s| s.to_lowercase().contains(&query)))
                 .collect();
             for m in &shown {
                 let mut sub: Vec<String> = [m.params.clone(), m.quant.clone()].into_iter().flatten().collect();
                 if let Some(n) = this.config.window(&server, &m.id).or(m.context_length) {
                     sub.push(format!("{} ctx", format_tokens(n)));
                 }
+                sub.extend(m.publisher.clone());
                 let sub = if sub.is_empty() && m.name != m.id { m.id.clone() } else { sub.join(" · ") };
                 let mut title = div().flex().items_center().gap(px(6.)).child(m.name.clone());
                 if m.loaded {
@@ -1035,7 +1040,9 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
             if !loading && error.is_none() && shown.is_empty() {
                 rows = rows.child(menu_note("No models.", false, &p));
             }
-            menu = menu.child(rows).child(menu_sep(&p)).child(window_row(this, cx, &p)).child(at_once_row(this, view.downgrade(), &p));
+            // Apart from the rows' own column, which would be squeezed to the height and lose its separator.
+            let rows = div().id("model-list").max_h(px(380.)).overflow_y_scroll().child(rows);
+            menu = menu.child(rows).child(menu_line(&p).mb(px(5.))).child(window_row(this, cx, &p)).child(at_once_row(this, view.downgrade(), &p));
             if query.is_empty() {
                 let view = view.downgrade();
                 menu = menu.child(menu_sep(&p)).child(
@@ -1267,5 +1274,10 @@ fn menu_note(text: &str, error: bool, p: &Palette) -> impl IntoElement {
 }
 
 fn menu_sep(p: &Palette) -> impl IntoElement {
-    div().h(px(1.)).bg(p.border).mx(px(4.)).my(px(5.))
+    menu_line(p).my(px(5.))
+}
+
+/// The line of a separator, without the space around it.
+fn menu_line(p: &Palette) -> Div {
+    div().h(px(1.)).flex_none().bg(p.border).mx(px(4.))
 }

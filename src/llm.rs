@@ -370,6 +370,7 @@ impl Client {
                     parallel: instances.iter().find_map(|i| i["config"]["parallel"].as_u64()).map(|n| n as usize),
                     params: m["params_string"].as_str().map(str::to_string),
                     quant: m["quantization"]["name"].as_str().map(str::to_string),
+                    publisher: m["publisher"].as_str().filter(|p| !p.is_empty()).map(str::to_string),
                 })
             })
             .collect();
@@ -400,6 +401,8 @@ pub struct ModelInfo {
     pub parallel: Option<usize>,
     pub params: Option<String>,
     pub quant: Option<String>,
+    /// Who published it, as LM Studio says; elsewhere the name is the id, which has it if anything does.
+    pub publisher: Option<String>,
 }
 
 /// The model of a list that answers a request naming `id`; one naming none goes to what the
