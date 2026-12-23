@@ -6,7 +6,7 @@ use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::mcp;
 use crate::skills;
-use crate::store::{Mode, Policy, Role, ServerKind, Status, policy};
+use crate::store::{Mode, Policy, Role, Status, Thoughts, policy};
 use crate::tasks::{self, Question};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -70,6 +70,9 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
             .flex()
             .flex_col()
             .when(view.chat.as_ref().is_some_and(|c| c.compacting), |d| d.child(compacting_strip(&p)))
+            .when(view.chat.as_ref().is_some_and(|c| c.shortening), |d| {
+                d.child(busy_strip("shortening", Mdi::Lightbulb, "Shortening the model's last thinking…".into(), &p))
+            })
             .children(mcp_strip(view, &p))
             .when_some(view.chat.as_ref().filter(|c| shows_todos(c)), |d, chat| {
                 d.child(todo_panel(chat, view.todos_open, &p, cx))
@@ -193,7 +196,7 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         .child(access_menu(view, &p, cx))
         .child(mcp_menu(view, &p, cx))
         .child(div().flex_1())
-        .when(effort_shown(view), |d| d.child(effort_menu(view, &p, cx)))
+        .child(thinking_menu(view, &p, cx))
         // The one that gives way: beside the changes panel a long model name pushed Send out of
         // the composer.
         .child(div().min_w_0().overflow_hidden().child(model_menu(view, cx)))
@@ -468,41 +471,75 @@ fn two_line(label: String, sub: String) -> PopupMenuItem {
     })
 }
 
-/// Only LM Studio says which models reason; other servers' models get the chip either way.
-fn effort_shown(view: &HaicoView) -> bool {
-    let lmstudio = view.config.server(&view.opts.server).is_some_and(|s| matches!(s.kind, ServerKind::Lmstudio));
-    !(lmstudio && view.current_model().is_some_and(|m| m.reasoning.is_empty()))
-}
-
-fn effort_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
-    let current = view.opts.effort.clone();
-    let label = EFFORTS.iter().find(|e| Some(e.0) == current.as_deref()).map(|e| e.1).unwrap_or("Effort");
-    let on = current.as_deref().is_some_and(|e| e != "none");
+/// How hard the model thinks, and what it is sent of that later on. Always there: a model whose
+/// server lists no levels may think all the same, and had no way to choose the second.
+fn thinking_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+    let effort = view.opts.effort.as_deref();
+    let levels = view.takes_effort();
+    let label = match EFFORTS.iter().find(|e| Some(e.0) == effort) {
+        Some(e) if levels => e.1,
+        _ if levels => "Effort",
+        _ => "Thinking",
+    };
+    let on = if levels { effort.is_some_and(|e| e != "none") } else { view.opts.thoughts != Thoughts::Drop };
+    let tip = match view.opts.thoughts {
+        Thoughts::Keep => "Thinking: how hard, and what is sent back. Earlier thinking is kept",
+        Thoughts::Compress => "Thinking: how hard, and what is sent back. Earlier thinking is compressed",
+        Thoughts::Drop => "Thinking: how hard, and what is sent back. Earlier thinking is dropped",
+    };
     let app = cx.entity().downgrade();
-    chip("effort", Mdi::Lightbulb, label)
-        .tooltip("Reasoning effort")
-        .when(on, |b| b.text_color(p.accent_text))
-        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-            let pick = |value: Option<&'static str>| {
-                let app = app.clone();
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    _ = app.update(cx, |this, cx| {
+    let trigger = chip("thinking", Mdi::Lightbulb, label).tooltip(tip).when(on, |b| b.text_color(p.accent_text));
+    Popover::new("thinking-menu").anchor(Anchor::BottomRight).trigger(trigger).content(move |_, window, cx| {
+        let p = super::palette(cx);
+        let popover = cx.entity();
+        let Some(view) = app.upgrade() else { return div() };
+        let this = view.read(cx);
+        let (effort, thoughts) = (this.opts.effort.clone(), this.opts.thoughts);
+        let over = this.config.compress_over;
+        let weak = view.downgrade();
+        let mut menu = div().w(px(320.)).flex().flex_col().child(menu_label("Reasoning effort", &p));
+        if this.takes_effort() {
+            let default = [(None, "Model default", "Nothing is sent")];
+            for (value, label, sub) in default.into_iter().chain(EFFORTS.map(|(value, label, sub)| (Some(value), label, sub))) {
+                let (weak, popover) = (weak.clone(), popover.clone());
+                let row = menu_row(format!("effort-{}", value.unwrap_or("default")), None, label, sub, &p);
+                menu = menu.child(row.child(check(effort.as_deref() == value, &p)).on_click(move |_, window, cx| {
+                    _ = weak.update(cx, |this, cx| {
                         this.opts.effort = value.map(str::to_string);
                         cx.notify();
                     });
-                }
-            };
-            menu = menu
-                .label("Reasoning effort")
-                .item(two_line("Model default".into(), "Nothing is sent".into()).checked(current.is_none()).on_click(pick(None)))
-                .separator();
-            for (value, label, sub) in EFFORTS {
-                menu = menu.item(
-                    two_line(label.into(), sub.into()).checked(current.as_deref() == Some(value)).on_click(pick(Some(value))),
-                );
+                    popover.update(cx, |s, cx| s.dismiss(window, cx));
+                }));
             }
-            menu
-        })
+        } else {
+            menu = menu.child(menu_note("LM Studio lists no levels for this model, so none is sent.", false, &p));
+        }
+        let pick = |value: Thoughts| {
+            let weak = weak.clone();
+            move |cx: &mut App| {
+                _ = weak.update(cx, |this, cx| {
+                    this.opts.thoughts = value;
+                    cx.notify();
+                });
+            }
+        };
+        let options = [(Thoughts::Keep, "Keep"), (Thoughts::Compress, "Compress"), (Thoughts::Drop, "Drop")];
+        let about = match thoughts {
+            Thoughts::Keep => "Sent back to the model with the rest of the chat. The context fills up sooner.".to_string(),
+            Thoughts::Compress => format!(
+                "From now on, thinking of {over} tokens or more is sent back as a short version. The model writes it, which \
+                 takes one more request each time."
+            ),
+            Thoughts::Drop => "Not sent back to the model. You can still read it here.".to_string(),
+        };
+        let menu = menu
+            .child(menu_sep(&p))
+            .child(menu_label("Earlier thinking", &p))
+            .child(div().px(px(10.)).pb(px(4.)).child(segmented("thoughts", &options, thoughts, px(30.), &p, pick)))
+            .child(div().px(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(p.muted).child(about));
+        let room = window.viewport_size().height - px(48.);
+        div().child(div().id("thinking-list").max_h(room).overflow_y_scroll().child(menu))
+    })
 }
 
 /// The mode and every tool's policy. The chip names the mode, since it decides who answers.

@@ -21,6 +21,18 @@ pub enum Mode {
     Auto,
 }
 
+/// What the model is sent of its thinking in earlier replies. The chat keeps all of it either way,
+/// so this can be changed at any time.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Thoughts {
+    Keep,
+    /// Long ones as a short version the model writes (`thoughts.rs`).
+    Compress,
+    #[default]
+    Drop,
+}
+
 /// What a tool call needs before it runs: nothing (Allow), an answer (Ask), or it is not
 /// offered at all (Deny).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +142,7 @@ pub struct Last {
     pub expert: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    pub thoughts: Thoughts,
     pub mode: Mode,
     pub policies: Policies,
     /// The web tools switched on before policies; read once and turned into policies by
@@ -164,6 +177,8 @@ impl Default for Search {
 
 pub const DEFAULT_LOOP_LIMIT: u64 = 5;
 pub const DEFAULT_COMPACT_AT: u64 = 80;
+/// Below this a short version saves next to nothing for the request it takes.
+pub const DEFAULT_COMPRESS_OVER: u64 = 800;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,6 +196,8 @@ pub struct Config {
     /// How full the context may get, in percent, before older messages are replaced by notes;
     /// 0 leaves that to the user.
     pub compact_at: u64,
+    /// How long a reply's thinking has to be, in tokens, for `Thoughts::Compress` to shorten it.
+    pub compress_over: u64,
     /// Tell the user of a turn that ended or needs them while they look elsewhere.
     pub notify: bool,
     pub last: Last,
@@ -229,6 +246,7 @@ impl Default for Config {
             shell: ShellChoice::default(),
             loop_limit: DEFAULT_LOOP_LIMIT,
             compact_at: DEFAULT_COMPACT_AT,
+            compress_over: DEFAULT_COMPRESS_OVER,
             notify: true,
             last: Last::default(),
             servers: vec![Server {
@@ -322,6 +340,9 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning: String,
+    /// The short version of `reasoning`, once `Thoughts::Compress` has had one written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_reasoning: Option<String>,
     /// Image file names in the chat's own folder (`chats/<id>/`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
@@ -476,6 +497,7 @@ impl Message {
             role: Role::User,
             content,
             reasoning: String::new(),
+            short_reasoning: None,
             images,
             stats: None,
             error: None,
@@ -503,6 +525,12 @@ pub struct Chat {
     /// model and sends nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The server lists no levels for the model, so `effort` is kept but not sent. Found out as a
+    /// turn starts.
+    #[serde(skip)]
+    pub no_effort: bool,
+    #[serde(default)]
+    pub thoughts: Thoughts,
     /// The on/off switch chats were saved with before the effort replaced it; read once and
     /// turned into an effort by `load_chats`.
     #[serde(default, skip_serializing)]

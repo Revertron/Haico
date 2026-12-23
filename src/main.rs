@@ -21,6 +21,7 @@ mod shell;
 mod skills;
 mod store;
 mod tasks;
+mod thoughts;
 #[cfg(test)]
 mod testserver;
 mod tools;

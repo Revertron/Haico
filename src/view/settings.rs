@@ -6,7 +6,7 @@ use crate::controller::{ChatOptions, UiCmd};
 use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
-use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
+use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
 use crate::turn::estimate_tokens;
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
@@ -162,6 +162,7 @@ struct Fields {
     image_mb: Entity<InputState>,
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
+    compress_over: Entity<InputState>,
 }
 
 pub struct Settings {
@@ -220,6 +221,7 @@ impl Settings {
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
+            compress_over: input(&DEFAULT_COMPRESS_OVER.to_string(), window, cx),
         };
 
         // Each field writes into the draft as it is typed in.
@@ -251,6 +253,7 @@ impl Settings {
         watch(&fields.compact_at, |s, v| {
             s.draft.compact_at = v.trim().trim_end_matches('%').parse().map_or(DEFAULT_COMPACT_AT, |n: u64| n.min(100))
         });
+        watch(&fields.compress_over, |s, v| s.draft.compress_over = v.trim().parse().unwrap_or(DEFAULT_COMPRESS_OVER));
         for (knob, state) in SAMPLING.iter().zip(&fields.sampling) {
             subscriptions.push(cx.subscribe(state, |this: &mut Settings, state, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
@@ -392,6 +395,7 @@ impl Settings {
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
+        set(&f.compress_over, self.draft.compress_over.to_string(), window, cx);
     }
 
     /// Whether a sampling field holds text that isn't the number it takes.
@@ -886,6 +890,15 @@ impl Settings {
                 Some(
                     "When a turn finishes, fails or waits for you: from Windows while you are in another program, in the \
                      window while you are in another chat.",
+                ),
+                p,
+            ))
+            .child(field(
+                "Compress thinking from this many tokens",
+                Input::new(&self.fields.compress_over),
+                Some(
+                    "In chats whose Thinking menu says Compress. Shorter thinking is sent back whole: a short version would \
+                     save little for the extra request it takes.",
                 ),
                 p,
             ))

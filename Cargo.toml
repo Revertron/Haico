@@ -26,7 +26,7 @@ reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "brotli", "
 # web_search parses result pages; web_get turns a page into reader-mode text (from haico).
 scraper = "0.29"
 ego-tree = "0.11"
-html2text = "0.17.1"
+html2text = "0.17.4"
 dom_smoothie = "0.20.0"
 # The client side of MCP: servers that run as a child process, and ones at a URL.
 rmcp = { version = "3.12.1", default-features = false, features = [
@@ -48,7 +48,7 @@ ignore = "0.4.33"
 globset = "0.4.20"
 regex = "1.13"
 # The diff of a write or an edit, which the user approves and the reviewer judges.
-similar = "3.2.1"
+similar = "3.3.0"
 
 [target.'cfg(windows)'.dependencies]
 # The window's HWND, for coloring its title bar; the version GPUI uses.

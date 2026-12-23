@@ -68,7 +68,7 @@ pub struct Plan {
 pub fn plan(chat: &Chat, limit: Option<u64>, window: Option<u64>) -> Option<Plan> {
     let start = chat.compactions.last().map_or(0, |c| c.at);
     let at = first_kept(chat, start, limit.map_or(KEEP_TOKENS, |l| l / KEEP_SHARE));
-    let mut freed: u64 = chat.messages[start..at].iter().map(tokens).sum();
+    let mut freed: u64 = chat.messages[start..at].iter().map(|m| tokens(chat, m)).sum();
     if let Some(question) = question_to_keep(chat, at) {
         freed = freed.saturating_sub(estimate_tokens(&question.content));
     }
@@ -170,7 +170,7 @@ fn first_kept(chat: &Chat, start: usize, budget: u64) -> usize {
     let mut steps = 0;
     for i in (start..messages.len()).rev() {
         let unanswered = i + 1 == messages.len() && messages[i].role == Role::User;
-        used += tokens(&messages[i]);
+        used += tokens(chat, &messages[i]);
         if !unanswered && (used > budget || steps == KEEP_STEPS) {
             break;
         }
@@ -185,7 +185,7 @@ fn first_kept(chat: &Chat, start: usize, budget: u64) -> usize {
 fn since_last_reply(chat: &Chat) -> u64 {
     let last = chat.messages.iter().rposition(|m| m.role == Role::Assistant);
     let results: u64 = last.map_or(0, |i| chat.messages[i].tool_calls.iter().map(result_tokens).sum());
-    results + chat.messages[last.map_or(0, |i| i + 1)..].iter().map(tokens).sum::<u64>()
+    results + chat.messages[last.map_or(0, |i| i + 1)..].iter().map(|m| tokens(chat, m)).sum::<u64>()
 }
 
 /// About how many tokens the next request takes.
@@ -196,7 +196,7 @@ pub fn used(chat: &Chat, system: &str) -> u64 {
 fn estimated(chat: &Chat, system: &str) -> u64 {
     let (at, notes) = chat.compactions.last().map_or((0, 0), |c| (c.at, estimate_tokens(&c.text)));
     let messages = chat.messages.get(at..).unwrap_or_default();
-    estimate_tokens(system) + notes + messages.iter().map(tokens).sum::<u64>()
+    estimate_tokens(system) + notes + messages.iter().map(|m| tokens(chat, m)).sum::<u64>()
 }
 
 /// The meter's figure once notes have replaced messages; the server's comes with the next reply.
@@ -205,10 +205,11 @@ pub fn recount(chat: &mut Chat, system: &str) {
 }
 
 /// About how many tokens a message takes in a request, tool results included.
-fn tokens(m: &Message) -> u64 {
+fn tokens(chat: &Chat, m: &Message) -> u64 {
     let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(c)).sum();
     let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text)).sum();
-    estimate_tokens(&m.content) + named + calls
+    let thoughts = request::thoughts(chat, m).map_or(0, estimate_tokens);
+    estimate_tokens(&m.content) + thoughts + named + calls
 }
 
 fn result_tokens(call: &ToolCall) -> u64 {

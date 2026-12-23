@@ -20,11 +20,12 @@ use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{
     AgentRun, Change, Chat, Compaction, Config, Expert, Folder, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
-    Store, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
+    Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
 };
 use crate::tasks::{self, Question};
+use crate::thoughts;
 use crate::tools::{self, WebTools};
-use crate::turn::{Need, Next, Runner};
+use crate::turn::{Need, Next, Runner, estimate_tokens};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -132,6 +133,7 @@ pub struct ChatOptions {
     pub model: String,
     pub expert: String,
     pub effort: Option<String>,
+    pub thoughts: Thoughts,
     pub mode: Mode,
     /// Each tool's policy where it isn't the default.
     pub policies: Policies,
@@ -199,6 +201,8 @@ pub enum Event {
     Question { chat_id: String, question: Option<Question> },
     /// Notes on the older messages are being written, or no longer are.
     Compacting { chat_id: String, on: bool },
+    /// The next request waits for the last reply's thinking to be shortened, or no longer does.
+    Shortening { chat_id: String, on: bool },
     Compactions { chat_id: String, compactions: Vec<Compaction>, context_tokens: Option<u64> },
     /// The files the chat has changed. Worked out on the side, so a list can arrive after a
     /// newer one: the higher `rev` counts.
@@ -256,6 +260,7 @@ pub struct ChatView {
     pub todos: Vec<Todo>,
     pub compactions: Vec<Compaction>,
     pub compacting: bool,
+    pub shortening: bool,
     /// The project's instruction file the model is given, by name.
     pub instructions: Option<&'static str>,
 }
@@ -266,6 +271,8 @@ pub struct MessageView {
     /// The answer, without an inline `<think>` preamble.
     pub text: String,
     pub reasoning: String,
+    /// The short version the model is sent instead, where there is one.
+    pub short_reasoning: Option<String>,
     /// Reasoning is being written and no answer has started yet.
     pub thinking: bool,
     pub streaming: bool,
@@ -327,6 +334,8 @@ pub enum Input {
     NextRound { chat_id: String, need: Need, reply: oneshot::Sender<Next> },
     /// The notes for the messages before `at`, or why there are none.
     Compacted { chat_id: String, at: usize, notes: Result<String, String> },
+    /// The short version of a reply's thinking; None when none could be made.
+    Shortened { chat_id: String, thoughts: String, short: Option<String> },
     /// A turn that only freed the context is over.
     Freed { chat_id: String },
     /// The model set its task list.
@@ -369,6 +378,16 @@ struct Queued {
     options: ChatOptions,
 }
 
+/// A reply's thinking being shortened, on the side: the reply's tools run meanwhile, and after a
+/// turn's last reply the user reads.
+struct Shortening {
+    thoughts: String,
+    task: tokio::task::JoinHandle<()>,
+    /// The round that waits for it. Sent with the whole thinking first, the short version would
+    /// change what the server has already read.
+    waiting: Option<oneshot::Sender<Next>>,
+}
+
 struct Turn {
     task: tokio::task::JoinHandle<()>,
     started: Instant,
@@ -407,6 +426,8 @@ pub struct Controller {
     /// only once the reply is done, so the request neither races the model's loading nor
     /// shares the GPU with the reply and skews its speed.
     untitled: HashMap<String, (String, ChatOptions)>,
+    /// Each chat's last reply whose thinking is being shortened.
+    shortening: HashMap<String, Shortening>,
     dirty: HashSet<String>,
     /// Chats whose running command printed more since the last flush.
     dirty_live: HashSet<String>,
@@ -436,6 +457,8 @@ pub struct Controller {
     context_lengths: HashMap<(String, String), u64>,
     /// The requests a model takes at once by (server, model id), where the server has said so.
     parallel: HashMap<(String, String), usize>,
+    /// The models whose server lists no reasoning levels for them (`ModelInfo::no_effort`).
+    no_effort: HashSet<(String, String)>,
     /// Each model's room for sub-agents, shared by all chats.
     slots: HashMap<(String, String), Arc<Slots>>,
 }
@@ -457,6 +480,7 @@ impl Controller {
             projects,
             turns: HashMap::new(),
             untitled: HashMap::new(),
+            shortening: HashMap::new(),
             dirty: HashSet::new(),
             dirty_live: HashSet::new(),
             access: HashMap::new(),
@@ -475,6 +499,7 @@ impl Controller {
             mcp,
             context_lengths: HashMap::new(),
             parallel: HashMap::new(),
+            no_effort: HashSet::new(),
             slots: HashMap::new(),
         }
     }
@@ -623,6 +648,7 @@ impl Controller {
             }
             Input::NextRound { chat_id, need, reply } => self.next_round(&chat_id, need, reply),
             Input::Compacted { chat_id, at, notes } => self.compacted(&chat_id, at, notes),
+            Input::Shortened { chat_id, thoughts, short } => self.shortened(&chat_id, &thoughts, short),
             Input::Freed { chat_id } => {
                 if self.turns.remove(&chat_id).is_some() {
                     self.emit_busy(&chat_id);
@@ -677,6 +703,10 @@ impl Controller {
             }
             Input::Models { server, result } => match result {
                 Ok(models) => {
+                    self.no_effort.retain(|(of, _)| *of != server);
+                    let unnamed = llm::answering(&models, "").filter(|m| m.no_effort).map(|_| String::new());
+                    let without = models.iter().filter(|m| m.no_effort).map(|m| m.id.clone()).chain(unnamed);
+                    self.no_effort.extend(without.map(|id| (server.clone(), id)));
                     for m in &models {
                         if let Some(n) = m.context_length {
                             self.context_lengths.insert((server.clone(), m.id.clone()), n);
@@ -819,6 +849,7 @@ impl Controller {
             UiCmd::Send { chat_id, text, attachments, options, place } => self.send(chat_id, text, attachments, options, place),
             UiCmd::Stop { chat_id } => {
                 self.stop_asking(&chat_id);
+                self.stop_shortening(&chat_id);
                 if let Some(turn) = self.turns.remove(&chat_id) {
                     turn.task.abort();
                     let elapsed = turn.started.elapsed();
@@ -1155,6 +1186,16 @@ impl Controller {
         }
     }
 
+    /// Gives up shortening a chat's last thinking, which is then sent as it is.
+    fn stop_shortening(&mut self, chat_id: &str) {
+        if let Some(shortening) = self.shortening.remove(chat_id) {
+            shortening.task.abort();
+            if shortening.waiting.is_some() {
+                self.emit(Event::Shortening { chat_id: chat_id.to_string(), on: false });
+            }
+        }
+    }
+
     /// Part of the history is gone from what the model is sent, so the files it read there
     /// have to be read again before they are replaced.
     fn forget_reads(&self, chat_id: &str) {
@@ -1166,6 +1207,12 @@ impl Controller {
     /// Messages were removed from a chat, with what they read and the changes they made.
     fn history_cut(&mut self, chat_id: &str) {
         self.forget_reads(chat_id);
+        // Of a reply that may be gone now, and the next turn would wait for it.
+        if let Some(shortening) = self.shortening.get(chat_id)
+            && self.chats.iter().any(|c| c.id == chat_id && !c.messages.iter().any(|m| m.reasoning == shortening.thoughts))
+        {
+            self.stop_shortening(chat_id);
+        }
         if let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) {
             self.store.prune_checkpoints(chat);
         }
@@ -1224,6 +1271,7 @@ impl Controller {
 
     fn delete_chat(&mut self, id: &str) {
         self.stop_asking(id);
+        self.stop_shortening(id);
         if let Some(turn) = self.turns.remove(id) {
             turn.task.abort();
         }
@@ -1372,6 +1420,7 @@ impl Controller {
                     model: options.model.clone(),
                     expert: options.expert.clone(),
                     effort: options.effort.clone(),
+                    thoughts: options.thoughts,
                     mode: options.mode,
                     policies: options.policies.clone(),
                     ..Default::default()
@@ -1484,6 +1533,11 @@ impl Controller {
         if !self.turns.contains_key(chat_id) {
             return;
         }
+        if need == Need::Round && let Some(shortening) = self.shortening.get_mut(chat_id) {
+            shortening.waiting = Some(reply);
+            self.emit(Event::Shortening { chat_id: chat_id.to_string(), on: true });
+            return;
+        }
         // Here every tool call has its result; any sooner, a user message would stand between
         // the calls and their results, which servers refuse.
         if need == Need::Round && self.deliver_queue(chat_id) {
@@ -1540,6 +1594,51 @@ impl Controller {
         self.save(&chat);
         self.emit_last_message(chat_id, true);
         let _ = reply.send(Next::Ask(body));
+    }
+
+    /// Has the last reply's thinking shortened, if the chat wants that and it is long enough.
+    fn shorten_last(&mut self, chat_id: &str) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id && c.thoughts == Thoughts::Compress) else { return };
+        let Some(last) = chat.messages.last() else { return };
+        // A reply with neither is not sent back at all.
+        let sent = !last.content.trim().is_empty() || !last.tool_calls.is_empty();
+        if !sent || last.reasoning.trim().is_empty() || estimate_tokens(&last.reasoning) < self.config.compress_over {
+            return;
+        }
+        let Some(server) = self.config.server(&chat.server) else { return };
+        let (client, model, thoughts) = (Client::new(server), chat.model.clone(), last.reasoning.clone());
+        let (tx, id, text) = (self.tx.clone(), chat_id.to_string(), thoughts.clone());
+        let task = tokio::spawn(async move {
+            let short = thoughts::shorten(&client, &model, &text).await;
+            let _ = tx.send(Input::Shortened { chat_id: id, thoughts: text, short });
+        });
+        self.shortening.insert(chat_id.to_string(), Shortening { thoughts, task, waiting: None });
+    }
+
+    fn shortened(&mut self, chat_id: &str, thoughts: &str, short: Option<String>) {
+        // One given up may have been done already, with its word still on the way here.
+        if self.shortening.get(chat_id).is_none_or(|s| s.thoughts != thoughts) {
+            return;
+        }
+        let waiting = self.shortening.remove(chat_id).and_then(|s| s.waiting);
+        if let Some(short) = short
+            && let Some(chat) = self.chat(chat_id)
+            && let Some(index) = chat.messages.iter().rposition(|m| m.reasoning == thoughts)
+        {
+            chat.messages[index].short_reasoning = Some(short);
+            let chat = chat.clone();
+            self.save(&chat);
+            if index + 1 == chat.messages.len() {
+                self.emit_last_message(chat_id, false);
+            } else {
+                let msg = message_view(&self.store, chat_id, &chat.messages[index], false);
+                self.emit(Event::Msg { chat_id: chat_id.to_string(), index, msg, context_tokens: chat.context_tokens });
+            }
+        }
+        if let Some(reply) = waiting {
+            self.emit(Event::Shortening { chat_id: chat_id.to_string(), on: false });
+            self.next_round(chat_id, Need::Round, reply);
+        }
     }
 
     /// Puts the notes in place of the messages before `at`.
@@ -1625,6 +1724,7 @@ impl Controller {
             model: options.model.clone(),
             expert: expert.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             effort: options.effort.clone(),
+            thoughts: options.thoughts,
             mode: options.mode,
             policies: options.policies.clone(),
             tools: Vec::new(),
@@ -1639,11 +1739,17 @@ impl Controller {
             access.policies = options.policies.clone();
         }
         let shell = Shell::resolve(self.config.shell);
+        if options.thoughts != Thoughts::Compress {
+            self.stop_shortening(chat_id);
+        }
+        let no_effort = self.no_effort.contains(&(server.name.clone(), options.model.clone()));
         let Some(chat) = self.chat(chat_id) else { return };
         chat.server = server.name.clone();
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
         chat.effort = options.effort.clone();
+        chat.no_effort = no_effort;
+        chat.thoughts = options.thoughts;
         chat.mode = options.mode;
         chat.policies = options.policies.clone();
         chat.updated = now_ms();
@@ -1871,6 +1977,7 @@ impl Controller {
         chat.updated = now_ms();
         let chat = chat.clone();
         self.save(&chat);
+        self.shorten_last(chat_id);
     }
 
     fn flush(&mut self) {
@@ -1965,6 +2072,7 @@ impl Controller {
             todos: chat.todos.clone(),
             compactions: chat.compactions.clone(),
             compacting: turn.is_some_and(|t| t.compacting),
+            shortening: self.shortening.get(&chat.id).is_some_and(|s| s.waiting.is_some()),
             instructions: chat.project.as_deref().and_then(project::instructions).map(|(name, _)| name),
         }
     }
@@ -2077,6 +2185,7 @@ fn options_of(chat: &Chat) -> ChatOptions {
         model: chat.model.clone(),
         expert: chat.expert.clone(),
         effort: chat.effort.clone(),
+        thoughts: chat.thoughts,
         mode: chat.mode,
         policies: chat.policies.clone(),
     }
@@ -2090,6 +2199,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
         role: m.role.clone(),
         text: answer.to_string(),
         reasoning: reasoning.to_string(),
+        short_reasoning: m.short_reasoning.clone(),
         thinking: streaming && answer.trim().is_empty() && !reasoning.is_empty(),
         streaming,
         images: m.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),

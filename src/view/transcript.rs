@@ -3,13 +3,14 @@
 //! Model output is untrusted, as in the Servo build: raw HTML shows as the text it is,
 //! only http(s) and mailto links stay links, and images in replies are never fetched.
 
-use super::{HaicoView, Mdi, Palette, changes, composer, duration_text, icon, icon_btn, math, pulse};
+use super::{HaicoView, Mdi, Palette, changes, composer, duration_text, format_tokens, icon, icon_btn, math, pulse};
 use crate::agent;
 use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::mcp;
 use crate::skills;
 use crate::store::{Compaction, Judge, Role, Stats, Verdict, dir_name};
+use crate::turn::estimate_tokens;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _,
@@ -342,6 +343,7 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
         } else {
             "Thoughts".to_string()
         };
+        let label = if m.short_reasoning.is_some() { format!("{label} · shortened") } else { label };
         let (view, toggle_key) = (rows.view.clone(), key.clone());
         body = body.child(
             div().flex().mb(px(if open { 0. } else { 12. })).child(
@@ -355,6 +357,20 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
             ),
         );
         if open {
+            let short = m.short_reasoning.as_ref().map(|short| {
+                let size = |text: &str| format_tokens(estimate_tokens(text));
+                div()
+                    .mb(px(10.))
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(div().mb(px(4.)).text_size(px(12.)).text_color(p.text_2).child(format!(
+                        "Short version for the model, about {} tokens instead of {}",
+                        size(short),
+                        size(&m.reasoning)
+                    )))
+                    .child(markdown(format!("{}/{ix}/short", rows.chat_id), short))
+            });
             body = body.child(
                 div()
                     .ml(px(13.))
@@ -366,6 +382,7 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
                     .border_color(p.border)
                     .text_color(p.muted)
                     .text_size(px(13.5))
+                    .children(short)
                     .child(markdown(format!("{}/{ix}/reasoning", rows.chat_id), &m.reasoning)),
             );
         }

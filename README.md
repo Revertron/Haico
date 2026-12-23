@@ -24,6 +24,7 @@ A few things that make everyday use nicer:
 - **Go do something else.** Haico tells you when a turn finishes, fails or needs an answer: with a Windows notification while you are in another program, or in its window while you are in another chat. You can turn that off in Settings.
 - **Steer it while it works.** Send a message during a turn and the model gets it at its next step. A turn that was stopped or failed can be continued from where it was.
 - **Long conversations keep going.** When the model's context fills up, older messages are replaced by notes in what the model is sent; you still see everything. Click the context meter to do it yourself.
+- **Choose what it remembers of its thinking.** The Thinking menu next to the model sets, for each chat, whether the model gets its earlier thinking back: all of it, a short version it writes itself, or none (the default). You can read all of it either way.
 - **Keep things tidy:** group chats and projects into folders, and search them from the sidebar.
 - **Fix the conversation:** edit your last message, regenerate a reply, delete messages you don't want the model to see, or export the whole chat as Markdown.
 - **See how fast it is:** every reply shows its speed and how long the first word took.

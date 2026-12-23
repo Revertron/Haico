@@ -148,6 +148,8 @@ pub struct OpenChat {
     pub compactions: Vec<Compaction>,
     /// Such notes are being written now.
     pub compacting: bool,
+    /// The next request waits for the last thinking to be shortened.
+    pub shortening: bool,
     /// The project's instruction file the model is given, by name.
     pub instructions: Option<&'static str>,
 }
@@ -528,6 +530,11 @@ impl HaicoView {
                     chat.compacting = on;
                 }
             }
+            Event::Shortening { chat_id, on } => {
+                if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
+                    chat.shortening = on;
+                }
+            }
             Event::Compactions { chat_id, compactions, context_tokens } => {
                 if let Some(chat) = self.chat.as_mut().filter(|c| c.id == chat_id) {
                     chat.context_tokens = context_tokens;
@@ -680,6 +687,7 @@ impl HaicoView {
             todos: chat.todos,
             compactions: chat.compactions,
             compacting: chat.compacting,
+            shortening: chat.shortening,
             instructions: chat.instructions,
         });
         self.composer.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -713,6 +721,7 @@ impl HaicoView {
             model: if last.model.is_empty() { self.opts.model.clone() } else { last.model.clone() },
             expert: if last.expert.is_empty() { self.opts.expert.clone() } else { last.expert.clone() },
             effort: last.effort.clone(),
+            thoughts: last.thoughts,
             mode: last.mode,
             policies: last.policies.clone(),
         };
@@ -856,6 +865,7 @@ impl HaicoView {
             model: self.opts.model.clone(),
             expert: self.opts.expert.clone(),
             effort: self.opts.effort.clone(),
+            thoughts: self.opts.thoughts,
             mode: self.opts.mode,
             policies: self.opts.policies.clone(),
             tools: Vec::new(),
@@ -1079,6 +1089,13 @@ impl HaicoView {
             self.send(UiCmd::SetWindow { server, model, tokens });
         }
         cx.notify();
+    }
+
+    /// Whether asking the chosen model for a level of effort may change anything. Only LM Studio
+    /// says; other servers' models are taken to.
+    pub fn takes_effort(&self) -> bool {
+        let list = self.models.get(&self.opts.server).map(|m| m.list.as_slice()).unwrap_or_default();
+        !crate::llm::answering(list, &self.opts.model).is_some_and(|m| m.no_effort)
     }
 
     /// How many sub-agents the chosen model runs at once when the user leaves it to the server.

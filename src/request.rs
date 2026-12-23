@@ -3,11 +3,11 @@
 //! and the server's prompt cache matches.
 
 use crate::mention;
-use crate::store::{Chat, Expert, Message, Role, Store, ToolCall};
+use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall};
 use serde_json::{Value, json};
 
 /// The request for the next reply: the system prompt and the expert's sampling, then the
-/// history. Failed replies are left out; a reply's reasoning is not sent back.
+/// history. Failed replies are left out.
 pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -> Value {
     let mut messages = Vec::new();
     if !system.is_empty() {
@@ -30,7 +30,7 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
         match m.role {
             Role::User => messages.push(json!({ "role": "user", "content": question(chat, m, notes.take(), store) })),
             Role::Assistant if !m.tool_calls.is_empty() => {
-                messages.push(assistant(&m.content, &m.tool_calls));
+                messages.push(assistant(chat, m));
                 // Every call needs an answer, even one a stop cut short.
                 for call in &m.tool_calls {
                     let mut result =
@@ -42,7 +42,7 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
                 }
             }
             Role::Assistant if m.content.trim().is_empty() => {}
-            Role::Assistant => messages.push(json!({ "role": "assistant", "content": m.content })),
+            Role::Assistant => messages.push(assistant(chat, m)),
         }
     }
     let mut body = model_fields(chat);
@@ -82,7 +82,7 @@ pub fn model_fields(chat: &Chat) -> Value {
     if !chat.model.is_empty() {
         body["model"] = json!(chat.model);
     }
-    if let Some(effort) = chat.effort.as_deref().filter(|e| !e.is_empty()) {
+    if let Some(effort) = chat.effort.as_deref().filter(|e| !e.is_empty() && !chat.no_effort) {
         set_effort(&mut body, effort);
     }
     body
@@ -109,13 +109,35 @@ fn question(chat: &Chat, m: &Message, notes: Option<&str>, store: &Store) -> Val
     json!(parts)
 }
 
-/// An assistant message that called tools, as the API takes it back in the history.
-fn assistant(content: &str, calls: &[ToolCall]) -> Value {
-    let calls: Vec<Value> = calls
+/// What the model is sent back of its thinking in a reply, if anything.
+pub fn thoughts<'a>(chat: &Chat, m: &'a Message) -> Option<&'a str> {
+    let sent = match chat.thoughts {
+        Thoughts::Drop => return None,
+        Thoughts::Keep => m.reasoning.as_str(),
+        // One without a short version is short itself, or none could be written.
+        Thoughts::Compress => m.short_reasoning.as_deref().unwrap_or(&m.reasoning),
+    };
+    Some(sent.trim()).filter(|t| !t.is_empty())
+}
+
+/// An assistant message as the API takes it back in the history. The thinking goes under the key
+/// chat templates read (Qwen, DeepSeek and others), whichever one it came under.
+fn assistant(chat: &Chat, m: &Message) -> Value {
+    let mut message = json!({ "role": "assistant", "content": m.content });
+    if let Some(thoughts) = thoughts(chat, m) {
+        message["reasoning_content"] = json!(thoughts);
+    }
+    if !m.tool_calls.is_empty() {
+        message["tool_calls"] = tool_calls(&m.tool_calls);
+    }
+    message
+}
+
+fn tool_calls(calls: &[ToolCall]) -> Value {
+    calls
         .iter()
         .map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } }))
-        .collect();
-    json!({ "role": "assistant", "content": content, "tool_calls": calls })
+        .collect()
 }
 
 /// The effort goes out twice, because servers read different fields for it. LM Studio's
@@ -161,6 +183,30 @@ mod tests {
             sent(set),
             json!({ "top_k": 40, "min_p": 0.05, "repeat_penalty": 1.1, "repetition_penalty": 1.1, "seed": 0 })
         );
+    }
+
+    #[test]
+    fn thinking_goes_back_as_the_chat_says() {
+        let reply = |thought: &str, short: Option<&str>| Message {
+            content: "ok".into(),
+            reasoning: thought.into(),
+            short_reasoning: short.map(str::to_string),
+            ..Message::assistant()
+        };
+        let step = Message { tool_calls: vec![call(Some("x"), None)], ..reply("long", Some("short")) };
+        let messages = vec![Message::user("go".into(), Vec::new()), step, reply("brief", None), reply("", None)];
+        let mut chat = Chat { messages, ..Default::default() };
+        let mut sent = |thoughts: Thoughts| -> Vec<Option<String>> {
+            chat.thoughts = thoughts;
+            let body = body(&chat, "", None, &Store::at(std::env::temp_dir()));
+            let replies = body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant");
+            replies.map(|m| m.get("reasoning_content").map(|t| t.as_str().unwrap().to_string())).collect()
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(sent(Thoughts::Drop), [None, None, None]);
+        assert_eq!(sent(Thoughts::Keep), [some("long"), some("brief"), None]);
+        assert_eq!(sent(Thoughts::Compress), [some("short"), some("brief"), None]);
+        assert_eq!(Chat::default().thoughts, Thoughts::Drop);
     }
 
     #[test]

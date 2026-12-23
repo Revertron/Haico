@@ -835,3 +835,94 @@ async fn a_plain_chat_has_skills_only_once_they_are_asked_for() {
     app.idle().await;
     assert!(served.messages(2)[0].contains("- haiku: Use for poems."));
 }
+
+const THOUGHTS: &str = "The listener binds before the config is read, so the port is the default one. Moving the bind into \
+                        start breaks the tests, which need the address earlier. Reading the config first works.";
+const SHORT: &str = "The listener binds before the config is read. Reading the config first works.";
+
+fn thinks(say: Say) -> Say {
+    Say::Thinks(THOUGHTS, Box::new(say))
+}
+
+/// The thinking that went back with each earlier reply of request `n`.
+fn thoughts_sent(served: &Served, n: usize) -> Vec<Option<String>> {
+    let asked = served.asked.lock().unwrap();
+    let replies = asked[n]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant");
+    replies.map(|m| m["reasoning_content"].as_str().map(str::to_string)).collect()
+}
+
+#[tokio::test]
+async fn long_thinking_goes_back_shortened_and_stays_in_the_chat() {
+    let script = vec![thinks(read("a.txt")), late(Say::Text(SHORT)), thinks(Say::Text("done")), late(Say::Text(SHORT)), Say::Text("ok")];
+    let served = serve(script);
+    let mut app = App::start("shorten", &served, |c| c.compress_over = 10);
+    app.options.thoughts = Thoughts::Compress;
+    std::fs::write(app.project().join("a.txt"), "hello\n").unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "look");
+    // The next round waits for it, and the user is told what for.
+    app.until(|e| matches!(e, Event::Shortening { on: true, .. }).then_some(())).await;
+    app.until(|e| matches!(e, Event::Shortening { on: false, .. }).then_some(())).await;
+    app.idle().await;
+    assert!(served.messages(1)[1].contains(&format!("<trace>\n{THOUGHTS}\n</trace>")));
+    let short = Some(SHORT.to_string());
+    assert_eq!(thoughts_sent(&served, 2), [short.clone()]);
+    // So does the next question, for the last answer's.
+    app.say(&chat, "sure?");
+    app.idle().await;
+    assert_eq!(thoughts_sent(&served, 4), [short.clone(), short]);
+    let saved = app.saved(&chat);
+    assert!(saved.messages.iter().filter(|m| m.short_reasoning.is_some()).all(|m| m.reasoning == THOUGHTS));
+    assert_eq!((served.count(), saved.thoughts), (5, Thoughts::Compress));
+}
+
+#[tokio::test]
+async fn thinking_that_cannot_be_shortened_or_is_short_goes_back_whole() {
+    let served = serve(vec![thinks(Say::Text("one")), Say::Refuse("no"), Say::Thinks("Easy.", Box::new(Say::Text("two"))), Say::Text("three")]);
+    let mut app = App::start("whole", &served, |c| c.compress_over = 10);
+    app.options.thoughts = Thoughts::Compress;
+    let chat = app.open_project().await;
+    for question in ["first", "second", "third"] {
+        app.say(&chat, question);
+        app.idle().await;
+    }
+    assert_eq!(thoughts_sent(&served, 3), [Some(THOUGHTS.to_string()), Some("Easy.".to_string())]);
+}
+
+#[tokio::test]
+async fn stop_gives_up_the_shortening_a_round_waits_for() {
+    let slow = Say::Late(Duration::from_secs(2), Box::new(Say::Text(SHORT)));
+    let served = serve(vec![thinks(read("a.txt")), slow, Say::Text("ok")]);
+    let mut app = App::start("shorten-stop", &served, |c| c.compress_over = 10);
+    app.options.thoughts = Thoughts::Compress;
+    let chat = app.open_project().await;
+    app.say(&chat, "look");
+    app.until(|e| matches!(e, Event::Shortening { on: true, .. }).then_some(())).await;
+    app.ui(UiCmd::Stop { chat_id: chat.clone() });
+    app.until(|e| matches!(e, Event::Shortening { on: false, .. }).then_some(())).await;
+    app.idle().await;
+    // With Drop the next turn has nothing to wait for, and sends none of it.
+    app.options.thoughts = Thoughts::Drop;
+    app.say(&chat, "go on");
+    app.idle().await;
+    assert_eq!(thoughts_sent(&served, 2), [None]);
+    assert!(app.saved(&chat).messages.iter().all(|m| m.short_reasoning.is_none()));
+}
+
+#[tokio::test]
+async fn a_level_the_server_does_not_list_is_kept_but_not_sent() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two")]);
+    let mut app = App::start("no-effort", &served, |_| {});
+    app.options.effort = Some("low".into());
+    let chat = app.open_project().await;
+    for (question, no_effort) in [("first", true), ("second", false)] {
+        let model = ModelInfo { id: "m".into(), no_effort, ..Default::default() };
+        app.tx.send(Input::Models { server: "s".into(), result: Ok(vec![model]) }).ok().unwrap();
+        app.say(&chat, question);
+        app.idle().await;
+        assert_eq!(app.saved(&chat).effort.as_deref(), Some("low"));
+    }
+    let asked = served.asked.lock().unwrap();
+    assert!(asked[0].get("reasoning_effort").is_none() && asked[0].get("chat_template_kwargs").is_none());
+    assert_eq!(asked[1]["reasoning_effort"], "low");
+}

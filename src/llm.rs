@@ -360,15 +360,12 @@ impl Client {
                 let instances = m["loaded_instances"].as_array().cloned().unwrap_or_default();
                 // A loaded instance's own window is what the requests actually get.
                 let loaded_ctx = instances.iter().find_map(|i| i["config"]["context_length"].as_u64());
-                let reasoning = m["capabilities"]["reasoning"]["allowed_options"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
                 Some(ModelInfo {
                     name: m["display_name"].as_str().unwrap_or(&id).to_string(),
                     id,
                     loaded: !instances.is_empty(),
                     vision: m["capabilities"]["vision"].as_bool().unwrap_or(false),
-                    reasoning: reasoning.unwrap_or_default(),
+                    no_effort: m["capabilities"]["reasoning"]["allowed_options"].as_array().is_none_or(|a| a.is_empty()),
                     context_length: loaded_ctx.or(m["max_context_length"].as_u64()),
                     parallel: instances.iter().find_map(|i| i["config"]["parallel"].as_u64()).map(|n| n as usize),
                     params: m["params_string"].as_str().map(str::to_string),
@@ -395,8 +392,9 @@ pub struct ModelInfo {
     pub name: String,
     pub loaded: bool,
     pub vision: bool,
-    /// The levels the model's template accepts ("on", "off"), when the server says.
-    pub reasoning: Vec<String>,
+    /// LM Studio lists no reasoning options for it. It may well think, but asking for a level
+    /// changes nothing.
+    pub no_effort: bool,
     pub context_length: Option<u64>,
     /// The requests a loaded model takes at once, as it was loaded.
     pub parallel: Option<usize>,

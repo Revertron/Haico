@@ -12,6 +12,8 @@ pub enum Say {
     Text(&'static str),
     /// Tool calls, as (name, arguments).
     Calls(Vec<(&'static str, Value)>),
+    /// The answer that follows, after this thinking.
+    Thinks(&'static str, Box<Say>),
     /// The answer that follows, after a while.
     Late(Duration, Box<Say>),
     /// An error the client doesn't retry.
@@ -92,7 +94,12 @@ fn request_body(stream: &mut TcpStream) -> Value {
 }
 
 fn answer(stream: &mut TcpStream, say: Say, streamed: bool, tokens: usize) {
-    let (message, finish) = match say {
+    let (thinking, say) = match say {
+        Say::Thinks(thinking, say) => (Some(thinking), *say),
+        say => (None, say),
+    };
+    let (mut message, finish) = match say {
+        Say::Thinks(..) => unreachable!("a reply thinks once"),
         Say::Late(delay, say) => {
             std::thread::sleep(delay);
             return answer(stream, *say, streamed, tokens);
@@ -118,6 +125,9 @@ fn answer(stream: &mut TcpStream, say: Say, streamed: bool, tokens: usize) {
             (json!({ "role": "assistant", "content": "", "tool_calls": calls }), "tool_calls")
         }
     };
+    if let Some(thinking) = thinking {
+        message["reasoning_content"] = json!(thinking);
+    }
     let usage = json!({ "prompt_tokens": tokens, "completion_tokens": 10, "total_tokens": tokens + 10 });
     let (kind, body) = if streamed {
         let event = json!({ "choices": [{ "delta": message, "finish_reason": finish }], "usage": usage });
