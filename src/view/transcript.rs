@@ -568,7 +568,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                     d.child(verb)
                 }
             })
-            .child(div().min_w_0().max_w(px(560.)).truncate().child(call.label.clone()))
+            .child(div().min_w_0().max_w(px(560.)).truncate().child(one_line(&call.label)))
             .when_some(change, |d, change| {
                 d.child(changes::counts(change.added, change.removed, &p))
                     .when(change.undone, |d| d.child(div().flex_none().text_color(p.muted).child("undone")))
@@ -725,8 +725,10 @@ fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView,
     )
 }
 
-/// A label on one line: a command can have several, and the row has room for one.
-fn one_line(text: &str) -> String {
+/// A label on one line: a command can have several, and the row has room for one. `truncate`
+/// does not see to it: GPUI cuts nothing when each line fits the width, and a script of short
+/// lines was drawn whole, over the rows around it.
+pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -830,7 +832,7 @@ fn drafting(rows: &Rows, ix: usize, m: &MessageView) -> impl IntoElement {
         let head = section_head(format!("draft-{ix}-{i}"), look, &p)
             .max_w_full()
             .child(pulse(verb, SharedString::from(format!("draft-pulse-{ix}-{i}")), 0.))
-            .when_some(draft.label.clone(), |d, label| d.child(div().min_w_0().max_w(px(480.)).truncate().child(label)))
+            .when_some(draft.label.clone(), |d, label| d.child(div().min_w_0().max_w(px(480.)).truncate().child(one_line(&label))))
             .when(draft.bytes > 0, |d| {
                 d.child(div().flex_none().text_color(p.faint).whitespace_nowrap().child(size_text(draft.bytes)))
             });

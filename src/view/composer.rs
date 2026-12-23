@@ -1,6 +1,6 @@
 //! The composer under the transcript, with its option chips, and the status bar under it.
 
-use super::{HaicoView, Mdi, OpenChat, Palette, format_tokens, icon, icon_btn, mentions, settings, transcript::{COLUMN, SIDE}};
+use super::{HaicoView, Mdi, OpenChat, Palette, format_tokens, icon, icon_btn, mentions, settings, transcript::{COLUMN, SIDE, one_line}};
 use crate::agent;
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
@@ -322,7 +322,7 @@ fn todo_panel(chat: &OpenChat, open: bool, p: &Palette, cx: &mut Context<HaicoVi
         .cursor_pointer()
         .child(icon(Mdi::ListChecks, 16.).text_color(p.muted))
         .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(format!("{done} of {} done", chat.todos.len())))
-        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).when(!open, |d| d.child(current)))
+        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).when(!open, |d| d.child(one_line(&current))))
         .child(icon(if open { Mdi::ChevronDown } else { Mdi::ChevronRight }, 15.).text_color(p.muted))
         .on_click(cx.listener(|this, _, _, cx| {
             this.todos_open = !this.todos_open;
@@ -942,7 +942,7 @@ fn approval_panel(view: &HaicoView, approval: Approval, p: &Palette, cx: &mut Co
                 .items_center()
                 .gap(px(8.))
                 .child(icon(Mdi::ShieldAlert, 18.).text_color(p.warn))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(approval.title.clone()))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(one_line(&approval.title)))
                 .child(div().flex_none().text_size(px(12.)).text_color(p.muted).child(approval.tool.clone())),
         )
         .when_some(approval.note.clone(), |d, note| d.child(div().text_size(px(12.5)).text_color(p.warn).child(note)))
