@@ -1216,3 +1216,145 @@ fn what_a_hook_held_back_is_in_no_request_or_notes() {
     assert!(!plan.body.to_string().contains("hunter2"));
     assert!(!compact::compaction(&chat, plan.at, "Task: x").text.contains("hunter2"));
 }
+
+/// Puts an image into the project.
+fn draw(app: &App, name: &str) {
+    image::DynamicImage::new_rgba8(2, 2).save_with_format(app.project().join(name), image::ImageFormat::Png).unwrap();
+}
+
+/// What a message of request `n` is made of: its texts, and "<image>" for each image. `from_end`
+/// counts back from the last, which is 0.
+fn parts(served: &Served, n: usize, from_end: usize) -> Vec<String> {
+    let asked = served.asked.lock().unwrap();
+    let message = asked[n]["messages"].as_array().unwrap().iter().rev().nth(from_end).unwrap().clone();
+    let part = |p: &serde_json::Value| match p["image_url"]["url"].as_str() {
+        Some(url) => {
+            assert!(url.starts_with("data:image/png;base64,"), "{url}");
+            "<image>".to_string()
+        }
+        None => p["text"].as_str().unwrap().to_string(),
+    };
+    match message["content"].as_str() {
+        Some(text) => vec![text.to_string()],
+        None => message["content"].as_array().unwrap().iter().map(part).collect(),
+    }
+}
+
+fn kept_images(app: &App, chat: &str) -> usize {
+    std::fs::read_dir(app.dir.join("data/chats").join(chat)).map_or(0, |files| files.count())
+}
+
+#[tokio::test]
+async fn an_image_the_model_reads_follows_the_results_with_what_the_user_has_said_since() {
+    let both = Say::Calls(vec![("read_file", json!({ "path": "shot.png" })), ("list_dir", json!({}))]);
+    let served = serve(vec![late(both), Say::Text("done"), Say::Text("again"), Say::Text("new")]);
+    let mut app = App::start("image", &served, |_| {});
+    draw(&app, "shot.png");
+    let chat = app.open_project().await;
+    app.say(&chat, "look");
+    app.asked().await;
+    app.say(&chat, "be quick");
+    app.idle().await;
+    assert!(served.messages(1)[3].starts_with("tool: shot.png is a PNG image, "), "{:?}", served.messages(1));
+    assert!(served.messages(1)[4].starts_with("tool: Contents of"), "{:?}", served.messages(1));
+    let label = "[haico] The image from read_file shot.png:";
+    assert_eq!(parts(&served, 1, 0), [label, "<image>", "be quick"]);
+    assert_eq!(app.saved(&chat).messages[1].tool_calls[0].images.len(), 1);
+
+    // Sent the same way ever after, for the server's cache.
+    app.say(&chat, "more");
+    app.idle().await;
+    let asked = served.asked.lock().unwrap().clone();
+    let (before, after) = (asked[1]["messages"].as_array().unwrap(), asked[2]["messages"].as_array().unwrap());
+    assert_eq!(after[..before.len()], before[..]);
+
+    // The image goes with the reply that read it.
+    assert_eq!(kept_images(&app, &chat), 1);
+    app.ui(UiCmd::DeleteMessage { chat_id: chat.clone(), index: 1 });
+    app.until(|e| matches!(e, Event::Chat { .. }).then_some(())).await;
+    assert_eq!(kept_images(&app, &chat), 0);
+}
+
+#[tokio::test]
+async fn a_turn_goes_on_without_the_images_its_server_refuses() {
+    let refuse = || Say::Refuse("image input is not supported");
+    let served = serve(vec![read("shot.png"), refuse(), Say::Text("done"), Say::Text("seen"), refuse()]);
+    let mut app = App::start("blind", &served, |_| {});
+    draw(&app, "shot.png");
+    let chat = app.open_project().await;
+    app.say(&chat, "look");
+    app.idle().await;
+    assert_eq!(parts(&served, 1, 0).len(), 2);
+    let again = served.messages(2);
+    assert!(again.len() == 4 && again[3].contains("PNG image") && again[3].contains("can't be shown to you"), "{again:?}");
+    let saved = app.saved(&chat);
+    assert_eq!((saved.messages.len(), saved.messages[2].content.as_str()), (3, "done"));
+    // Left out, not lost: another model gets it.
+    app.options.model = "other".into();
+    app.say(&chat, "and you?");
+    app.idle().await;
+    assert_eq!(parts(&served, 3, 2)[1], "<image>");
+
+    // With no image of the model's to leave out, a refusal is the end of it.
+    let fresh = app.ask_in_project("hello").await;
+    assert!(app.saved(&fresh).messages.last().unwrap().error.as_deref().unwrap().contains("not supported"));
+    assert_eq!(served.count(), 5);
+}
+
+#[tokio::test]
+async fn an_image_named_in_a_message_goes_with_it_unless_the_model_takes_none() {
+    let served = serve(vec![Say::Text("one"), Say::Text("two")]);
+    let mut app = App::start("image-mention", &served, |_| {});
+    draw(&app, "shot.png");
+    let chat = app.open_project().await;
+    app.say(&chat, "what is @shot.png?");
+    app.idle().await;
+    let sent = parts(&served, 0, 0);
+    assert!(sent[0].starts_with("what is @shot.png?") && sent[0].contains("shot.png is a PNG image"), "{sent:?}");
+    assert_eq!(sent[1..], ["[haico] The image from shot.png:", "<image>"]);
+
+    let model = ModelInfo { id: "m".into(), vision: Some(false), ..Default::default() };
+    app.tx.send(Input::Models { server: "s".into(), result: Ok(vec![model]) }).ok().unwrap();
+    app.ui(UiCmd::Regenerate { chat_id: chat.clone(), options: app.options.clone(), undo: None });
+    app.idle().await;
+    let sent = parts(&served, 1, 0);
+    assert!(sent.len() == 1 && sent[0].contains("can't be shown to you"), "{sent:?}");
+    // Read again, it was kept again, and the first one is gone.
+    assert_eq!(kept_images(&app, &chat), 1);
+}
+
+#[tokio::test]
+async fn an_image_an_mcp_tool_returns_is_shown_to_the_model() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner());
+    let browser = serve_mcp(json!([{ "name": "shot", "inputSchema": { "type": "object" } }]), move |_, _| {
+        json!({ "content": [{ "type": "text", "text": "Taken." }, { "type": "image", "data": data, "mimeType": "image/png" }] })
+    });
+    let served = serve(vec![Say::Calls(vec![("mcp__web__shot", json!({ "url": "x" }))]), Say::Text("done")]);
+    let server = McpServer { name: "web".into(), kind: mcp::McpKind::Http, url: browser.url.clone(), ..Default::default() };
+    let mut app = App::start("mcp-image", &served, |c| c.mcp_servers = vec![server]);
+    app.options.policies.insert("mcp__web".into(), Policy::Allow);
+    // In a plain chat, which has no file tools.
+    app.send(None, "what does it look like?", Place::Unfiled);
+    let chat = app.until(|e| if let Event::Chat { chat, .. } = e { Some(chat.id.clone()) } else { None }).await;
+    app.idle().await;
+    let result = parts(&served, 1, 1);
+    assert!(result[0].starts_with("Taken.\n[haico] The tool also returned a PNG image, "), "{result:?}");
+    assert_eq!(parts(&served, 1, 0), ["[haico] The image from mcp__web__shot:", "<image>"]);
+    assert_eq!((app.saved(&chat).messages[1].tool_calls[0].images.len(), kept_images(&app, &chat)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_sub_agent_sees_the_images_it_reads_and_leaves_none_behind() {
+    let (served, _) = hands_over(&[("a", None)], |_, done| if done == 0 { read("shot.png") } else { Say::Text("the report") });
+    let mut app = App::start("agents-image", &served, |_| {});
+    draw(&app, "shot.png");
+    let chat = app.open_project().await;
+    app.say(&chat, "research");
+    app.idle().await;
+    // The chat's own first request, the helper's two, and the chat's second.
+    assert_eq!(parts(&served, 2, 0)[1], "<image>");
+    assert!(!served.asked.lock().unwrap()[3].to_string().contains("image_url"));
+    assert_eq!(kept_images(&app, &chat), 0);
+}

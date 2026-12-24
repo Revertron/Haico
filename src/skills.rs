@@ -140,7 +140,7 @@ pub fn definition() -> Value {
 }
 
 /// Answers a call; `runs` says whether the model can run commands.
-pub async fn call(skills: &[Skill], args: &Value, runs: bool) -> Output {
+pub async fn call(skills: &[Skill], args: &Value, runs: bool, max_image_mb: u64) -> Output {
     let wanted = args["name"].as_str().unwrap_or_default().trim().trim_start_matches('/');
     let Some(skill) = skills.iter().find(|s| s.name.eq_ignore_ascii_case(wanted)) else {
         let names: Vec<&str> = skills.iter().filter(|s| s.for_model).map(|s| s.name.as_str()).collect();
@@ -154,7 +154,7 @@ pub async fn call(skills: &[Skill], args: &Value, runs: bool) -> Output {
     let mut args = args.clone();
     args["path"] = json!(file);
     // Kept apart from what was read of the project, whose files are the only ones it can write.
-    let mut out = files::call(&skill.dir, tool, &args, &Default::default(), None).await;
+    let mut out = files::call(&skill.dir, tool, &args, &Default::default(), max_image_mb, None).await;
     if out.error {
         out.text = out.text.replace("project folder", "skill's folder");
     }
@@ -238,8 +238,8 @@ pub fn started(skills: &[Skill], text: &str, runs: bool) -> Vec<Mention> {
             continue;
         }
         started.push(match instructions(skill, Some(text[range.end..end].trim()), runs) {
-            Ok(text) => Mention { path, about: "skill".into(), text },
-            Err(why) => Mention { path, about: format!("not sent: {why}"), text: why },
+            Ok(text) => Mention { path, about: "skill".into(), text, image: None },
+            Err(why) => Mention::not_sent(path, why),
         });
     }
     started
@@ -319,7 +319,7 @@ mod tests {
         std::fs::write(own.join("site/designs/a.md"), "round corners\n").unwrap();
         std::fs::write(own.join("secret.txt"), "x").unwrap();
         let skills = find(std::slice::from_ref(&own));
-        let ask = async |args: Value| call(&skills, &args, false).await;
+        let ask = async |args: Value| call(&skills, &args, false, 20).await;
 
         let whole = ask(json!({ "name": "/Site" })).await;
         assert!(whole.text.ends_with("See designs/a.md.") && whole.text.contains("It has designs/:"), "{}", whole.text);

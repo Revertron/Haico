@@ -53,6 +53,8 @@ pub enum Need {
     Round,
     /// The server refused the last request for its length.
     Room,
+    /// The server refused the last request for the images in it.
+    Blind,
     /// The user wants the context freed, whatever it holds.
     Compaction,
 }
@@ -139,15 +141,16 @@ impl Runner {
             list.push(agent::definition(helpers.slots.limit(), &self.setup.enabled, &self.setup.mcp));
         }
         let mut guard = LoopGuard::new(self.loop_limit);
-        // Set when a request was refused for its length, with the refusal, until one goes through.
-        let mut refused: Option<String> = None;
+        // Set when a request was refused for something that can be left out of the next, with the
+        // refusal, until one goes through.
+        let mut refused: Option<(Need, String)> = None;
         // The Stop hooks have sent the model back to work. How often they may is theirs to say.
         let mut sent_back = false;
         // Rounds are not capped: a last round offered no tools let models that still wanted to
         // research write their tool calls as plain text, which ended the reply as its answer.
         loop {
             let next = match refused {
-                Some(_) => self.next(Need::Room).await?,
+                Some((need, _)) => self.next(need).await?,
                 None => match self.next_round().await? {
                     Ok(next) => next,
                     Err(why) => return Some(Err(why)),
@@ -163,10 +166,10 @@ impl Runner {
                         Ok(Next::Ask(body)) => body,
                         Err(why) => return Some(Err(why)),
                         // The controller compacts once in a row.
-                        _ => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
+                        _ => return Some(Err(refused.map_or("The context is full.".into(), |(_, why)| why))),
                     }
                 }
-                _ => return Some(Err(refused.unwrap_or_else(|| "The context is full.".into()))),
+                _ => return Some(Err(refused.map_or("The context is full.".into(), |(_, why)| why))),
             };
             if offered {
                 body["tools"] = definitions.clone();
@@ -175,11 +178,16 @@ impl Runner {
                 Ok(done) => done,
                 Err(e) => {
                     let error = format!("{e:#}");
-                    if refused.is_none() && crate::compact::is_overflow(&error) {
-                        refused = Some(error);
-                        continue;
+                    let need = match () {
+                        _ if crate::compact::is_overflow(&error) => Need::Room,
+                        _ if llm::refuses_images(&error) => Need::Blind,
+                        _ => return Some(Err(error)),
+                    };
+                    if refused.is_some_and(|(before, _)| before == need) {
+                        return Some(Err(error));
                     }
-                    return Some(Err(error));
+                    refused = Some((need, error));
+                    continue;
                 }
             };
             refused = None;
@@ -300,7 +308,7 @@ impl Runner {
             next += 1;
             guard.observe(&call.name, &call.arguments);
             let mut notes = Vec::new();
-            let out = match self.gate.clear(index, &call.name, &call.arguments).await {
+            let mut out = match self.gate.clear(index, &call.name, &call.arguments).await {
                 Ok(cleared) => {
                     let arguments = cleared.arguments.as_ref().unwrap_or(&call.arguments);
                     let (tx, chat_id) = (self.tx.clone(), self.chat_id.clone());
@@ -318,7 +326,9 @@ impl Runner {
                 }
                 Err(refused) => tools::Output::err(refused),
             };
-            used = used.map(|n| n + estimate_tokens(&out.text) + notes.iter().map(|t| estimate_tokens(t)).sum::<u64>());
+            let images = out.keep_images(&self.store, &self.chat_id);
+            let shown = images.len() as u64 * crate::compact::IMAGE_TOKENS;
+            used = used.map(|n| n + shown + estimate_tokens(&out.text) + notes.iter().map(|t| estimate_tokens(t)).sum::<u64>());
             let note = self.note(notes, used, (next == calls.len()).then_some(&*guard));
             let _ = self.tx.send(Input::ToolResult {
                 chat_id: self.chat_id.clone(),
@@ -326,6 +336,7 @@ impl Runner {
                 text: out.text,
                 error: out.error,
                 note,
+                images,
             });
         }
         self.gate.hooks.stopped().or(guard.stuck())
@@ -347,7 +358,7 @@ impl Runner {
             let note = (!notes.is_empty()).then(|| notes.join("\n\n"));
             tokens.fetch_add(estimate_tokens(&out.text) + note.as_deref().map_or(0, estimate_tokens), Ordering::Relaxed);
             let (chat_id, text, error) = (self.chat_id.clone(), out.text, out.error);
-            let _ = self.tx.send(Input::ToolResult { chat_id, index, text, error, note });
+            let _ = self.tx.send(Input::ToolResult { chat_id, index, text, error, note, images: Vec::new() });
         };
         // All are cleared before any starts, so the user can answer for them and walk away.
         let mut tasks = Vec::new();

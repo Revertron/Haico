@@ -328,6 +328,8 @@ pub struct ToolView {
     pub verdict: Option<Verdict>,
     /// A running command's output so far (the last `LIVE_TAIL` of it).
     pub live: Option<String>,
+    /// The images it read.
+    pub images: Vec<PathBuf>,
     /// What the call changed: one file, or all a sub-agent did.
     pub changes: Vec<Change>,
     /// The sub-agent it started, once it has.
@@ -342,7 +344,8 @@ pub enum Input {
     Done { chat_id: String, result: Result<Option<(llm::Reply, Stats)>, String> },
     /// A reply the turn may go on from: it called tools, or hooks have yet to let it be the last.
     Round { chat_id: String, reply: llm::Reply, stats: Stats },
-    ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String> },
+    /// `images` are among the chat's already, by these names.
+    ToolResult { chat_id: String, index: usize, text: String, error: bool, note: Option<String>, images: Vec<String> },
     /// What the model is told with a result that was sent before this was known.
     ToolNote { chat_id: String, index: usize, note: String },
     /// What hooks said, for the user: with a call, or with None the message they ran for.
@@ -500,6 +503,8 @@ pub struct Controller {
     parallel: HashMap<(String, String), usize>,
     /// The models whose server lists no reasoning levels for them (`ModelInfo::no_effort`).
     no_effort: HashSet<(String, String)>,
+    /// The models whose server says they take no images.
+    blind: HashSet<(String, String)>,
     /// Each model's room for sub-agents, shared by all chats.
     slots: HashMap<(String, String), Arc<Slots>>,
 }
@@ -544,6 +549,7 @@ impl Controller {
             context_lengths: HashMap::new(),
             parallel: HashMap::new(),
             no_effort: HashSet::new(),
+            blind: HashSet::new(),
             slots: HashMap::new(),
         }
     }
@@ -594,7 +600,7 @@ impl Controller {
                 self.finish_reply(&chat_id, reply, stats);
                 self.emit_last_message(&chat_id, false);
             }
-            Input::ToolResult { chat_id, index, text, error, note } => {
+            Input::ToolResult { chat_id, index, text, error, note, images } => {
                 if !self.turns.contains_key(&chat_id) {
                     return;
                 }
@@ -608,6 +614,7 @@ impl Controller {
                     call.result = Some(text);
                     call.error = error;
                     call.note = note;
+                    call.images = images;
                     if let Some(agent) = &mut call.agent {
                         agent.took_ms = Some(now_ms().saturating_sub(agent.started));
                     }
@@ -800,10 +807,14 @@ impl Controller {
             }
             Input::Models { server, result } => match result {
                 Ok(models) => {
-                    self.no_effort.retain(|(of, _)| *of != server);
-                    let unnamed = llm::answering(&models, "").filter(|m| m.no_effort).map(|_| String::new());
-                    let without = models.iter().filter(|m| m.no_effort).map(|m| m.id.clone()).chain(unnamed);
-                    self.no_effort.extend(without.map(|id| (server.clone(), id)));
+                    let relist = |known: &mut HashSet<(String, String)>, is: fn(&ModelInfo) -> bool| {
+                        known.retain(|(of, _)| *of != server);
+                        let unnamed = llm::answering(&models, "").filter(|m| is(m)).map(|_| String::new());
+                        let ids = models.iter().filter(|m| is(m)).map(|m| m.id.clone()).chain(unnamed);
+                        known.extend(ids.map(|id| (server.clone(), id)));
+                    };
+                    relist(&mut self.no_effort, |m| m.no_effort);
+                    relist(&mut self.blind, |m| m.vision == Some(false));
                     for m in &models {
                         if let Some(n) = m.context_length {
                             self.context_lengths.insert((server.clone(), m.id.clone()), n);
@@ -1092,7 +1103,6 @@ impl Controller {
                 let chat = chat.clone();
                 self.save(&chat);
                 self.history_cut(&chat_id);
-                self.store.prune_images(&chat);
                 self.emit(Event::Chat { chat: self.chat_view(&chat), turn: false });
             }
             UiCmd::ListModels { server } => self.list_models(server),
@@ -1342,6 +1352,7 @@ impl Controller {
         }
         if let Some(chat) = self.chats.iter().find(|c| c.id == chat_id) {
             self.store.prune_checkpoints(chat);
+            self.store.prune_images(chat);
         }
         self.emit_changes(chat_id);
     }
@@ -1647,8 +1658,17 @@ impl Controller {
         let runs = project.is_some() && policy(&chat.policies, crate::command::NAME) != Policy::Deny;
         let Some(last) = chat.messages.last_mut() else { return };
         let seen = self.seen.entry(chat_id.to_string()).or_default();
-        last.mentions = project.map(|root| mention::read(&root, &last.content, &mut seen.lock().unwrap())).unwrap_or_default();
+        let had_images = last.mentions.iter().any(|m| m.image.is_some());
+        let (store, max_mb) = (&self.store, self.config.max_image_mb);
+        let keep = |p: &files::Picture| store.save_image(chat_id, &p.bytes, p.ext);
+        last.mentions = project
+            .map(|root| mention::read(&root, &last.content, &mut seen.lock().unwrap(), max_mb, keep))
+            .unwrap_or_default();
         last.mentions.extend(skills::started(&skills, &last.content, runs));
+        // Read again, they have been kept again.
+        if had_images {
+            store.prune_images(chat);
+        }
     }
 
     fn queue_view(&self, chat_id: &str) -> Vec<QueuedView> {
@@ -1681,12 +1701,20 @@ impl Controller {
             let _ = reply.send(Next::Check(prompt));
             return;
         }
+        if need == Need::Blind {
+            let Some(chat) = self.chat(chat_id).filter(|c| request::has_read_images(c)) else {
+                let _ = reply.send(Next::Full);
+                return;
+            };
+            chat.blind = true;
+            self.toast("The server refused the images the model has read, so it goes on without them");
+        }
         let window = self.chats.iter().find(|c| c.id == chat_id).and_then(|c| self.window(&c.server, &c.model));
         let Some(turn) = self.turns.get_mut(chat_id) else { return };
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
         // The message made for the answer that was refused; the next try makes its own.
         let blank = |m: &Message| m.role == Role::Assistant && m.content.is_empty() && m.tool_calls.is_empty();
-        if need == Need::Room && chat.messages.last().is_some_and(blank) {
+        if matches!(need, Need::Room | Need::Blind) && chat.messages.last().is_some_and(blank) {
             chat.messages.pop();
         }
         let system = turn.system.get_or_insert_with(|| project::system_prompt(chat, turn.expert.as_ref(), &turn.shell, &turn.skills));
@@ -1703,6 +1731,7 @@ impl Controller {
             Need::Round => turn.may_compact && over,
             Need::Room => turn.may_compact && self.config.compact_at > 0,
             Need::Compaction => true,
+            Need::Blind => false,
         };
         if wanted && let Some(plan) = compact::plan(chat, limit, window) {
             // Not again until the context is under the limit: notes that freed too little would
@@ -1713,7 +1742,7 @@ impl Controller {
             let _ = reply.send(Next::Compact { at: plan.at, body: plan.body });
             return;
         }
-        if need != Need::Round {
+        if matches!(need, Need::Room | Need::Compaction) {
             if need == Need::Compaction {
                 self.toast("There is nothing to summarize yet");
             }
@@ -1951,8 +1980,11 @@ impl Controller {
         if options.thoughts != Thoughts::Compress {
             self.stop_shortening(chat_id);
         }
-        let no_effort = self.no_effort.contains(&(server.name.clone(), options.model.clone()));
+        let asked = (server.name.clone(), options.model.clone());
+        let (no_effort, blind) = (self.no_effort.contains(&asked), self.blind.contains(&asked));
         let Some(chat) = self.chat(chat_id) else { return };
+        // One found out from a refusal stays so, until another model is chosen.
+        chat.blind = blind || chat.blind && chat.server == server.name && chat.model == options.model;
         chat.server = server.name.clone();
         chat.model = options.model.clone();
         chat.expert = expert.as_ref().map(|e| e.name.clone()).unwrap_or_default();
@@ -2053,6 +2085,7 @@ impl Controller {
                 seen,
                 mcp: Default::default(),
                 skills: skills.clone(),
+                max_image_mb: self.config.max_image_mb,
             },
             helpers,
             mcp_servers,
@@ -2474,6 +2507,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 stage: None,
                 verdict: c.verdict.clone(),
                 live: None,
+                images: c.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),
                 changes: c.changes.clone(),
                 agent: c.agent.clone(),
                 hooks: c.hooks.clone(),

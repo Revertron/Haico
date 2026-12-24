@@ -56,6 +56,7 @@ mdi! {
     Dots => "dots-horizontal",
     Export => "export-variant",
     FileDocument => "file-document-outline",
+    Image => "image-outline",
     FilePlus => "file-plus-outline",
     FileSearch => "file-search-outline",
     Folder => "folder-outline",

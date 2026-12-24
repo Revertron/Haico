@@ -56,6 +56,10 @@ Current state, Established and Next step. A record, not the next message; no too
 const NOT_NOTES: &str = "Your previous answer continued the transcript instead of recording it. Write the notes \
 themselves, starting with the line \"Task:\".";
 
+/// What an image is counted as. How many tokens one takes is the model's own business, by its size
+/// or not; the server's count comes with the next reply.
+pub const IMAGE_TOKENS: u64 = 1000;
+
 /// A compaction to be made: the request for the notes, and the first message that stays.
 #[derive(Debug)]
 pub struct Plan {
@@ -186,7 +190,7 @@ fn since_last_reply(chat: &Chat) -> u64 {
     let last = chat.messages.iter().rposition(|m| m.role == Role::Assistant);
     let results: u64 = last.map_or(0, |i| {
         let reply = &chat.messages[i];
-        reply.tool_calls.iter().map(result_tokens).sum::<u64>() + pushed_back(reply)
+        reply.tool_calls.iter().map(|c| result_tokens(chat, c)).sum::<u64>() + pushed_back(reply)
     });
     results + chat.messages[last.map_or(0, |i| i + 1)..].iter().map(|m| tokens(chat, m)).sum::<u64>()
 }
@@ -212,20 +216,27 @@ fn tokens(chat: &Chat, m: &Message) -> u64 {
     if m.blocked.is_some() {
         return 0;
     }
-    let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(c)).sum();
-    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text)).sum();
+    let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(chat, c)).sum();
+    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text) + image_tokens(chat, n.image.iter().len())).sum();
     let thoughts = request::thoughts(chat, m).map_or(0, estimate_tokens);
     // A note can be long: what a hook says goes in it whole.
     let note = m.note.as_deref().map_or(0, estimate_tokens);
-    estimate_tokens(&m.content) + thoughts + named + note + calls + pushed_back(m)
+    let attached = m.images.len() as u64 * IMAGE_TOKENS;
+    estimate_tokens(&m.content) + attached + thoughts + named + note + calls + pushed_back(m)
+}
+
+/// What the images the model has read take.
+fn image_tokens(chat: &Chat, images: usize) -> u64 {
+    if chat.blind { 0 } else { images as u64 * IMAGE_TOKENS }
 }
 
 fn pushed_back(m: &Message) -> u64 {
     m.go_on.as_deref().map_or(0, estimate_tokens)
 }
 
-fn result_tokens(call: &ToolCall) -> u64 {
-    [&call.result, &call.note].into_iter().flatten().map(|text| estimate_tokens(text)).sum()
+fn result_tokens(chat: &Chat, call: &ToolCall) -> u64 {
+    let texts: u64 = [&call.result, &call.note].into_iter().flatten().map(|text| estimate_tokens(text)).sum();
+    texts + image_tokens(chat, call.images.len())
 }
 
 fn render(messages: &[Message], budget: Option<usize>) -> String {

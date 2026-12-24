@@ -1087,7 +1087,7 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
                 if m.loaded {
                     title = title.child(badge("loaded", false, &p));
                 }
-                if m.vision {
+                if m.vision == Some(true) {
                     title = title.child(badge("vision", true, &p));
                 }
                 rows = rows.child(
@@ -1184,7 +1184,7 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
     if let Some(m) = info {
         bits.extend(m.params.clone());
         bits.extend(m.quant.clone());
-        if m.vision {
+        if m.vision == Some(true) {
             bits.push("vision".into());
         }
     }

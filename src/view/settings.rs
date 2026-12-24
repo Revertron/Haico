@@ -991,7 +991,7 @@ impl Settings {
                 ),
                 p,
             ))
-            .child(field("Largest image to attach (MB)", Input::new(&self.fields.image_mb), None, p))
+            .child(field("Largest image to attach, or for the model to read (MB)", Input::new(&self.fields.image_mb), None, p))
             .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
     }
 

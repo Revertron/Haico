@@ -186,7 +186,7 @@ pub const DEFAULT_COMPRESS_OVER: u64 = 800;
 pub struct Config {
     /// "system", "light" or "dark".
     pub theme: String,
-    /// Largest image file that can be attached, in megabytes.
+    /// Largest image file that can be attached, or read by the model, in megabytes.
     pub max_image_mb: u64,
     pub search: Search,
     /// The shell a project's run_command hands its command lines to.
@@ -405,9 +405,17 @@ pub struct Mention {
     pub about: String,
     /// What the model is sent: the contents as read_file or list_dir gives them.
     pub text: String,
+    /// The file is an image, kept with the chat's under this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 impl Mention {
+    /// The model is told as well, or it would take the name for a file it has been given.
+    pub fn not_sent(path: String, why: String) -> Mention {
+        Mention { path, about: format!("not sent: {why}"), text: why, image: None }
+    }
+
     pub fn is_skill(&self) -> bool {
         self.path.starts_with('/')
     }
@@ -423,6 +431,9 @@ pub struct ToolCall {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error: bool,
+    /// The images the call read, by their names among the chat's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     /// The context-usage line the model saw after the result. Kept apart from the result so
     /// the page doesn't show it, and sent again with the history so the server's prompt cache
     /// still matches on the next turn.
@@ -568,6 +579,10 @@ pub struct Chat {
     /// turn starts.
     #[serde(skip)]
     pub no_effort: bool,
+    /// The model takes no images, by its server's list or because the server has refused some, so
+    /// the ones it read are left out. The user's attachments are not: they are told of the refusal.
+    #[serde(skip)]
+    pub blind: bool,
     #[serde(default)]
     pub thoughts: Thoughts,
     /// The on/off switch chats were saved with before the effort replaced it; read once and
@@ -1030,8 +1045,12 @@ impl Store {
     pub fn prune_images(&self, chat: &Chat) {
         let dir = self.images_dir(&chat.id);
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let read = |m| -> Vec<&String> {
+            let m: &Message = m;
+            m.tool_calls.iter().flat_map(|c| &c.images).chain(m.mentions.iter().filter_map(|n| n.image.as_ref())).collect()
+        };
         let used: std::collections::HashSet<&str> =
-            chat.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+            chat.messages.iter().flat_map(|m| m.images.iter().chain(read(m))).map(String::as_str).collect();
         for entry in entries.flatten() {
             if !entry.file_name().to_str().is_some_and(|n| used.contains(n)) {
                 let _ = std::fs::remove_file(entry.path());

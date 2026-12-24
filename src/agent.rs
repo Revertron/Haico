@@ -16,7 +16,7 @@ use crate::command;
 use crate::controller::Input;
 use crate::files::{self, APPEND, Record, WRITES, Written};
 use crate::gate::Gate;
-use crate::llm::{Client, Reply};
+use crate::llm::{Client, Reply, refuses_images};
 use crate::markdown::split_think;
 use crate::mcp;
 use crate::project::{join, today};
@@ -353,6 +353,23 @@ pub fn setup(of: &Setup, task: &Task) -> Setup {
         seen: Default::default(),
         mcp: of.mcp.clone(),
         skills: Default::default(),
+        max_image_mb: of.max_image_mb,
+    }
+}
+
+/// The images a helper has read. They are in the chat's folder for its requests only: nothing in
+/// the chat names them.
+struct Images<'a> {
+    store: &'a Store,
+    chat_id: &'a str,
+    names: Vec<String>,
+}
+
+impl Drop for Images<'_> {
+    fn drop(&mut self) {
+        for path in self.names.iter().filter_map(|name| self.store.image_path(self.chat_id, name)) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -394,6 +411,7 @@ impl Agent<'_> {
         let mut chat = self.helpers.chat.clone();
         chat.messages.push(Message::user(self.task.task.clone(), Vec::new()));
         let mut guard = LoopGuard::new(self.loop_limit);
+        let mut images = Images { store: self.store, chat_id: self.chat_id, names: Vec::new() };
         // 0 leaves the chat's context to the user, who has no say in a helper's.
         let line = Some(self.helpers.compact_at.min(100)).filter(|p| *p > 0).unwrap_or(DEFAULT_COMPACT_AT);
         let limit = self.window.map(|w| w * line / 100);
@@ -409,6 +427,10 @@ impl Agent<'_> {
                 Err(e) => {
                     let error = format!("{e:#}");
                     if !compact::is_overflow(&error) {
+                        if request::has_read_images(&chat) && refuses_images(&error) {
+                            chat.blind = true;
+                            continue;
+                        }
                         return Err(error);
                     }
                     self.make_room(&mut chat, &system).await;
@@ -427,8 +449,10 @@ impl Agent<'_> {
             let mut message = Message { content, tool_calls: reply.tool_calls, ..Message::assistant() };
             for (call, done) in calls.iter().zip(&mut message.tool_calls) {
                 guard.observe(&call.name, &call.arguments);
-                let (out, notes) = self.call(*steps, call, record.clone()).await;
+                let (mut out, notes) = self.call(*steps, call, record.clone()).await;
                 *steps += 1;
+                done.images = out.keep_images(self.store, self.chat_id);
+                images.names.extend(done.images.iter().cloned());
                 done.result = Some(out.text);
                 done.error = out.error;
                 done.note = (!notes.is_empty()).then(|| notes.join("\n\n"));

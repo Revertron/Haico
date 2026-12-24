@@ -11,6 +11,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// An image to show the model, in a format servers take.
+pub struct Picture {
+    pub ext: &'static str,
+    pub bytes: Vec<u8>,
+}
+
 /// Every file tool, in the order they are offered.
 pub const ALL: [&str; 7] = ["list_dir", "glob", "grep", "read_file", "write_file", "edit_file", APPEND];
 /// The ones that change files.
@@ -67,7 +73,7 @@ pub fn definition(name: &str) -> Option<Value> {
             json!(["pattern"]),
         ),
         "read_file" => (
-            "Read a text file of the project. Each line comes with its number, a tab, then the line's text. Returns up to 2000 lines; use offset and limit for more. Read a file before you change it.",
+            "Read a text file of the project. Each line comes with its number, a tab, then the line's text. Returns up to 2000 lines; use offset and limit for more. Read a file before you change it. A PNG, JPEG, GIF or WebP comes back as an image, so this is also how to look at a screenshot or a mockup.",
             json!({
                 "path": { "type": "string", "description": "The file, relative to the project folder" },
                 "offset": { "type": "integer", "description": "The first line to read, counted from 1 (default 1)" },
@@ -129,14 +135,21 @@ pub type Record = Arc<dyn Fn(Written) + Send + Sync>;
 
 /// Runs a file tool in `root`. The work is blocking file I/O, so it goes to the blocking pool
 /// rather than stall the controller's two runtime threads.
-pub async fn call(root: &Path, name: &str, args: &Value, seen: &SharedSeen, record: Option<Record>) -> Output {
+pub async fn call(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    seen: &SharedSeen,
+    max_image_mb: u64,
+    record: Option<Record>,
+) -> Output {
     // Stop aborts the turn, which drops this future, but a thread on the blocking pool can't be
     // aborted: without the flag a grep over a big tree would read on with nobody to answer.
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let (root, owned, args, seen) = (root.to_path_buf(), name.to_string(), args.clone(), seen.clone());
     tokio::task::spawn_blocking(move || {
-        let output = call_blocking(&root, &owned, &args, &seen, &cancel);
+        let output = call_blocking(&root, &owned, &args, &seen, max_image_mb, &cancel);
         let written = seen.lock().unwrap().written.take();
         if let (Some(record), Some(written)) = (record, written) {
             record(written);
@@ -156,12 +169,20 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, cancel: &AtomicBool) -> Output {
+fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, max_image_mb: u64, cancel: &AtomicBool) -> Output {
     let real_root = match root.canonicalize() {
         Ok(r) => r,
         Err(e) => return Output::err(format!("The project folder {} can't be opened: {e}", root.display())),
     };
     let path = args["path"].as_str().map(str::trim).unwrap_or("");
+    if name == "read_file"
+        && let Some(read) = picture(&real_root, path, max_image_mb)
+    {
+        return match read {
+            Ok((shown, about, picture)) => Output { images: vec![picture], ..Output::ok(format!("{shown} is a {about}.")) },
+            Err(why) => Output::err(why),
+        };
+    }
     let mut writing = WRITES.contains(&name).then(|| WRITING.lock().unwrap_or_else(|e| e.into_inner()));
     let result = match name {
         "list_dir" => list_dir(&real_root, if path.is_empty() { "." } else { path }),
@@ -427,6 +448,74 @@ fn text_of(file: &Path, shown: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// What kind of image a file is, and the extension it is kept under. By its first bytes: a JPEG
+/// named .png is common, and a server that is told the wrong type fails to decode it.
+fn image_kind(head: &[u8]) -> Option<(&'static str, &'static str)> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("PNG", "png"))
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(("JPEG", "jpg"))
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some(("GIF", "gif"))
+    } else if head.len() >= 12 && head.starts_with(b"RIFF") && head[8..12] == *b"WEBP" {
+        Some(("WebP", "webp"))
+    } else {
+        None
+    }
+}
+
+/// A file that is an image: its name in answers, what it is, and the image as it is sent. None for
+/// any other file, one that isn't there included.
+fn picture(root: &Path, path: &str, max_mb: u64) -> Option<Result<(String, String, Picture), String>> {
+    use std::io::Read;
+    let (file, shown) = resolve(root, path).ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(&file).ok()?.take(12).read_to_end(&mut head).ok()?;
+    let (kind, _) = image_kind(&head)?;
+    let load = || {
+        let failed = |e: std::io::Error| format!("{shown} is a {kind} image that can't be read: {e}");
+        // Before all of it is read.
+        fits(&shown, kind, std::fs::metadata(&file).map_err(failed)?.len(), max_mb)?;
+        std::fs::read(&file).map_err(failed)
+    };
+    let shown_image = match load() {
+        Ok(bytes) => to_show(&shown, bytes, max_mb)?,
+        Err(why) => Err(why),
+    };
+    Some(shown_image.map(|(about, picture)| (shown, about, picture)))
+}
+
+fn fits(shown: &str, kind: &str, size: u64, max_mb: u64) -> Result<(), String> {
+    if size <= max_mb.saturating_mul(1024 * 1024) {
+        return Ok(());
+    }
+    Err(format!(
+        "{shown} is a {kind} image of {}, too big to show: the limit in Haico's settings is {max_mb} MB.",
+        file_size(size)
+    ))
+}
+
+/// An image as it is sent, after what it is; `shown` names it where it can't be. None when the
+/// bytes are no image of a kind servers take.
+pub fn to_show(shown: &str, bytes: Vec<u8>, max_mb: u64) -> Option<Result<(String, Picture), String>> {
+    let (kind, ext) = image_kind(&bytes)?;
+    let size = bytes.len() as u64;
+    let convert = || {
+        fits(shown, kind, size, max_mb)?;
+        if ext != "webp" {
+            return Ok(Picture { ext, bytes });
+        }
+        // From haico: LM Studio refuses `image/webp`, and llama.cpp can't decode it whatever it is called.
+        let failed = |e: image::ImageError| format!("{shown} is a {kind} image that can't be read: {e}");
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).map_err(failed)?;
+        let mut png = Vec::new();
+        decoded.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(failed)?;
+        fits(shown, kind, png.len() as u64, max_mb)?;
+        Ok(Picture { ext: "png", bytes: png })
+    };
+    Some(convert().map(|picture| (format!("{kind} image, {}", file_size(size)), picture)))
+}
+
 fn read_file(root: &Path, path: &str, args: &Value, seen: &mut Seen) -> Result<String, String> {
     let (file, shown) = resolve(root, path)?;
     let on_disk = text_of(&file, &shown)?;
@@ -479,10 +568,18 @@ pub fn index(root: &Path) -> Vec<String> {
 }
 
 /// A file or folder of the project the user named, read for the model as read_file or list_dir
-/// would; None when there is nothing by that name.
-pub fn mentioned(root: &Path, path: &str, seen: &mut Seen) -> Option<Mention> {
+/// would, with the image if it is one; None when there is nothing by that name.
+pub fn mentioned(root: &Path, path: &str, seen: &mut Seen, max_image_mb: u64) -> Option<(Mention, Option<Picture>)> {
     let root = root.canonicalize().ok()?;
     let (full, shown) = resolve(&root, path).ok().filter(|(full, _)| full.exists())?;
+    if let Some(read) = picture(&root, path, max_image_mb) {
+        return Some(match read {
+            Ok((shown, about, picture)) => {
+                (Mention { text: format!("{shown} is a {about}."), path: shown, about, image: None }, Some(picture))
+            }
+            Err(why) => (Mention::not_sent(shown, why), None),
+        });
+    }
     let (read, about) = if full.is_dir() {
         (list_dir(&root, path), "folder".to_string())
     } else {
@@ -495,11 +592,11 @@ pub fn mentioned(root: &Path, path: &str, seen: &mut Seen) -> Option<Mention> {
         };
         (read, about)
     };
-    Some(match read {
-        Ok(text) => Mention { path: shown, about, text },
-        // The model is told as well, or it would take the name for a file it has been given.
-        Err(why) => Mention { path: shown, about: format!("not sent: {why}"), text: why },
-    })
+    let mention = match read {
+        Ok(text) => Mention { path: shown, about, text, image: None },
+        Err(why) => Mention::not_sent(shown, why),
+    };
+    Some((mention, None))
 }
 
 /// What a write or an edit would change, as a unified diff: what the user approves and the
@@ -830,6 +927,37 @@ mod tests {
         assert!(edit("= 1;", "= 9;", false).unwrap_err().contains("occurs 2 times"));
         assert_eq!(edit("= 1;", "= 9;", true).unwrap(), "Edited x.rs: 2 replacements.");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 9;\nb = 9;\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn images_are_told_by_their_bytes_and_sent_in_a_format_servers_take() {
+        let root = project("images");
+        let read = |path: &str, max_mb: u64| {
+            call_blocking(&root, "read_file", &json!({ "path": path }), &SharedSeen::default(), max_mb, &AtomicBool::new(false))
+        };
+        let encoded = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut bytes, format).unwrap();
+            bytes.into_inner()
+        };
+        let png = encoded(image::ImageFormat::Png);
+        // The name says nothing: this one is a PNG.
+        std::fs::write(root.join("a.jpg"), &png).unwrap();
+        let out = read("a.jpg", 1);
+        assert!(!out.error && out.text.starts_with("a.jpg is a PNG image, "), "{}", out.text);
+        assert!(out.images.len() == 1 && out.images[0].ext == "png" && out.images[0].bytes == png);
+        std::fs::write(root.join("b.webp"), encoded(image::ImageFormat::WebP)).unwrap();
+        let out = read("b.webp", 1);
+        assert!(out.text.contains("a WebP image") && out.images[0].ext == "png", "{}", out.text);
+        assert!(out.images[0].bytes.starts_with(b"\x89PNG"));
+        // One that is broken or too big is said to be, and the limit with it.
+        std::fs::write(root.join("c.webp"), b"RIFF\0\0\0\0WEBPjunk").unwrap();
+        let out = read("c.webp", 1);
+        assert!(out.error && out.images.is_empty() && out.text.contains("can't be read"), "{}", out.text);
+        let out = read("a.jpg", 0);
+        assert!(out.error && out.images.is_empty() && out.text.contains("limit in Haico's settings is 0 MB"), "{}", out.text);
+        assert!(read("../a.jpg", 1).text.contains("outside"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

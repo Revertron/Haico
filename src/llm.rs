@@ -99,6 +99,13 @@ fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether a server refused a request for the images in it: "image input is not supported"
+/// (llama.cpp), "does not support images", "is not a multimodal model" and the like.
+pub fn refuses_images(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["image", "vision", "multimodal", "mmproj"].iter().any(|w| error.contains(w))
+}
+
 /// The readable text of an HTML error page: the body's text with tags dropped, minus the
 /// `<head>` (whose title is usually just "Error").
 fn html_text(html: &str) -> String {
@@ -162,7 +169,9 @@ impl Client {
         } else {
             format!("The server returned {status}: {detail}")
         };
-        if status_is_transient(status.as_u16()) { anyhow::Error::new(Transient(message)) } else { anyhow!(message) }
+        // llama.cpp answers images it can't take with a 500, which no retry will change.
+        let transient = status_is_transient(status.as_u16()) && !refuses_images(&message);
+        if transient { anyhow::Error::new(Transient(message)) } else { anyhow!(message) }
     }
 
     /// Streams a chat completion, handing each piece to `on_chunk` as it arrives. Servers that
@@ -364,7 +373,7 @@ impl Client {
                     name: m["display_name"].as_str().unwrap_or(&id).to_string(),
                     id,
                     loaded: !instances.is_empty(),
-                    vision: m["capabilities"]["vision"].as_bool().unwrap_or(false),
+                    vision: m["capabilities"]["vision"].as_bool(),
                     no_effort: m["capabilities"]["reasoning"]["allowed_options"].as_array().is_none_or(|a| a.is_empty()),
                     context_length: loaded_ctx.or(m["max_context_length"].as_u64()),
                     parallel: instances.iter().find_map(|i| i["config"]["parallel"].as_u64()).map(|n| n as usize),
@@ -392,7 +401,8 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub loaded: bool,
-    pub vision: bool,
+    /// Whether it takes images; None where the server doesn't say, as only LM Studio does.
+    pub vision: Option<bool>,
     /// LM Studio lists no reasoning options for it. It may well think, but asking for a level
     /// changes nothing.
     pub no_effort: bool,

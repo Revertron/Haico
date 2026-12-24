@@ -1,7 +1,7 @@
 //! Files and folders of the project named in a message with an @: finding the names in the
 //! text, reading what they name for the model, and what the composer's list offers.
 
-use crate::files;
+use crate::files::{self, Picture};
 use crate::seen::Seen;
 use crate::store::Mention;
 use std::ops::Range;
@@ -54,8 +54,14 @@ pub fn written(path: &str) -> String {
 }
 
 /// Reads what a message names, once each. What names nothing in the project is left alone: an @
-/// has other uses.
-pub fn read(root: &Path, text: &str, seen: &mut Seen) -> Vec<Mention> {
+/// has other uses. `keep` puts an image with the chat's, and gives the name it got.
+pub fn read(
+    root: &Path,
+    text: &str,
+    seen: &mut Seen,
+    max_image_mb: u64,
+    keep: impl Fn(&Picture) -> anyhow::Result<String>,
+) -> Vec<Mention> {
     let mut found: Vec<Mention> = Vec::new();
     for (_, name) in mentions(text) {
         // As typed by hand: "see @src/main.rs:12, please".
@@ -63,10 +69,14 @@ pub fn read(root: &Path, text: &str, seen: &mut Seen) -> Vec<Mention> {
         let file = bare.split_once(':').map_or(bare, |(file, _)| file);
         // Dots alone would name the project itself.
         let tries = [name, bare, file].into_iter().filter(|n| n.contains(char::is_alphanumeric));
-        let mention = tries.into_iter().find_map(|n| files::mentioned(root, n, seen));
-        if let Some(mention) = mention.filter(|m| !found.iter().any(|f| f.path == m.path)) {
-            found.push(mention);
+        let mention = tries.into_iter().find_map(|n| files::mentioned(root, n, seen, max_image_mb));
+        let Some((mut mention, picture)) = mention.filter(|(m, _)| !found.iter().any(|f| f.path == m.path)) else { continue };
+        match picture.as_ref().map(&keep) {
+            Some(Ok(name)) => mention.image = Some(name),
+            Some(Err(e)) => mention = Mention::not_sent(mention.path, format!("{e:#}")),
+            None => {}
         }
+        found.push(mention);
     }
     found
 }
@@ -163,7 +173,7 @@ mod tests {
         let mut seen = Seen::default();
         let text = "In @src/main.rs:1, and @src/main.rs, like @\"my notes.txt\" in @src (not @nobody, a@src, or \
                     @../secret, or @...), @logo.png @long.txt.";
-        let found = read(&dir, text, &mut seen);
+        let found = read(&dir, text, &mut seen, 20, |_| unreachable!("none is an image"));
         let names: Vec<_> = found.iter().map(|m| (m.path.as_str(), m.about.as_str())).collect();
         assert_eq!(names[..3], [("src/main.rs", "1 line"), ("my notes.txt", "2 lines"), ("src", "folder")]);
         assert!(names[3].0 == "logo.png" && names[3].1.contains("not a text file"), "{names:?}");

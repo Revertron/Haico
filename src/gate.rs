@@ -235,6 +235,8 @@ impl Gate {
         if let Some(text) = outcome.updated_output {
             shown.push(HookNote { text: format!("{} hook changed the result", event.name()), bad: false });
             out.text = text;
+            // A hook that takes something out of a result would have the image show it after all.
+            out.images.clear();
         }
         self.show(Some(index), shown);
         hooks::for_model(event, &feedback)

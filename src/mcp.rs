@@ -9,9 +9,11 @@
 //! tools go by that policy until they are set by themselves (`store::policy`).
 
 use crate::controller::Event;
+use crate::files::{self, Picture};
 use crate::shell::CREATE_NO_WINDOW;
 use crate::tools::{Output, truncate_at_boundary};
 use crate::turn::estimate_tokens;
+use base64::Engine;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
 use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
@@ -269,8 +271,8 @@ impl Tool {
         )
     }
 
-    pub async fn call(&self, args: Value) -> Output {
-        self.hub.call(self, args).await
+    pub async fn call(&self, args: Value, max_image_mb: u64) -> Output {
+        self.hub.call(self, args, max_image_mb).await
     }
 }
 
@@ -489,7 +491,7 @@ impl Hub {
         tools
     }
 
-    async fn call(&self, tool: &Tool, args: Value) -> Output {
+    async fn call(&self, tool: &Tool, args: Value, max_image_mb: u64) -> Output {
         let (key, project) = &tool.server;
         let arguments = match args {
             Value::Object(map) => Some(map),
@@ -526,7 +528,9 @@ impl Hub {
         };
         match result {
             Ok(result) => {
-                let mut out = output(&result);
+                // Decoding an image is CPU work; keep it off the async workers.
+                let read = tokio::task::spawn_blocking(move || output(&result, max_image_mb)).await;
+                let mut out = read.unwrap_or_else(|e| Output::err(format!("The result can't be read: {e}")));
                 out.text = cut(out.text, server.max_kb);
                 out
             }
@@ -779,14 +783,40 @@ fn simplify(schema: &mut Value) {
     }
 }
 
-/// A result as text for the model; what isn't text is named, so that it knows of it.
-fn output(result: &CallToolResult) -> Output {
+/// An image a result has in base64, after what it is, or why it can't be shown. None when it is no
+/// image of a kind servers take.
+fn image(data: &Value, max_mb: u64) -> Option<Result<(String, Picture), String>> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_str()?).ok()?;
+    files::to_show("What the tool also returned", bytes, max_mb)
+}
+
+/// A result as text and images for the model; what is neither is named, so that it knows of it.
+fn output(result: &CallToolResult, max_image_mb: u64) -> Output {
     let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<Picture> = Vec::new();
     for block in &result.content {
         // By the protocol's own names, which stay as they are when rmcp's types change.
         let block = serde_json::to_value(block).unwrap_or_default();
         let text = |v: &Value| v.as_str().unwrap_or("unknown").to_string();
-        match block["type"].as_str().unwrap_or_default() {
+        let kind = block["type"].as_str().unwrap_or_default();
+        let shown = match kind {
+            "image" => image(&block["data"], max_image_mb),
+            "resource" => image(&block["resource"]["blob"], max_image_mb),
+            _ => None,
+        };
+        match shown {
+            Some(Ok((about, picture))) => {
+                texts.push(format!("[haico] The tool also returned a {about}."));
+                images.push(picture);
+                continue;
+            }
+            Some(Err(why)) => {
+                texts.push(format!("[haico] {why}"));
+                continue;
+            }
+            None => {}
+        }
+        match kind {
             "text" => texts.push(text(&block["text"])),
             kind @ ("image" | "audio") => texts.push(format!(
                 "[haico] The tool also returned {} ({}), which can't be shown to you.",
@@ -808,7 +838,7 @@ fn output(result: &CallToolResult) -> Output {
     }
     let error = result.is_error == Some(true);
     let text = if texts.is_empty() { "(The tool returned nothing.)".into() } else { texts.join("\n") };
-    Output { text, error }
+    Output { text, error, images }
 }
 
 /// Keeps a result to `max_kb`: a whole database table would be sent again with every request.
@@ -911,13 +941,25 @@ mod tests {
 
     #[test]
     fn a_result_is_text_with_the_rest_named_and_no_longer_than_set() {
-        let read = |v: Value| output(&serde_json::from_value(v).unwrap());
+        let read = |v: Value| output(&serde_json::from_value(v).unwrap(), 1);
         let out = read(json!({ "isError": true, "content": [
             { "type": "text", "text": "one" },
             { "type": "image", "data": "AAAA", "mimeType": "image/png" },
             { "type": "resource", "resource": { "uri": "file:///a", "text": "two" } },
         ] }));
+        // Not a PNG, whatever it says.
         assert!(out.error && out.text.starts_with("one\n[haico]") && out.text.contains("image/png") && out.text.ends_with("two"));
+        assert!(out.images.is_empty());
+        let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n and so on");
+        let shot = json!({ "content": [
+            { "type": "image", "data": png, "mimeType": "image/jpeg" },
+            { "type": "resource", "resource": { "uri": "file:///b", "blob": png } },
+        ] });
+        let out = read(shot.clone());
+        assert_eq!(out.images.iter().map(|i| i.ext).collect::<Vec<_>>(), ["png", "png"]);
+        assert_eq!(out.text, ["[haico] The tool also returned a PNG image, 18 B."; 2].join("\n"));
+        let out = output(&serde_json::from_value(shot).unwrap(), 0);
+        assert!(out.images.is_empty() && out.text.contains("limit in Haico's settings is 0 MB"), "{}", out.text);
         assert_eq!(read(json!({ "content": [], "structuredContent": { "rows": 3 } })).text, r#"{"rows":3}"#);
 
         let long = "я".repeat(1500);
@@ -962,7 +1004,7 @@ mod tests {
         let keys = [server.key()];
         let (first, second) = tokio::join!(hub.offer(&keys, Some(&projects[0])), hub.offer(&keys, Some(&projects[1])));
         let ask = async |tools: &[Tool], own: &str| {
-            let out = tools.iter().find(|t| t.own == own).unwrap().call(json!({})).await;
+            let out = tools.iter().find(|t| t.own == own).unwrap().call(json!({}), 1).await;
             if out.error { Err(out.text) } else { Ok(out.text) }
         };
         let told = ask(&first, "where").await.unwrap();

@@ -258,6 +258,7 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
                     // As a skill's path begins, and no file's.
                     _ if path.starts_with('/') => Mdi::School,
                     "folder" => Mdi::Folder,
+                    about if about.contains(" image, ") => Mdi::Image,
                     _ => Mdi::FileDocument,
                 };
                 div()
@@ -537,6 +538,8 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         }
         let change = call.changes.first();
         let (look, doing, done) = tool_look(&call.name);
+        // An MCP tool keeps its plug: it is what tells whose it is.
+        let look = if call.images.is_empty() || mcp::shown(&call.name).is_some() { look } else { Mdi::Image };
         let tool_key = format!("{key}:tool{i}");
         let open = rows.open.contains(&tool_key);
         let pending = call.result.is_none() && rows.busy && !m.stopped;
@@ -605,7 +608,12 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                     .text_color(p.muted)
                     .text_size(px(12.))
                     .font_family("Cascadia Mono")
-                    .child(content),
+                    .child(content)
+                    .children(call.images.iter().map(|path| {
+                        // In a row of its own, or it would be stretched to the column's width.
+                        let picture = img(path.clone()).h(px(240.)).max_w_full().object_fit(ObjectFit::Contain).rounded(px(5.));
+                        div().flex().mt(px(8.)).child(picture)
+                    })),
             );
         }
     }

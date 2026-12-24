@@ -4,7 +4,32 @@
 
 use crate::mention;
 use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall};
+use crate::tools;
 use serde_json::{Value, json};
+
+/// What a model that takes no images is told where it has read one.
+const BLIND: &str = "[haico] The image can't be shown to you: this model, or the server it runs on, takes no images.";
+
+/// What goes out as the user's words before the next message: with it when it is the user's, else
+/// on its own.
+#[derive(Default)]
+struct Before {
+    text: Option<String>,
+    /// The images tool calls have read, as content parts. A tool's result can only hold text, and
+    /// nothing may stand between the results of one reply, so they follow the last.
+    images: Vec<Value>,
+}
+
+impl Before {
+    fn alone(self) -> Option<Value> {
+        let Before { text, images: mut parts } = self;
+        if parts.is_empty() {
+            return text.map(|text| json!({ "role": "user", "content": text }));
+        }
+        parts.extend(text.map(|text| json!({ "type": "text", "text": text })));
+        Some(json!({ "role": "user", "content": parts }))
+    }
+}
 
 /// The request for the next reply: the system prompt and the expert's sampling, then the
 /// history. Failed replies are left out.
@@ -16,24 +41,31 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
     // Notes stand for the older messages of a long conversation (`compact.rs`). They come as
     // the user's words, and with the question when one follows: many chat templates refuse
     // two user messages in a row. What a hook answered a reply with goes out the same way.
-    let (from, mut before) = match chat.compactions.last() {
-        Some(c) => (c.at.min(chat.messages.len()), Some(c.text.clone())),
-        None => (0, None),
-    };
-    let alone = |text: Option<String>| text.map(|text| json!({ "role": "user", "content": text }));
+    let from = first_sent(chat);
+    let mut before = Before { text: chat.compactions.last().map(|c| c.text.clone()), ..Default::default() };
     for m in chat.messages[from..].iter().filter(|m| m.blocked.is_none()) {
         match m.role {
             Role::User => {
-                let content = question(chat, m, before.take().as_deref(), store);
+                let content = question(chat, m, std::mem::take(&mut before), store);
                 messages.push(json!({ "role": "user", "content": content }));
             }
             Role::Assistant if !m.tool_calls.is_empty() => {
-                messages.extend(alone(before.take()));
+                messages.extend(std::mem::take(&mut before).alone());
                 messages.push(assistant(chat, m));
                 // Every call needs an answer, even one a stop cut short.
                 for call in &m.tool_calls {
                     let mut result =
                         call.result.clone().unwrap_or_else(|| "The call was interrupted before it finished.".into());
+                    if chat.blind && !call.images.is_empty() {
+                        result.push_str(&format!("\n\n{BLIND}"));
+                    } else {
+                        // An MCP call's label is all of its arguments, which can be long.
+                        let from = match crate::mcp::split(&call.name) {
+                            Some(_) => call.name.clone(),
+                            None => format!("{} {}", call.name, tools::label(&call.name, &call.arguments)),
+                        };
+                        before.images.extend(call.images.iter().flat_map(|name| image(chat, name, &from, store)));
+                    }
                     if let Some(note) = &call.note {
                         result.push_str(&format!("\n\n{note}"));
                     }
@@ -42,21 +74,49 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
             }
             Role::Assistant if m.content.trim().is_empty() => {}
             Role::Assistant => {
-                messages.extend(alone(before.take()));
+                messages.extend(std::mem::take(&mut before).alone());
                 messages.push(assistant(chat, m));
             }
         }
         if let Some(go_on) = &m.go_on {
-            before = Some(before.map_or(go_on.clone(), |b| format!("{b}\n\n{go_on}")));
+            before.text = Some(before.text.map_or(go_on.clone(), |b| format!("{b}\n\n{go_on}")));
         }
     }
-    messages.extend(alone(before));
+    messages.extend(before.alone());
     let mut body = model_fields(chat);
     body["messages"] = json!(messages);
     if let Some(e) = expert {
         set_sampling(&mut body, e);
     }
     body
+}
+
+/// The first message that is sent as it is: the ones before it are summarized.
+fn first_sent(chat: &Chat) -> usize {
+    chat.compactions.last().map_or(0, |c| c.at.min(chat.messages.len()))
+}
+
+/// Whether the request has images the model has read, rather than the user attached.
+pub fn has_read_images(chat: &Chat) -> bool {
+    let read = |m: &Message| m.tool_calls.iter().any(|c| !c.images.is_empty()) || m.mentions.iter().any(|n| n.image.is_some());
+    !chat.blind && chat.messages[first_sent(chat)..].iter().any(|m| m.blocked.is_none() && read(m))
+}
+
+/// An image the model has read as content parts, after where it is from: nothing else ties it to
+/// its call. None for a missing file, which is left out rather than fail the whole request.
+fn image(chat: &Chat, name: &str, from: &str, store: &Store) -> Vec<Value> {
+    let label = json!({ "type": "text", "text": format!("[haico] The image from {from}:") });
+    image_part(chat, name, store).map_or(Vec::new(), |part| vec![label, part])
+}
+
+fn image_part(chat: &Chat, name: &str, store: &Store) -> Option<Value> {
+    match store.image_data_url(&chat.id, name) {
+        Ok(url) => Some(json!({ "type": "image_url", "image_url": { "url": url } })),
+        Err(e) => {
+            eprintln!("chat {}: {e:#}", chat.id);
+            None
+        }
+    }
 }
 
 /// Only what the expert sets goes out; the rest is the server's to choose. The repeat penalty
@@ -96,22 +156,22 @@ pub fn model_fields(chat: &Chat) -> Value {
 
 /// A user message's content: its text, or its text and images; after what has to be said before
 /// it, if anything.
-fn question(chat: &Chat, m: &Message, before: Option<&str>, store: &Store) -> Value {
+fn question(chat: &Chat, m: &Message, before: Before, store: &Store) -> Value {
     let named = mention::for_model(&m.mentions);
-    let text: Vec<&str> =
-        [before,Some(m.content.as_str()), named.as_deref(), m.note.as_deref()].into_iter().flatten().collect();
-    let text = text.join("\n\n");
-    if m.images.is_empty() {
+    let read: Vec<_> = m.mentions.iter().filter_map(|n| Some((n.image.as_ref()?, n.path.as_str()))).collect();
+    let blind = (chat.blind && !read.is_empty()).then_some(BLIND);
+    let text = [before.text.as_deref(), Some(m.content.as_str()), named.as_deref(), blind, m.note.as_deref()];
+    let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    let mut images: Vec<Value> = m.images.iter().filter_map(|name| image_part(chat, name, store)).collect();
+    if !chat.blind {
+        images.extend(read.into_iter().flat_map(|(name, path)| image(chat, name, path, store)));
+    }
+    let mut parts = before.images;
+    if parts.is_empty() && images.is_empty() {
         return json!(text);
     }
-    let mut parts = vec![json!({ "type": "text", "text": text })];
-    for name in &m.images {
-        match store.image_data_url(&chat.id, name) {
-            Ok(url) => parts.push(json!({ "type": "image_url", "image_url": { "url": url } })),
-            // A missing file is left out rather than failing the whole request.
-            Err(e) => eprintln!("chat {}: {e:#}", chat.id),
-        }
-    }
+    parts.push(json!({ "type": "text", "text": text }));
+    parts.extend(images);
     json!(parts)
 }
 
