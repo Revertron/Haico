@@ -21,7 +21,7 @@ use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{
     AgentRun, Change, Chat, Compaction, Config, Expert, Folder, HookNote, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
-    Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir,
+    Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir, video_length,
 };
 use crate::tasks::{self, Question};
 use crate::thoughts;
@@ -415,7 +415,7 @@ struct Attachment {
 
 enum Attached {
     Image { ext: String, bytes: Arc<Vec<u8>> },
-    Video(Vec<files::Picture>),
+    Video(video::Clip),
 }
 
 /// A message sent while a turn ran.
@@ -519,6 +519,8 @@ pub struct Controller {
     no_effort: HashSet<(String, String)>,
     /// The models whose server says they take no images.
     blind: HashSet<(String, String)>,
+    /// The models whose server says they take whole videos, and has not refused one since.
+    watches: HashSet<(String, String)>,
     /// Each model's room for sub-agents, shared by all chats.
     slots: HashMap<(String, String), Arc<Slots>>,
 }
@@ -564,6 +566,7 @@ impl Controller {
             parallel: HashMap::new(),
             no_effort: HashSet::new(),
             blind: HashSet::new(),
+            watches: HashSet::new(),
             slots: HashMap::new(),
         }
     }
@@ -830,6 +833,7 @@ impl Controller {
                     };
                     relist(&mut self.no_effort, |m| m.no_effort);
                     relist(&mut self.blind, |m| m.vision == Some(false));
+                    relist(&mut self.watches, |m| m.video);
                     for m in &models {
                         if let Some(n) = m.context_length {
                             self.context_lengths.insert((server.clone(), m.id.clone()), n);
@@ -1519,7 +1523,8 @@ impl Controller {
     /// Has a video's frames taken out, off this thread: that can be many seconds' work.
     fn attach_video(&self, name: String, path: PathBuf) {
         self.toast(format!("Taking frames from {name}…"));
-        let (tx, events, sampling) = (self.tx.clone(), self.events.clone(), self.config.sight().video);
+        // Which model it is for is known once it is sent.
+        let (tx, events, sampling) = (self.tx.clone(), self.events.clone(), self.config.sight(true).video);
         tokio::task::spawn_blocking(move || match video::read(&path, None, None, sampling, &AtomicBool::new(false)) {
             Ok(clip) => drop(tx.send(Input::Video { name, clip })),
             Err(why) => drop(events.send(Event::Toast(format!("{name} can't be attached: {why}")))),
@@ -1529,10 +1534,7 @@ impl Controller {
     fn add_video(&mut self, name: String, clip: video::Clip) {
         let Some(first) = clip.frames.first() else { return };
         let (ext, bytes, about) = (first.ext.to_string(), Arc::new(first.bytes.clone()), clip.about());
-        if clip.sparse {
-            self.toast(format!("{name}: {about}, the most that Settings allow"));
-        }
-        self.add(name, Attached::Video(clip.frames), ext, bytes, Some(about));
+        self.add(name, Attached::Video(clip), ext, bytes, Some(about));
     }
 
     fn add(&mut self, name: String, content: Attached, ext: String, bytes: Arc<Vec<u8>>, video: Option<String>) {
@@ -1660,11 +1662,19 @@ impl Controller {
         let Some(queue) = self.queued.remove(chat_id).filter(|q| !q.is_empty()) else { return false };
         let (mut texts, mut images) = (Vec::new(), Vec::new());
         for message in queue {
+            let watches = self.watches.contains(&(message.options.server.clone(), message.options.model.clone()));
             for a in message.attachments {
                 let save = |bytes: &[u8], ext: &str, at| self.store.save_image(chat_id, bytes, ext, at);
                 let saved = match &a.content {
                     Attached::Image { ext, bytes } => save(bytes, ext, None).map(|name| vec![name]),
-                    Attached::Video(frames) => frames.iter().map(|f| save(&f.bytes, f.ext, f.at)).collect(),
+                    Attached::Video(clip) => {
+                        let whole = clip.whole.iter().filter(|_| watches);
+                        if clip.sparse && whole.clone().next().is_none() {
+                            let n = clip.frames.len();
+                            self.toast(format!("The model is shown {n} frames of {}, the most that Settings allow", a.name));
+                        }
+                        whole.chain(&clip.frames).map(|f| save(&f.bytes, f.ext, f.at)).collect()
+                    }
                 };
                 match saved {
                     Ok(files) => images.extend(files),
@@ -1749,12 +1759,19 @@ impl Controller {
             return;
         }
         if need == Need::Blind {
-            let Some(chat) = self.chat(chat_id).filter(|c| request::has_read_images(c)) else {
+            let Some(chat) = self.chat(chat_id) else { return };
+            if request::has_whole_videos(chat) {
+                chat.watches = false;
+                let refused = (chat.server.clone(), chat.model.clone());
+                self.watches.remove(&refused);
+                self.toast("The server refused the video, so the model gets frames of it instead");
+            } else if request::has_read_images(chat) {
+                chat.blind = true;
+                self.toast("The server refused the images the model has read, so it goes on without them");
+            } else {
                 let _ = reply.send(Next::Full);
                 return;
-            };
-            chat.blind = true;
-            self.toast("The server refused the images the model has read, so it goes on without them");
+            }
         }
         let window = self.chats.iter().find(|c| c.id == chat_id).and_then(|c| self.window(&c.server, &c.model));
         let Some(turn) = self.turns.get_mut(chat_id) else { return };
@@ -2029,7 +2046,9 @@ impl Controller {
         }
         let asked = (server.name.clone(), options.model.clone());
         let (no_effort, blind) = (self.no_effort.contains(&asked), self.blind.contains(&asked));
+        let watches = self.watches.contains(&asked) && self.config.max_video_mb > 0;
         let Some(chat) = self.chat(chat_id) else { return };
+        chat.watches = watches;
         // One found out from a refusal stays so, until another model is chosen.
         chat.blind = blind || chat.blind && chat.server == server.name && chat.model == options.model;
         chat.server = server.name.clone();
@@ -2132,7 +2151,7 @@ impl Controller {
                 seen,
                 mcp: Default::default(),
                 skills: skills.clone(),
-                sight: self.config.sight(),
+                sight: self.config.sight(watches),
             },
             helpers,
             mcp_servers,
@@ -2531,6 +2550,10 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
     // While streaming, an inline <think> preamble shows as reasoning already.
     let (think, answer) = if m.reasoning.is_empty() { markdown::split_think(&m.content) } else { (None, m.content.as_str()) };
     let reasoning = if m.reasoning.is_empty() { think.unwrap_or_default() } else { &m.reasoning };
+    // A whole video shows by its frames.
+    let shown = |names: &[String]| -> Vec<PathBuf> {
+        names.iter().filter(|n| video_length(n).is_none()).filter_map(|n| store.image_path(chat_id, n)).collect()
+    };
     MessageView {
         role: m.role.clone(),
         text: answer.to_string(),
@@ -2538,7 +2561,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
         short_reasoning: m.short_reasoning.clone(),
         thinking: streaming && answer.trim().is_empty() && !reasoning.is_empty(),
         streaming,
-        images: m.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),
+        images: shown(&m.images),
         mentions: m.mentions.iter().map(|n| (n.path.clone(), n.about.clone())).collect(),
         stats: m.stats.clone(),
         error: m.error.clone(),
@@ -2554,7 +2577,7 @@ fn message_view(store: &Store, chat_id: &str, m: &Message, streaming: bool) -> M
                 stage: None,
                 verdict: c.verdict.clone(),
                 live: None,
-                images: c.images.iter().filter_map(|name| store.image_path(chat_id, name)).collect(),
+                images: shown(&c.images),
                 changes: c.changes.clone(),
                 agent: c.agent.clone(),
                 hooks: c.hooks.clone(),

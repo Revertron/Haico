@@ -630,6 +630,7 @@ impl HaicoView {
             Some("mcp") => Some(settings::Tab::Mcp),
             Some("skills") => Some(settings::Tab::Skills),
             Some("hooks") => Some(settings::Tab::Hooks),
+            Some("media") => Some(settings::Tab::Media),
             Some("general") => Some(settings::Tab::General),
             _ => None,
         };

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 pub struct Picture {
     pub ext: &'static str,
     pub bytes: Vec<u8>,
-    /// Its time in the video it is a frame of, in milliseconds.
+    /// Its time in the video it is a frame of, in milliseconds; of a whole video, its length.
     pub at: Option<u64>,
 }
 
@@ -519,14 +519,14 @@ fn watch(file: &Path, shown: &str, args: &Value, sampling: video::Sampling, canc
     match video::read(file, second("start"), second("end"), sampling, cancel) {
         Ok(clip) => {
             let mut text = format!("{shown} is a {}.", clip.about());
-            if clip.sparse {
+            if clip.sparse && clip.whole.is_none() {
                 text.push_str(&format!(
                     " The user's settings allow {} frames at a time, so these are further apart than the usual {} a second. To \
                      see a part more closely, read it with `start` and `end`.",
                     sampling.frames, sampling.fps
                 ));
             }
-            Output { images: clip.frames, ..Output::ok(text) }
+            Output { images: clip.whole.into_iter().chain(clip.frames).collect(), ..Output::ok(text) }
         }
         Err(why) => Output::err(format!("{shown} is a video that can't be shown: {why}.")),
     }
@@ -987,7 +987,7 @@ mod tests {
     fn images_are_told_by_their_bytes_and_sent_in_a_format_servers_take() {
         let root = project("images");
         let read = |path: &str, max_mb: u64| {
-            let sight = Sight { max_image_mb: max_mb, ..crate::store::Config::default().sight() };
+            let sight = Sight { max_image_mb: max_mb, ..crate::store::Config::default().sight(false) };
             call_blocking(&root, "read_file", &json!({ "path": path }), &SharedSeen::default(), sight, &AtomicBool::new(false))
         };
         let encoded = |format| {

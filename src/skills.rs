@@ -319,7 +319,7 @@ mod tests {
         std::fs::write(own.join("site/designs/a.md"), "round corners\n").unwrap();
         std::fs::write(own.join("secret.txt"), "x").unwrap();
         let skills = find(std::slice::from_ref(&own));
-        let ask = async |args: Value| call(&skills, &args, false, crate::store::Config::default().sight()).await;
+        let ask = async |args: Value| call(&skills, &args, false, crate::store::Config::default().sight(false)).await;
 
         let whole = ask(json!({ "name": "/Site" })).await;
         assert!(whole.text.ends_with("See designs/a.md.") && whole.text.contains("It has designs/:"), "{}", whole.text);

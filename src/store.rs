@@ -184,6 +184,8 @@ pub const DEFAULT_COMPRESS_OVER: u64 = 800;
 pub const DEFAULT_VIDEO_FPS: f64 = 2.;
 /// About 25,000 tokens.
 pub const DEFAULT_VIDEO_FRAMES: usize = 96;
+/// It goes out again with every request of the chat.
+pub const DEFAULT_VIDEO_MB: u64 = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -196,6 +198,9 @@ pub struct Config {
     /// a longer video's are further apart.
     pub video_fps: f64,
     pub video_frames: usize,
+    /// The largest video that is sent whole, in megabytes, to a model that takes videos; 0 has every
+    /// one sent as frames.
+    pub max_video_mb: u64,
     pub search: Search,
     /// The shell a project's run_command hands its command lines to.
     pub shell: ShellChoice,
@@ -257,6 +262,7 @@ impl Default for Config {
             max_image_mb: 20,
             video_fps: DEFAULT_VIDEO_FPS,
             video_frames: DEFAULT_VIDEO_FRAMES,
+            max_video_mb: DEFAULT_VIDEO_MB,
             search: Search::default(),
             shell: ShellChoice::default(),
             hook_shell: None,
@@ -285,10 +291,11 @@ impl Default for Config {
 }
 
 impl Config {
-    /// How much of images and videos the user lets the model be shown.
-    pub fn sight(&self) -> crate::files::Sight {
+    /// How much of images and videos the user lets the model be shown; `watches` when it takes videos.
+    pub fn sight(&self, watches: bool) -> crate::files::Sight {
         let fps = if self.video_fps > 0. { self.video_fps } else { DEFAULT_VIDEO_FPS };
-        let video = crate::video::Sampling { fps, frames: self.video_frames.max(1) };
+        let whole_mb = if watches { self.max_video_mb } else { 0 };
+        let video = crate::video::Sampling { fps, frames: self.video_frames.max(1), whole_mb };
         crate::files::Sight { max_image_mb: self.max_image_mb, video }
     }
     /// How many sub-agents the user lets this model run at once; None leaves it to the server.
@@ -599,6 +606,9 @@ pub struct Chat {
     /// the ones it read are left out. The user's attachments are not: they are told of the refusal.
     #[serde(skip)]
     pub blind: bool,
+    /// The model takes whole videos, by its server's list and until the server refuses one.
+    #[serde(skip)]
+    pub watches: bool,
     #[serde(default)]
     pub thoughts: Thoughts,
     /// The on/off switch chats were saved with before the effort replaced it; read once and
@@ -991,7 +1001,8 @@ impl Store {
     }
 
     /// Writes an image into the chat's folder and returns the file name it got.
-    /// `at` is the time of a video's frame, in milliseconds (`frame_time`).
+    /// `at` is the time of a video's frame, or the length of a whole video, in milliseconds
+    /// (`frame_time`, `video_length`).
     pub fn save_image(&self, chat_id: &str, bytes: &[u8], ext: &str, at: Option<u64>) -> Result<String> {
         let dir = self.images_dir(chat_id);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1100,18 +1111,35 @@ fn safe_id(id: &str) -> String {
 
 /// The time in milliseconds of an image that is a video's frame, which its file name has.
 pub fn frame_time(name: &str) -> Option<u64> {
-    name.rsplit_once('.')?.0.rsplit_once('-')?.1.strip_prefix('t')?.parse().ok()
+    stamp(name).filter(|(_, ext)| !crate::video::EXTENSIONS.contains(ext)).map(|(ms, _)| ms)
+}
+
+/// The length in milliseconds of one among a chat's images that is a whole video. Its frames follow.
+pub fn video_length(name: &str) -> Option<u64> {
+    stamp(name).filter(|(_, ext)| crate::video::EXTENSIONS.contains(ext)).map(|(ms, _)| ms)
+}
+
+/// What `save_image` put into a name as `at`, and the extension.
+fn stamp(name: &str) -> Option<(u64, &str)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    Some((stem.rsplit_once('-')?.1.strip_prefix('t')?.parse().ok()?, ext))
 }
 
 /// Whether the image `next` goes on the video that the one before it is from: only within one do
 /// the times rise.
 pub fn same_video(name: &str, next: &str) -> bool {
-    frame_time(name).zip(frame_time(next)).is_some_and(|(a, b)| a < b)
+    frame_time(next).is_some_and(|next| video_length(name).is_some() || frame_time(name).is_some_and(|at| at < next))
 }
 
-/// The MIME type for an image file name, by its extension.
+/// The MIME type for the file name of an image or a video, by its extension.
 pub fn image_mime(name: &str) -> &'static str {
     match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("wmv") => "video/x-ms-wmv",
         Some("png") => "image/png",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",

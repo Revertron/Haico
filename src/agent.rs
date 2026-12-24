@@ -427,6 +427,10 @@ impl Agent<'_> {
                 Err(e) => {
                     let error = format!("{e:#}");
                     if !compact::is_overflow(&error) {
+                        if request::has_whole_videos(&chat) && refuses_images(&error) {
+                            chat.watches = false;
+                            continue;
+                        }
                         if request::has_read_images(&chat) && refuses_images(&error) {
                             chat.blind = true;
                             continue;

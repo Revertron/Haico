@@ -8,8 +8,8 @@ use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
 use crate::store::{
-    Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES, Expert,
-    Server, ServerKind,
+    Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES,
+    DEFAULT_VIDEO_MB, Expert, Server, ServerKind,
 };
 use crate::turn::estimate_tokens;
 use gpui_kit::component::{
@@ -27,6 +27,7 @@ pub enum Tab {
     Servers,
     Experts,
     Web,
+    Media,
     Mcp,
     Skills,
     Hooks,
@@ -34,10 +35,11 @@ pub enum Tab {
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 8] = [
+const TABS: [(Tab, &str, Mdi); 9] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
+    (Tab::Media, "Media", Mdi::Image),
     (Tab::Mcp, "MCP", Mdi::Plug),
     (Tab::Skills, "Skills", Mdi::School),
     (Tab::Hooks, "Hooks", Mdi::Hook),
@@ -168,6 +170,7 @@ struct Fields {
     image_mb: Entity<InputState>,
     video_fps: Entity<InputState>,
     video_frames: Entity<InputState>,
+    video_mb: Entity<InputState>,
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
     compress_over: Entity<InputState>,
@@ -230,6 +233,7 @@ impl Settings {
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
             video_fps: input(&DEFAULT_VIDEO_FPS.to_string(), window, cx),
             video_frames: input(&DEFAULT_VIDEO_FRAMES.to_string(), window, cx),
+            video_mb: input(&DEFAULT_VIDEO_MB.to_string(), window, cx),
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
             compress_over: input(&DEFAULT_COMPRESS_OVER.to_string(), window, cx),
@@ -260,6 +264,7 @@ impl Settings {
         watch(&fields.mcp_call, |s, v| s.with_mcp(|x| x.call_secs = v.trim().parse().unwrap_or(0)));
         watch(&fields.mcp_max, |s, v| s.with_mcp(|x| x.max_kb = v.trim().parse().unwrap_or(DEFAULT_MAX_KB)));
         watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
+        watch(&fields.video_mb, |s, v| s.draft.max_video_mb = v.trim().parse().unwrap_or(DEFAULT_VIDEO_MB));
         watch(&fields.video_fps, |s, v| {
             let given = v.trim().replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.);
             s.draft.video_fps = given.unwrap_or(DEFAULT_VIDEO_FPS);
@@ -414,6 +419,7 @@ impl Settings {
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
         set(&f.video_fps, self.draft.video_fps.to_string(), window, cx);
         set(&f.video_frames, self.draft.video_frames.to_string(), window, cx);
+        set(&f.video_mb, self.draft.max_video_mb.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
         set(&f.compress_over, self.draft.compress_over.to_string(), window, cx);
@@ -531,6 +537,7 @@ impl Render for Settings {
             Tab::Skills => self.skills(&p, cx).into_any_element(),
             Tab::Hooks => self.hooks(&p, cx).into_any_element(),
             Tab::Projects => self.projects(&p, cx).into_any_element(),
+            Tab::Media => self.media(&p).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
         div()
@@ -1007,6 +1014,12 @@ impl Settings {
                 ),
                 p,
             ))
+            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+    }
+
+    /// What of images and videos the model is shown.
+    fn media(&self, p: &Palette) -> impl IntoElement {
+        form()
             .child(field("Largest image to attach, or for the model to read (MB)", Input::new(&self.fields.image_mb), None, p))
             .child(field(
                 "Frames per second of a video",
@@ -1020,7 +1033,15 @@ impl Settings {
                 Some("Each takes about 250 tokens. The frames of a longer video are further apart."),
                 p,
             ))
-            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+            .child(field(
+                "Largest video to send whole (MB)",
+                Input::new(&self.fields.video_mb),
+                Some(
+                    "Where the server says that the model takes video, as llama.cpp and OpenRouter do. Bigger ones go as frames, \
+                     and so do those so long that frames take fewer tokens. 0 sends frames always.",
+                ),
+                p,
+            ))
     }
 
     fn projects(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {

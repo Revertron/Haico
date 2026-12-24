@@ -53,7 +53,7 @@ pub enum Need {
     Round,
     /// The server refused the last request for its length.
     Room,
-    /// The server refused the last request for the images in it.
+    /// The server refused the last request for the images or videos in it.
     Blind,
     /// The user wants the context freed, whatever it holds.
     Compaction,
@@ -183,7 +183,8 @@ impl Runner {
                         _ if llm::refuses_images(&error) => Need::Blind,
                         _ => return Some(Err(error)),
                     };
-                    if refused.is_some_and(|(before, _)| before == need) {
+                    // Videos may go before images do, so the controller says when nothing is left.
+                    if need == Need::Room && refused.is_some_and(|(before, _)| before == need) {
                         return Some(Err(error));
                     }
                     refused = Some((need, error));
@@ -327,7 +328,7 @@ impl Runner {
                 Err(refused) => tools::Output::err(refused),
             };
             let images = out.keep_images(&self.store, &self.chat_id);
-            let shown = crate::compact::image_tokens(&images);
+            let shown = crate::compact::image_tokens(&images, self.setup.sight.video.whole_mb > 0);
             used = used.map(|n| n + shown + estimate_tokens(&out.text) + notes.iter().map(|t| estimate_tokens(t)).sum::<u64>());
             let note = self.note(notes, used, (next == calls.len()).then_some(&*guard));
             let _ = self.tx.send(Input::ToolResult {

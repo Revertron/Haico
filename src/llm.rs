@@ -99,11 +99,11 @@ fn is_transient(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether a server refused a request for the images in it: "image input is not supported"
+/// Whether a server refused a request for the images or videos in it: "image input is not supported"
 /// (llama.cpp), "does not support images", "is not a multimodal model" and the like.
 pub fn refuses_images(error: &str) -> bool {
     let error = error.to_lowercase();
-    ["image", "vision", "multimodal", "mmproj"].iter().any(|w| error.contains(w))
+    ["image", "vision", "multimodal", "mmproj", "video", "ffmpeg"].iter().any(|w| error.contains(w))
 }
 
 /// The readable text of an HTML error page: the body's text with tags dropped, minus the
@@ -338,7 +338,11 @@ impl Client {
                 None if entry["owned_by"] == "llamacpp" => self.llamacpp_context(&id).await,
                 known => known,
             };
-            models.push(ModelInfo { name: id.clone(), id, context_length, ..Default::default() });
+            // As llama.cpp and OpenRouter have it. Only a yes is taken from it: llama.cpp lists a model it
+            // has yet to load, and knows nothing of, with text alone.
+            let takes = |kind: &str| entry["architecture"]["input_modalities"].as_array().is_some_and(|a| a.iter().any(|m| m == kind));
+            let vision = takes("image").then_some(true);
+            models.push(ModelInfo { name: id.clone(), id, context_length, vision, video: takes("video"), ..Default::default() });
         }
         Ok(models)
     }
@@ -374,6 +378,8 @@ impl Client {
                     id,
                     loaded: !instances.is_empty(),
                     vision: m["capabilities"]["vision"].as_bool(),
+                    // Its API refuses videos, though the llama.cpp under it takes them.
+                    video: false,
                     no_effort: m["capabilities"]["reasoning"]["allowed_options"].as_array().is_none_or(|a| a.is_empty()),
                     context_length: loaded_ctx.or(m["max_context_length"].as_u64()),
                     parallel: instances.iter().find_map(|i| i["config"]["parallel"].as_u64()).map(|n| n as usize),
@@ -401,8 +407,10 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub loaded: bool,
-    /// Whether it takes images; None where the server doesn't say, as only LM Studio does.
+    /// Whether it takes images; None where the server doesn't say. Only LM Studio's no is one.
     pub vision: Option<bool>,
+    /// The server says that it takes whole videos.
+    pub video: bool,
     /// LM Studio lists no reasoning options for it. It may well think, but asking for a level
     /// changes nothing.
     pub no_effort: bool,
@@ -437,7 +445,11 @@ mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let asked = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let (status, body) = if asked.starts_with("GET /v1/models") {
-                    let llama = |id: &str| serde_json::json!({ "id": id, "owned_by": "llamacpp", "meta": { "n_ctx_train": 131072 } });
+                    let takes = |id: &str| if id == "run" { vec!["text", "image", "video"] } else { vec!["text"] };
+                    let llama = |id: &str| {
+                        serde_json::json!({ "id": id, "owned_by": "llamacpp", "meta": { "n_ctx_train": 131072 },
+                                            "architecture": { "input_modalities": takes(id) } })
+                    };
                     let known = [("a", "context_length"), ("b", "max_model_len"), ("c", "context_window")];
                     let known = known.map(|(id, name)| serde_json::json!({ "id": id, name: 1000 }));
                     let data: Vec<_> = known.into_iter().chain([llama("run"), llama("idle"), serde_json::json!({ "id": "plain" })]).collect();
@@ -456,6 +468,8 @@ mod tests {
         let found: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.context_length)).collect();
         let sized = [("a", Some(1000)), ("b", Some(1000)), ("c", Some(1000)), ("run", Some(8192)), ("idle", None), ("plain", None)];
         assert_eq!(found, sized);
+        let seeing: Vec<_> = models.iter().map(|m| (m.vision, m.video)).collect();
+        assert_eq!(seeing[3..], [(Some(true), true), (None, false), (None, false)]);
         // Named or not, a server's only model is the one that answers.
         assert!(answering(&models, "").is_none() && answering(&models[..1], "").is_some());
     }

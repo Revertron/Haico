@@ -6,9 +6,9 @@ use crate::command::truncate_middle;
 use crate::llm::Client;
 use crate::markdown::split_think;
 use crate::request;
-use crate::store::{Chat, Compaction, Message, Role, ToolCall, frame_time, todo_lines};
+use crate::store::{Chat, Compaction, Message, Role, ToolCall, frame_time, same_video, todo_lines, video_length};
 use crate::turn::estimate_tokens;
-use crate::video::FRAME_TOKENS;
+use crate::video::{FRAME_TOKENS, whole_tokens};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -61,9 +61,16 @@ themselves, starting with the line \"Task:\".";
 /// or not; the server's count comes with the next reply.
 const IMAGE_TOKENS: u64 = 1000;
 
-/// What images take, by their names among the chat's; a video's frames are made smaller.
-pub fn image_tokens<'a>(images: impl IntoIterator<Item = &'a String>) -> u64 {
-    images.into_iter().map(|name| frame_time(name).map_or(IMAGE_TOKENS, |_| FRAME_TOKENS)).sum()
+/// What images take, by their names among the chat's; a video's frames are made smaller, and are not
+/// sent when the model `watches` it whole.
+pub fn image_tokens(images: &[String], watches: bool) -> u64 {
+    let each = |shown: &[String]| match video_length(&shown[0]) {
+        Some(ms) if watches => whole_tokens(ms),
+        Some(_) => (shown.len() as u64 - 1) * FRAME_TOKENS,
+        None if frame_time(&shown[0]).is_some() => shown.len() as u64 * FRAME_TOKENS,
+        None => IMAGE_TOKENS,
+    };
+    images.chunk_by(|a, b| same_video(a, b)).map(each).sum()
 }
 
 /// A compaction to be made: the request for the notes, and the first message that stays.
@@ -223,17 +230,17 @@ fn tokens(chat: &Chat, m: &Message) -> u64 {
         return 0;
     }
     let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(chat, c)).sum();
-    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text) + seen_tokens(chat, &n.image)).sum();
+    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text) + seen_tokens(chat, n.image.as_slice())).sum();
     let thoughts = request::thoughts(chat, m).map_or(0, estimate_tokens);
     // A note can be long: what a hook says goes in it whole.
     let note = m.note.as_deref().map_or(0, estimate_tokens);
-    let attached = image_tokens(&m.images);
+    let attached = image_tokens(&m.images, chat.watches);
     estimate_tokens(&m.content) + attached + thoughts + named + note + calls + pushed_back(m)
 }
 
 /// What the images the model has read take.
-fn seen_tokens<'a>(chat: &Chat, images: impl IntoIterator<Item = &'a String>) -> u64 {
-    if chat.blind { 0 } else { image_tokens(images) }
+fn seen_tokens(chat: &Chat, images: &[String]) -> u64 {
+    if chat.blind { 0 } else { image_tokens(images, chat.watches) }
 }
 
 fn pushed_back(m: &Message) -> u64 {

@@ -1232,6 +1232,10 @@ fn parts(served: &Served, n: usize, from_end: usize) -> Vec<String> {
             assert!(url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"), "{url}");
             "<image>".to_string()
         }
+        None if p["type"] == "video_url" => {
+            assert!(p["video_url"]["url"].as_str().unwrap().starts_with("data:video/mp4;base64,"));
+            "<video>".to_string()
+        }
         None => p["text"].as_str().unwrap().to_string(),
     };
     match message["content"].as_str() {
@@ -1350,6 +1354,41 @@ async fn a_video_goes_to_the_model_as_frames_read_or_attached() {
     let sent = parts(&served, 2, 0);
     assert_eq!(sent[..3], ["and this?", "[haico] Frames of a video the user attached, without its sound:", "Time: 0.0s"]);
     assert_eq!(sent[3..], ["<image>", "Time: 3.0s", "<image>", "Time: 4.5s", "<image>"]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_video_goes_whole_to_a_model_that_takes_it_until_the_server_refuses_one() {
+    let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
+    let refuse = Say::Refuse("failed to decode video");
+    let served = serve(vec![read("clip.mp4"), Say::Text("done"), Say::Text("seen"), refuse, Say::Text("fine")]);
+    let mut app = App::start("video-whole", &served, |c| c.video_fps = 0.5);
+    std::fs::copy(&clip, app.project().join("clip.mp4")).unwrap();
+    let model = ModelInfo { id: "m".into(), video: true, ..Default::default() };
+    app.tx.send(Input::Models { server: "s".into(), result: Ok(vec![model]) }).ok().unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "watch it");
+    app.idle().await;
+    assert!(served.messages(1)[3].starts_with("tool: clip.mp4 is a video, 0:09 long."), "{:?}", served.messages(1));
+    assert_eq!(parts(&served, 1, 0), ["[haico] The video from read_file clip.mp4:", "<video>"]);
+    // Its frames are there for the user, and the file is none of them.
+    let saved = app.saved(&chat);
+    let shown = message_view(&app.store(), &chat, &saved.messages[1], false).tools[0].images.len();
+    assert_eq!((shown, saved.messages[1].tool_calls[0].images.len()), (5, 6));
+
+    app.tx.send(Input::Attach(vec![clip])).ok().unwrap();
+    let id = app.until(|e| if let Event::Attachment { id, .. } = e { Some(*id) } else { None }).await;
+    let (chat_id, options) = (Some(chat.clone()), app.options.clone());
+    app.ui(UiCmd::Send { chat_id, text: "and this?".into(), attachments: vec![id], options, place: Place::Unfiled });
+    app.idle().await;
+    assert_eq!(parts(&served, 2, 0), ["and this?", "<video>"]);
+
+    // Refused, both go as frames, and the turn goes on.
+    app.say(&chat, "sure?");
+    app.idle().await;
+    let asked = served.asked.lock().unwrap()[4].to_string();
+    assert!(!asked.contains("video_url") && asked.matches("\"image_url\":{").count() == 10, "{}", asked.matches("image_url").count());
+    assert_eq!(app.saved(&chat).messages.last().unwrap().content, "fine");
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 //! and the server's prompt cache matches.
 
 use crate::mention;
-use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall, frame_time, same_video};
+use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall, frame_time, same_video, video_length};
 use crate::tools;
 use serde_json::{Value, json};
 
@@ -102,6 +102,13 @@ pub fn has_read_images(chat: &Chat) -> bool {
     !chat.blind && chat.messages[first_sent(chat)..].iter().any(|m| m.blocked.is_none() && read(m))
 }
 
+/// Whether the request has whole videos, which their frames can stand for.
+pub fn has_whole_videos(chat: &Chat) -> bool {
+    let whole = |names: &[String]| names.iter().any(|n| video_length(n).is_some());
+    let has = |m: &Message| whole(&m.images) || !chat.blind && m.tool_calls.iter().any(|c| whole(&c.images));
+    chat.watches && chat.messages[first_sent(chat)..].iter().any(|m| m.blocked.is_none() && has(m))
+}
+
 /// Images as content parts. `from` is where the model has read them, which nothing else ties them
 /// to; None for the user's attachments. A video's frames each come after their time, the way models
 /// that take video are trained on it.
@@ -109,6 +116,18 @@ fn image_parts(chat: &Chat, names: &[String], from: Option<&str>, store: &Store)
     let text = |text: String| json!({ "type": "text", "text": text });
     let mut parts = Vec::new();
     for shown in names.chunk_by(|a, b| same_video(a, b)) {
+        let (whole, shown) = match video_length(&shown[0]) {
+            Some(_) => (Some(&shown[0]), &shown[1..]),
+            None => (None, shown),
+        };
+        if let Some(part) = whole.filter(|_| chat.watches).and_then(|name| media_part("video_url", chat, name, store)) {
+            parts.extend(from.map(|from| text(format!("[haico] The video from {from}:"))));
+            parts.push(part);
+            continue;
+        }
+        if shown.is_empty() {
+            continue;
+        }
         let is_video = frame_time(&shown[0]).is_some();
         match from {
             Some(from) if is_video => parts.push(text(format!("[haico] Frames of the video from {from}, without its sound:"))),
@@ -117,7 +136,7 @@ fn image_parts(chat: &Chat, names: &[String], from: Option<&str>, store: &Store)
             None => {}
         }
         for name in shown {
-            let Some(part) = image_part(chat, name, store) else { continue };
+            let Some(part) = media_part("image_url", chat, name, store) else { continue };
             parts.extend(frame_time(name).map(|at| text(format!("Time: {}s", seconds(at)))));
             parts.push(part);
         }
@@ -132,9 +151,9 @@ fn seconds(ms: u64) -> String {
 }
 
 /// None for a missing file, which is left out rather than fail the whole request.
-fn image_part(chat: &Chat, name: &str, store: &Store) -> Option<Value> {
+fn media_part(kind: &str, chat: &Chat, name: &str, store: &Store) -> Option<Value> {
     match store.image_data_url(&chat.id, name) {
-        Ok(url) => Some(json!({ "type": "image_url", "image_url": { "url": url } })),
+        Ok(url) => Some(json!({ "type": kind, kind: { "url": url } })),
         Err(e) => {
             eprintln!("chat {}: {e:#}", chat.id);
             None

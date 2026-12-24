@@ -3,6 +3,10 @@
 //! 0.5s" before every one), but few servers let one through: LM Studio refuses any content that
 //! isn't text or an image. Frames get to every model that can see, without the sound.
 //!
+//! Where the server says that the model takes video (`ModelInfo::video`), the file goes out as it
+//! is: Muse Glimmer packs four frames of one into the tokens of a single image. The frames are kept
+//! beside it all the same, for the user to see and for a model or a server that doesn't take it.
+//!
 //! Decoded by Media Foundation, so what can be read is what Windows can play.
 
 use crate::files::Picture;
@@ -16,7 +20,15 @@ pub const EXTENSIONS: [&str; 7] = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "w
 const FRAME_PIXELS: u32 = 256 * 28 * 28;
 /// What a frame of that size is counted as.
 pub const FRAME_TOKENS: u64 = 256;
+/// What a second of a whole video is counted as: Muse Glimmer took 98 on llama.cpp, which shows it 4
+/// frames a second.
+const SECOND_TOKENS: u64 = 100;
 const JPEG_QUALITY: u8 = 85;
+
+/// What a whole video of this many milliseconds is counted as.
+pub fn whole_tokens(ms: u64) -> u64 {
+    ms * SECOND_TOKENS / 1000
+}
 
 /// How much of a video is shown, as the user has set it.
 #[derive(Clone, Copy, Debug)]
@@ -24,11 +36,15 @@ pub struct Sampling {
     pub fps: f64,
     /// The most frames; a longer video's are further apart.
     pub frames: usize,
+    /// The largest file that is sent whole, in megabytes; 0 when none is.
+    pub whole_mb: u64,
 }
 
 /// Frames of a video, or of a part of it.
 pub struct Clip {
     pub frames: Vec<Picture>,
+    /// The file itself, with its length as its time, when it can be sent instead.
+    pub whole: Option<Picture>,
     /// The whole video's length in seconds, where the file says it.
     pub length: Option<f64>,
     /// The user's limit has them further apart than the user's rate.
@@ -38,9 +54,12 @@ pub struct Clip {
 impl Clip {
     /// What it is, for the model and the user.
     pub fn about(&self) -> String {
-        let length = self.length.map_or(String::new(), |s| format!("{} long, ", clock(s)));
+        let length = self.length.map(|s| format!(", {} long", clock(s))).unwrap_or_default();
+        if self.whole.is_some() {
+            return format!("video{length}");
+        }
         let n = self.frames.len();
-        format!("video, {length}{n} frame{}", if n == 1 { "" } else { "s" })
+        format!("video{length}, {n} frame{}", if n == 1 { "" } else { "s" })
     }
 }
 
@@ -77,7 +96,27 @@ fn times(from: f64, to: f64, sampling: Sampling) -> (Vec<f64>, bool) {
 /// decode; `cancel` ends it early.
 #[cfg(windows)]
 pub fn read(path: &Path, from: Option<f64>, to: Option<f64>, sampling: Sampling, cancel: &AtomicBool) -> Result<Clip, String> {
-    decode::read(path, from, to, sampling, cancel)
+    let mut clip = decode::read(path, from, to, sampling, cancel)?;
+    let all = from.is_none_or(|s| s <= 0.) && to.is_none_or(|s| clip.length.is_some_and(|l| s >= l));
+    if all {
+        clip.whole = whole(path, &clip, sampling.whole_mb);
+    }
+    Ok(clip)
+}
+
+/// The file as it is, unless it is too big, or so long that its frames take fewer tokens: servers
+/// show the model as many as there are, and an hour of them would leave room for nothing else.
+#[cfg(windows)]
+fn whole(path: &Path, clip: &Clip, max_mb: u64) -> Option<Picture> {
+    let ms = (clip.length? * 1000.) as u64;
+    if whole_tokens(ms) > clip.frames.len() as u64 * FRAME_TOKENS {
+        return None;
+    }
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    let ext = EXTENSIONS.into_iter().find(|e| *e == ext)?;
+    let size = path.metadata().ok()?.len();
+    let bytes = (size <= max_mb.saturating_mul(1024 * 1024)).then(|| std::fs::read(path).ok())??;
+    Some(Picture { ext, bytes, at: Some(ms) })
 }
 
 #[cfg(not(windows))]
@@ -327,7 +366,7 @@ mod decode {
         if frames.is_empty() {
             return Err("there is no picture in it".into());
         }
-        Ok(Clip { frames, length, sparse })
+        Ok(Clip { frames, whole: None, length, sparse })
     }
 }
 
@@ -340,7 +379,7 @@ mod tests {
     #[cfg(windows)]
     fn colors(from: Option<f64>, to: Option<f64>, fps: f64, frames: usize) -> Result<Clip, String> {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
-        read(&clip.canonicalize().unwrap(), from, to, Sampling { fps, frames }, &AtomicBool::new(false))
+        read(&clip.canonicalize().unwrap(), from, to, Sampling { fps, frames, whole_mb: 1 }, &AtomicBool::new(false))
     }
 
     /// Each frame's time and color.
@@ -357,11 +396,15 @@ mod tests {
     #[test]
     fn a_video_is_shown_as_frames_with_their_own_times() {
         let clip = colors(None, None, 1., 96).unwrap();
-        assert_eq!((clip.about().as_str(), clip.sparse), ("video, 0:09 long, 9 frames", false));
+        assert_eq!((clip.about().as_str(), clip.sparse), ("video, 0:09 long", false));
+        assert_eq!(clip.whole.as_ref().map(|w| (w.ext, w.at)), Some(("mp4", Some(9000))));
         let all: Vec<_> = (0..9).map(|i| (i * 1000, ['r', 'g', 'b'][i as usize / 3])).collect();
         assert_eq!(seen(&clip), all);
         // A part of it, from between two of the frames stored whole.
-        assert_eq!(seen(&colors(Some(5.), Some(7.), 1., 96).unwrap()), [(5000, 'g'), (6000, 'b')]);
+        let part = colors(Some(5.), Some(7.), 1., 96).unwrap();
+        assert_eq!(seen(&part), [(5000, 'g'), (6000, 'b')]);
+        // Which the whole file is not; nor does it go where so few frames cost less.
+        assert!(part.whole.is_none() && colors(None, None, 1., 3).unwrap().whole.is_none());
         // Further apart they are sought: the second is read up to from the start, as there is none
         // stored whole in between, and the one at 4.5 seconds stands for that at 6.
         let clip = colors(None, None, 1., 3).unwrap();

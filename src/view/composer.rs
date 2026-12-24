@@ -1110,6 +1110,9 @@ fn model_menu(view: &HaicoView, cx: &mut Context<HaicoView>) -> impl IntoElement
                 if m.vision == Some(true) {
                     title = title.child(badge("vision", true, &p));
                 }
+                if m.video {
+                    title = title.child(badge("video", true, &p));
+                }
                 rows = rows.child(
                     menu_row(format!("model-{}", m.id), None, title, &sub, &p)
                         .child(check(m.id == current, &p))
@@ -1206,6 +1209,9 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         bits.extend(m.quant.clone());
         if m.vision == Some(true) {
             bits.push("vision".into());
+        }
+        if m.video {
+            bits.push("video".into());
         }
     }
     let window = view.window();
