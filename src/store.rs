@@ -327,8 +327,8 @@ impl Config {
 }
 
 /// Where the window was when it was last closed: its spot when not maximized, and whether it
-/// was maximized. Kept in its own `window.toml` because the view writes it, while
-/// `config.toml` belongs to the controller.
+/// was maximized; and how wide the changes panel was made. Kept in its own `window.toml`
+/// because the view writes it, while `config.toml` belongs to the controller.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Placement {
     /// The top-left corner on the virtual screen, in GPUI's logical pixels. The Servo build
@@ -339,6 +339,8 @@ pub struct Placement {
     pub width: f64,
     pub height: f64,
     pub maximized: bool,
+    /// The part of the window's width the changes panel takes; none until it was resized.
+    pub changes_share: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

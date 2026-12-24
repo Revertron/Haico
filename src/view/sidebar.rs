@@ -18,6 +18,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 const MS_PER_DAY: u64 = 86_400_000;
 
+pub const WIDTH: f32 = 264.;
 /// The room around the sidebar.
 const SIDE: f32 = 6.;
 /// The height of a sidebar row, and the room at its sides.
@@ -34,7 +35,7 @@ const PROJECT_CHATS: usize = 5;
 pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     div()
-        .w(px(264.))
+        .w(px(WIDTH))
         .flex_none()
         .h_full()
         .flex()

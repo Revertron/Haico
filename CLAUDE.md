@@ -64,7 +64,7 @@ Before every round the task asks the controller what to send (`Input::NextRound`
 - `composer.rs` — composer, attachments, the expert/web tools/MCP/thinking/model chips and their menus, status bar with the context meter (a click compacts); above it the panels for waiting messages, the task list, the model's question and an approval.
 - `mentions.rs` — the list over the composer while a name is typed after an @, or a skill's after a /; it takes the keys in the capture phase, before the text does.
 - `notices.rs` — a Windows toast (GPUI's `show_system_notification`, always silent) and a taskbar flash while the window is in the background, an in-window notice while another chat is open. The controller sends `Event::Attention` whenever a turn ends or waits; the view knows whether the user is looking.
-- `changes.rs` — the card under a reply that changed files, the changes panel (a `uniform_list`, so every row has one height), and the undo dialogs.
+- `changes.rs` — the card under a reply that changed files, the changes panel (a `uniform_list`, so every row has one height; its left edge drags, and the width is kept as a share of the window's in `window.toml`), and the undo dialogs.
 - `settings.rs` — the settings dialog, editing a draft `Config` that is only sent on Save.
 - `palette.rs` + `theme.json` — Haico's own colors (`Palette`, used for Haico's own elements) and the gpui-kit light/dark themes built from them (for gpui-kit's widgets and code highlighting).
 - `icons.rs` — Material Design Icons from `ui/icons/*.svg`, embedded and tinted with the text color (`Mdi`); gpui-kit's Lucide icons are served next to them. Icons come from Material Design Icons, outline variants preferred.

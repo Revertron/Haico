@@ -41,9 +41,6 @@ actions!(haico, [NewChat, NewChatHere, NewProject, OpenSettings, StopReply]);
 const WINDOW_SIZE: (f32, f32) = (1180., 780.);
 const WINDOW_MIN: (f32, f32) = (640., 420.);
 
-/// The narrowest the conversation gets beside the changes panel.
-const CHAT_MIN: f32 = 460.;
-
 /// The height of the line under the chat's title, which fades downward like a shadow.
 const HEADER_LINE: f32 = 4.;
 
@@ -106,7 +103,7 @@ fn initial_bounds(store: &Store, cx: &App) -> WindowBounds {
     if p.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }
 }
 
-fn save_placement(store: &Store, window: &Window) {
+fn save_placement(store: &Store, changes_share: Option<f32>, window: &Window) {
     let (bounds, maximized) = match window.window_bounds() {
         WindowBounds::Windowed(b) => (b, false),
         WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
@@ -117,6 +114,7 @@ fn save_placement(store: &Store, window: &Window) {
         width: f32::from(bounds.size.width) as f64,
         height: f32::from(bounds.size.height) as f64,
         maximized,
+        changes_share,
     };
     if let Err(e) = store.save_placement(&placement) {
         eprintln!("saving the window's placement: {e:#}");
@@ -259,8 +257,12 @@ impl HaicoView {
     ) -> Self {
         // Themed before the first frame, so it doesn't flash light first.
         palette::apply(&theme, window, cx);
-        window.on_window_should_close(cx, move |window, _| {
-            save_placement(&store, window);
+        let mut changes = changes::Panel::default();
+        changes.share = store.load_placement().and_then(|p| p.changes_share).filter(|s| s.is_finite());
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let share = this.read_with(cx, |this, _| this.changes.share).ok().flatten();
+            save_placement(&store, share, window);
             true
         });
 
@@ -400,7 +402,7 @@ impl HaicoView {
             own_answer,
             todos_open: true,
             composer_focused: false,
-            changes: changes::Panel::default(),
+            changes,
             changes_scroll: UniformListScrollHandle::new(),
             list: ListState::new(1, ListAlignment::Top, LIST_OVERDRAW),
             pin: None,
@@ -1231,8 +1233,6 @@ impl Render for HaicoView {
         let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
         let project = self.project_dir().map(|d| d.display().to_string());
         let changes_open = self.changes.open && project.is_some() && self.chat.is_some();
-        // In a small window the two share what there is.
-        let beside_changes = changes_open && window.viewport_size().width >= px(2. * CHAT_MIN);
         let changes_known = project.is_some() && self.chat.is_some() && !self.changes.files.is_empty();
         // Where a chat started from a folder's + menu will be filed.
         let new_in = match (&self.chat, &self.new_in) {
@@ -1260,7 +1260,7 @@ impl Render for HaicoView {
             .child(
                 v_flex_root()
                     .flex_1()
-                    .min_w(if beside_changes { px(CHAT_MIN) } else { px(0.) })
+                    .min_w_0()
                     .h_full()
                     .bg(p.bg)
                     .when(self.sidebar_open, |d| d.border_l_1().border_color(p.border))
@@ -1336,7 +1336,7 @@ impl Render for HaicoView {
                     )
                     .child(composer::render(self, &p, cx)),
             )
-            .when(changes_open, |d| d.child(changes::panel(self, &p, cx)))
+            .when(changes_open, |d| d.child(changes::panel(self, &p, window, cx)))
     }
 }
 

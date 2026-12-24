@@ -1,7 +1,7 @@
 //! What the model changed in the project: the card under a reply that changed files, the panel
 //! with the whole chat's changes, and the questions about undoing them.
 
-use super::{HaicoView, Mdi, Palette, icon, icon_btn};
+use super::{HaicoView, Mdi, Palette, icon, icon_btn, sidebar};
 use crate::changes::{FileChange, Undo};
 use crate::controller::{MessageView, Then, UiCmd};
 use gpui_kit::component::{
@@ -19,11 +19,21 @@ use std::rc::Rc;
 const CARD_FILES: usize = 8;
 /// Every row of the panel, a file's name or a line of its diff: the list needs them alike.
 const ROW: Pixels = px(22.);
+/// The part of the window's width the panel takes until the user resizes it.
+const SHARE: f32 = 0.40;
+/// The narrowest the panel is dragged: its header's buttons need this much, Close among them.
+const PANEL_MIN: f32 = 380.;
+/// The narrowest the conversation gets beside the panel.
+const CHAT_MIN: f32 = 480.;
+/// The strip at the panel's left edge that resizes it.
+const HANDLE: f32 = 6.;
 
 /// The open chat's changed files, laid out as the panel's rows.
 #[derive(Default)]
 pub struct Panel {
     pub open: bool,
+    /// The part of the window's width the user gave the panel.
+    pub share: Option<f32>,
     pub files: Rc<Vec<FileChange>>,
     /// Files folded to just their name.
     folded: HashSet<String>,
@@ -208,8 +218,20 @@ pub fn card(ix: usize, changed: Changed, busy: bool, view: &WeakEntity<HaicoView
         .when(more > 0, |d| d.child(div().text_color(p.muted).child(format!("and {more} more, all under Review"))))
 }
 
+/// The panel's edge is being dragged.
+struct Resizing;
+
+/// How wide the panel is in a window this wide, when it is to take `share` of it.
+fn width(share: f32, window: f32, sidebar: f32) -> f32 {
+    let room = window - sidebar;
+    // In a small window the two share what there is.
+    let chat = if window >= 2. * CHAT_MIN { CHAT_MIN } else { room / 4. };
+    let most = (room - chat).max(0.);
+    (share * window).clamp(PANEL_MIN.min(most), most)
+}
+
 /// The whole chat's changes, right of the conversation.
-pub fn panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
+pub fn panel(view: &HaicoView, p: &Palette, window: &Window, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     let panel = &view.changes;
     let (rows, files) = (panel.rows.clone(), panel.files.clone());
@@ -224,10 +246,12 @@ pub fn panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .track_scroll(&view.changes_scroll)
     .size_full();
+    let sidebar = if view.sidebar_open { sidebar::WIDTH } else { 0. };
+    let across = f32::from(window.viewport_size().width);
     div()
-        // As much as the conversation leaves it (`CHAT_MIN`).
-        .w(relative(0.46))
-        .min_w_0()
+        .relative()
+        .w(px(width(panel.share.unwrap_or(SHARE), across, sidebar)))
+        .flex_none()
         .overflow_hidden()
         .h_full()
         .flex()
@@ -295,6 +319,28 @@ pub fn panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl
                 .vertical_scrollbar(&view.changes_scroll)
                 .into_any_element()
         })
+        // Inside the panel, since the transcript's scrollbar is right at the other side of the edge.
+        .child(
+            div()
+                .id("changes-resize")
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(px(HANDLE))
+                .occlude()
+                .cursor_col_resize()
+                .hover(move |s| s.bg(p.border_strong))
+                .drag_over::<Resizing>(move |s, _, _, _| s.bg(p.border_strong))
+                .on_drag(Resizing, |_, _, _, cx| cx.new(|_| EmptyView))
+                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Resizing>, window, cx| {
+                    let across = f32::from(window.viewport_size().width);
+                    let wanted = across - f32::from(e.event.position.x) + HANDLE / 2.;
+                    // What is kept is what shows, or dragging back from past an end would do nothing at first.
+                    this.changes.share = Some(width(wanted / across, across, sidebar) / across);
+                    cx.notify();
+                })),
+        )
 }
 
 fn row(
@@ -419,7 +465,18 @@ pub fn ask_undo(chat_id: String, files: Vec<Undo>, then: Then, window: &mut Wind
 #[cfg(test)]
 mod tests {
     // Not `*`, which brings in GPUI's own `test` attribute.
-    use super::{Row, diff_rows};
+    use super::{CHAT_MIN, PANEL_MIN, Row, diff_rows, width};
+
+    #[test]
+    fn the_panel_and_the_conversation_keep_their_room() {
+        assert_eq!(width(0.5, 2000., 264.), 1000.);
+        assert_eq!(width(0.01, 2000., 264.), PANEL_MIN);
+        assert_eq!(width(0.99, 2000., 264.), 2000. - 264. - CHAT_MIN);
+        // No room for both: the conversation's comes first.
+        assert_eq!(width(0.5, 1000., 264.), 1000. - 264. - CHAT_MIN);
+        // Too small for that as well.
+        assert_eq!(width(0.99, 640., 264.), 282.);
+    }
 
     #[test]
     fn diff_lines_are_numbered_as_in_their_file() {
