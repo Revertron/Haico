@@ -27,10 +27,12 @@ use crate::tasks::{self, Question};
 use crate::thoughts;
 use crate::tools::{self, WebTools};
 use crate::turn::{Need, Next, Runner, estimate_tokens};
+use crate::video;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -187,8 +189,9 @@ pub enum Event {
     Msg { chat_id: String, index: usize, msg: MessageView, context_tokens: Option<u64> },
     Busy { chat_id: String, busy: bool },
     Models { server: String, result: Result<Vec<ModelInfo>, String> },
-    /// An image added to the composer, for its thumbnail.
-    Attachment { id: u64, name: String, ext: String, bytes: Arc<Vec<u8>> },
+    /// An image added to the composer, for its thumbnail, or a video by its first frame; `video` says
+    /// what it is.
+    Attachment { id: u64, name: String, ext: String, bytes: Arc<Vec<u8>>, video: Option<String> },
     Toast(String),
     /// The answer to `UiCmd::ProbeServer`: how many models the server listed.
     Probe(Result<usize, String>),
@@ -385,6 +388,8 @@ pub enum Input {
     Attach(Vec<PathBuf>),
     /// An image pasted from the clipboard, as bytes in the format its extension names.
     Paste { ext: String, bytes: Vec<u8> },
+    /// A video the user attaches, once its frames are there.
+    Video { name: String, clip: video::Clip },
     /// A directory to make a project of, and the sidebar folder to file it in.
     NewProject { dir: PathBuf, folder: Option<String> },
     /// A call that waits for the user, and where their answer goes.
@@ -397,11 +402,15 @@ pub enum Input {
     ToolOutput { chat_id: String, index: usize, text: String },
 }
 
-/// An image waiting in the composer; it gets a file in the chat's folder when sent.
+/// An image waiting in the composer, or a video; it gets files in the chat's folder when sent.
 struct Attachment {
     name: String,
-    ext: String,
-    bytes: Arc<Vec<u8>>,
+    content: Attached,
+}
+
+enum Attached {
+    Image { ext: String, bytes: Arc<Vec<u8>> },
+    Video(Vec<files::Picture>),
 }
 
 /// A message sent while a turn ran.
@@ -589,6 +598,7 @@ impl Controller {
             Input::Ui(cmd) => self.handle_ui(cmd),
             Input::Attach(paths) => self.attach(paths),
             Input::Paste { ext, bytes } => self.paste(ext, bytes),
+            Input::Video { name, clip } => self.add_video(name, clip),
             Input::NewProject { dir, folder } => self.new_project(dir, folder),
             Input::Chunk { chat_id, chunk } => self.on_chunk(chat_id, chunk),
             Input::Done { chat_id, result } => self.on_done(chat_id, result),
@@ -1128,8 +1138,8 @@ impl Controller {
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let picked = rfd::AsyncFileDialog::new()
-                        .add_filter("Images", &IMAGE_EXTENSIONS)
-                        .set_title("Attach images")
+                        .add_filter("Images and videos", &[&IMAGE_EXTENSIONS[..], &video::EXTENSIONS[..]].concat())
+                        .set_title("Attach images or videos")
                         .pick_files()
                         .await;
                     if let Some(files) = picked {
@@ -1486,8 +1496,12 @@ impl Controller {
         for path in paths {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if video::EXTENSIONS.contains(&ext.as_str()) {
+                self.attach_video(name, path);
+                continue;
+            }
             if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-                self.toast(format!("{name}: only PNG, JPEG and GIF images can be attached"));
+                self.toast(format!("{name}: only PNG, JPEG and GIF images and videos can be attached"));
                 continue;
             }
             match std::fs::read(&path) {
@@ -1495,6 +1509,32 @@ impl Controller {
                 Err(e) => self.toast(format!("{name}: {e}")),
             }
         }
+    }
+
+    /// Has a video's frames taken out, off this thread: that can be many seconds' work.
+    fn attach_video(&self, name: String, path: PathBuf) {
+        self.toast(format!("Taking frames from {name}…"));
+        let (tx, events, sampling) = (self.tx.clone(), self.events.clone(), self.config.sight().video);
+        tokio::task::spawn_blocking(move || match video::read(&path, None, None, sampling, &AtomicBool::new(false)) {
+            Ok(clip) => drop(tx.send(Input::Video { name, clip })),
+            Err(why) => drop(events.send(Event::Toast(format!("{name} can't be attached: {why}")))),
+        });
+    }
+
+    fn add_video(&mut self, name: String, clip: video::Clip) {
+        let Some(first) = clip.frames.first() else { return };
+        let (ext, bytes, about) = (first.ext.to_string(), Arc::new(first.bytes.clone()), clip.about());
+        if clip.sparse {
+            self.toast(format!("{name}: {about}, the most that Settings allow"));
+        }
+        self.add(name, Attached::Video(clip.frames), ext, bytes, Some(about));
+    }
+
+    fn add(&mut self, name: String, content: Attached, ext: String, bytes: Arc<Vec<u8>>, video: Option<String>) {
+        let id = self.next_attachment;
+        self.next_attachment += 1;
+        self.emit(Event::Attachment { id, name: name.clone(), ext, bytes, video });
+        self.attachments.push((id, Attachment { name, content }));
     }
 
     /// A pasted image. Formats servers don't take are converted to PNG first, off this thread:
@@ -1525,10 +1565,7 @@ impl Controller {
             return;
         }
         let bytes = Arc::new(bytes);
-        let id = self.next_attachment;
-        self.next_attachment += 1;
-        self.emit(Event::Attachment { id, name: name.clone(), ext: ext.clone(), bytes: bytes.clone() });
-        self.attachments.push((id, Attachment { name, ext, bytes }));
+        self.add(name, Attached::Image { ext: ext.clone(), bytes: bytes.clone() }, ext, bytes, None);
     }
 
     fn send(
@@ -1619,8 +1656,13 @@ impl Controller {
         let (mut texts, mut images) = (Vec::new(), Vec::new());
         for message in queue {
             for a in message.attachments {
-                match self.store.save_image(chat_id, &a.bytes, &a.ext) {
-                    Ok(file) => images.push(file),
+                let save = |bytes: &[u8], ext: &str, at| self.store.save_image(chat_id, bytes, ext, at);
+                let saved = match &a.content {
+                    Attached::Image { ext, bytes } => save(bytes, ext, None).map(|name| vec![name]),
+                    Attached::Video(frames) => frames.iter().map(|f| save(&f.bytes, f.ext, f.at)).collect(),
+                };
+                match saved {
+                    Ok(files) => images.extend(files),
                     Err(e) => self.toast(format!("{}: {e:#}", a.name)),
                 }
             }
@@ -1660,7 +1702,7 @@ impl Controller {
         let seen = self.seen.entry(chat_id.to_string()).or_default();
         let had_images = last.mentions.iter().any(|m| m.image.is_some());
         let (store, max_mb) = (&self.store, self.config.max_image_mb);
-        let keep = |p: &files::Picture| store.save_image(chat_id, &p.bytes, p.ext);
+        let keep = |p: &files::Picture| store.save_image(chat_id, &p.bytes, p.ext, p.at);
         last.mentions = project
             .map(|root| mention::read(&root, &last.content, &mut seen.lock().unwrap(), max_mb, keep))
             .unwrap_or_default();
@@ -2085,7 +2127,7 @@ impl Controller {
                 seen,
                 mcp: Default::default(),
                 skills: skills.clone(),
-                max_image_mb: self.config.max_image_mb,
+                sight: self.config.sight(),
             },
             helpers,
             mcp_servers,

@@ -21,6 +21,7 @@ use crate::llm::ModelInfo;
 use crate::mcp::{self, McpServer};
 use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project, Store, Todo, policy};
 use crate::tasks::Question;
+use crate::video;
 use gpui_kit::component::{
     Icon, IconNamed, WindowExt as _,
     input::{InputEvent, InputState, TextareaState},
@@ -162,6 +163,8 @@ pub struct Thumb {
     pub id: u64,
     pub name: String,
     pub image: Arc<Image>,
+    /// What it is, when it is a video.
+    pub video: Option<String>,
 }
 
 pub struct HaicoView {
@@ -501,14 +504,14 @@ impl HaicoView {
                     Err(e) => entry.error = Some(e),
                 }
             }
-            Event::Attachment { id, name, ext, bytes } => {
+            Event::Attachment { id, name, ext, bytes, video } => {
                 let format = match ext.as_str() {
                     "png" => ImageFormat::Png,
                     "gif" => ImageFormat::Gif,
                     _ => ImageFormat::Jpeg,
                 };
                 let image = Arc::new(Image::from_bytes(format, (*bytes).clone()));
-                self.attachments.push(Thumb { id, name, image });
+                self.attachments.push(Thumb { id, name, image, video });
             }
             Event::Toast(text) => window.push_notification(text, cx),
             Event::Approval { chat_id, approval } => match approval {
@@ -1180,14 +1183,15 @@ impl HaicoView {
     }
 
     fn drop_files(&mut self, paths: &ExternalPaths) {
-        let images: Vec<_> = paths
+        let taken = |ext: &str| IMAGE_EXTENSIONS.contains(&ext) || video::EXTENSIONS.contains(&ext);
+        let fit: Vec<_> = paths
             .paths()
             .iter()
-            .filter(|p| p.extension().is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str())))
+            .filter(|p| p.extension().is_some_and(|e| taken(e.to_string_lossy().to_lowercase().as_str())))
             .cloned()
             .collect();
         // Other files are refused by the controller, which says why.
-        let _ = self.core.send(Input::Attach(if images.is_empty() { paths.paths().to_vec() } else { images }));
+        let _ = self.core.send(Input::Attach(if fit.is_empty() { paths.paths().to_vec() } else { fit }));
     }
 
     /// Ctrl+V in the composer: attaches a pasted image, or files copied in Explorer.

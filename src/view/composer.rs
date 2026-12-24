@@ -121,10 +121,29 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
     )
 }
 
+/// What tells a video from an image, in the corner of its first frame.
+pub fn film_badge(text: Option<String>) -> impl IntoElement {
+    div()
+        .absolute()
+        .bottom(px(4.))
+        .left(px(4.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(4.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgba(0x00000099))
+        .text_color(rgb(0xffffff))
+        .text_size(px(12.))
+        .child(icon(Mdi::Movie, 14.))
+        .children(text)
+}
+
 fn attachments(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoElement {
     div().flex().flex_wrap().gap(px(8.)).pt(px(10.)).px(px(12.)).children(view.attachments.iter().map(|a| {
         let id = a.id;
-        let name = a.name.clone();
+        let name = a.video.as_ref().map_or(a.name.clone(), |about| format!("{} ({about})", a.name));
         div()
             .id(SharedString::from(format!("thumb-{id}")))
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
@@ -135,6 +154,7 @@ fn attachments(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
             .border_1()
             .border_color(p.border)
             .child(img(a.image.clone()).size(px(64.)).object_fit(ObjectFit::Cover))
+            .when(a.video.is_some(), |d| d.child(film_badge(None)))
             .child(
                 div()
                     .id(SharedString::from(format!("unattach-{id}")))
@@ -193,7 +213,7 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         .pb(px(6.))
         .px(px(6.))
         .child(
-            icon_btn("attach", Mdi::Paperclip, 19., "Attach images", &p)
+            icon_btn("attach", Mdi::Paperclip, 19., "Attach images or videos", &p)
                 .on_click(cx.listener(|this, _, _, _| this.send(UiCmd::PickImages))),
         )
         .child(expert_menu(view, cx))
@@ -449,8 +469,8 @@ fn queue_panel(chat: &OpenChat, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         let (chat_id, id) = (chat.id.clone(), item.id);
         let images = match item.images {
             0 => None,
-            1 => Some("1 image".to_string()),
-            n => Some(format!("{n} images")),
+            1 => Some("1 attachment".to_string()),
+            n => Some(format!("{n} attachments")),
         };
         list = list.child(
             div()

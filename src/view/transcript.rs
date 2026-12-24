@@ -9,7 +9,7 @@ use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::mcp;
 use crate::skills;
-use crate::store::{Compaction, HookNote, Judge, Role, Stats, Verdict, dir_name};
+use crate::store::{Compaction, HookNote, Judge, Role, Stats, Verdict, dir_name, frame_time, same_video};
 use crate::turn::estimate_tokens;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -22,7 +22,11 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// The frames of a video its tool card shows: each takes a megabyte once it is decoded.
+const STRIP: usize = 12;
 
 /// The widest the messages' column gets, and the room kept at its sides.
 pub const COLUMN: f32 = 792.;
@@ -228,8 +232,10 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
     if !m.images.is_empty() {
         body = body.child(
             div().flex().flex_wrap().justify_end().gap(px(6.)).mb(px(6.)).max_w(relative(0.85)).children(
-                m.images.iter().map(|path| {
-                    img(path.clone()).h(px(160.)).flex_shrink_0().rounded(px(5.)).border_1().border_color(p.border)
+                videos_and_images(&m.images).map(|shown| {
+                    let first = img(shown[0].clone()).h(px(160.)).flex_shrink_0().rounded(px(5.)).border_1().border_color(p.border);
+                    let film = is_frame(&shown[0]).then(|| composer::film_badge(Some(frames(shown.len()))));
+                    div().relative().flex().flex_shrink_0().child(first).children(film)
                 }),
             ),
         );
@@ -259,6 +265,7 @@ fn user(rows: &Rows, ix: usize, m: &Rc<MessageView>) -> AnyElement {
                     _ if path.starts_with('/') => Mdi::School,
                     "folder" => Mdi::Folder,
                     about if about.contains(" image, ") => Mdi::Image,
+                    about if about.starts_with("video, ") => Mdi::Movie,
                     _ => Mdi::FileDocument,
                 };
                 div()
@@ -539,7 +546,10 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
         let change = call.changes.first();
         let (look, doing, done) = tool_look(&call.name);
         // An MCP tool keeps its plug: it is what tells whose it is.
-        let look = if call.images.is_empty() || mcp::shown(&call.name).is_some() { look } else { Mdi::Image };
+        let look = match call.images.first().filter(|_| mcp::shown(&call.name).is_none()) {
+            Some(first) => if is_frame(first) { Mdi::Movie } else { Mdi::Image },
+            None => look,
+        };
         let tool_key = format!("{key}:tool{i}");
         let open = rows.open.contains(&tool_key);
         let pending = call.result.is_none() && rows.busy && !m.stopped;
@@ -609,15 +619,48 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                     .text_size(px(12.))
                     .font_family("Cascadia Mono")
                     .child(content)
-                    .children(call.images.iter().map(|path| {
+                    .children(videos_and_images(&call.images).map(|shown| {
+                        if is_frame(&shown[0]) {
+                            return film_strip(shown);
+                        }
                         // In a row of its own, or it would be stretched to the column's width.
-                        let picture = img(path.clone()).h(px(240.)).max_w_full().object_fit(ObjectFit::Contain).rounded(px(5.));
-                        div().flex().mt(px(8.)).child(picture)
+                        let picture = img(shown[0].clone()).h(px(240.)).max_w_full().object_fit(ObjectFit::Contain);
+                        div().flex().mt(px(8.)).child(picture.rounded(px(5.)))
                     })),
             );
         }
     }
     list
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+}
+
+fn is_frame(path: &Path) -> bool {
+    frame_time(file_name(path)).is_some()
+}
+
+/// Each image by itself, and a video's frames together.
+fn videos_and_images(paths: &[PathBuf]) -> impl Iterator<Item = &[PathBuf]> {
+    paths.chunk_by(|a, b| same_video(file_name(a), file_name(b)))
+}
+
+fn frames(n: usize) -> String {
+    format!("{n} frame{}", if n == 1 { "" } else { "s" })
+}
+
+/// A video as the model was shown it: some of its frames, spread evenly, each with its time.
+fn film_strip(paths: &[PathBuf]) -> Div {
+    let n = paths.len().min(STRIP);
+    let some = (0..n).map(|i| &paths[i * paths.len() / n]).map(|path| {
+        let at = frame_time(file_name(path)).unwrap_or_default() as f64 / 1000.;
+        let picture = img(path.clone()).h(px(84.)).flex_shrink_0().object_fit(ObjectFit::Contain).rounded(px(3.));
+        div().flex().flex_col().flex_shrink_0().child(div().flex().child(picture)).child(format!("{at:.1}s"))
+    });
+    let strip = div().flex().flex_wrap().gap(px(8.)).children(some);
+    let left_out = (n < paths.len()).then(|| div().mt(px(6.)).child(format!("{n} of the {} it was shown", frames(paths.len()))));
+    div().mt(px(8.)).child(strip).children(left_out)
 }
 
 /// A sub-agent's row: what it is about, what it is doing or what came of it. It opens on its

@@ -327,7 +327,7 @@ impl Runner {
                 Err(refused) => tools::Output::err(refused),
             };
             let images = out.keep_images(&self.store, &self.chat_id);
-            let shown = images.len() as u64 * crate::compact::IMAGE_TOKENS;
+            let shown = crate::compact::image_tokens(&images);
             used = used.map(|n| n + shown + estimate_tokens(&out.text) + notes.iter().map(|t| estimate_tokens(t)).sum::<u64>());
             let note = self.note(notes, used, (next == calls.len()).then_some(&*guard));
             let _ = self.tx.send(Input::ToolResult {

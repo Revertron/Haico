@@ -1229,7 +1229,7 @@ fn parts(served: &Served, n: usize, from_end: usize) -> Vec<String> {
     let message = asked[n]["messages"].as_array().unwrap().iter().rev().nth(from_end).unwrap().clone();
     let part = |p: &serde_json::Value| match p["image_url"]["url"].as_str() {
         Some(url) => {
-            assert!(url.starts_with("data:image/png;base64,"), "{url}");
+            assert!(url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"), "{url}");
             "<image>".to_string()
         }
         None => p["text"].as_str().unwrap().to_string(),
@@ -1321,6 +1321,35 @@ async fn an_image_named_in_a_message_goes_with_it_unless_the_model_takes_none() 
     assert!(sent.len() == 1 && sent[0].contains("can't be shown to you"), "{sent:?}");
     // Read again, it was kept again, and the first one is gone.
     assert_eq!(kept_images(&app, &chat), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_video_goes_to_the_model_as_frames_read_or_attached() {
+    let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
+    let part = Say::Calls(vec![("read_file", json!({ "path": "clip.mp4", "start": 2, "end": "4" }))]);
+    let served = serve(vec![part, Say::Text("done"), Say::Text("seen")]);
+    let mut app = App::start("video", &served, |c| (c.video_fps, c.video_frames) = (1., 3));
+    std::fs::copy(&clip, app.project().join("clip.mp4")).unwrap();
+    let chat = app.open_project().await;
+    app.say(&chat, "watch @clip.mp4");
+    app.idle().await;
+    // Named, it is left to the model to open.
+    let asked = served.messages(0);
+    assert!(asked[1].contains("clip.mp4 is a video, ") && asked[1].ends_with("Look at it with read_file."), "{asked:?}");
+    assert!(served.messages(1)[3].starts_with("tool: clip.mp4 is a video, 0:09 long, 2 frames."), "{:?}", served.messages(1));
+    let label = "[haico] Frames of the video from read_file clip.mp4, without its sound:";
+    assert_eq!(parts(&served, 1, 0), [label, "Time: 2.0s", "<image>", "Time: 3.0s", "<image>"]);
+
+    app.tx.send(Input::Attach(vec![clip])).ok().unwrap();
+    let (id, about) = app.until(|e| if let Event::Attachment { id, video, .. } = e { Some((*id, video.clone())) } else { None }).await;
+    assert_eq!(about.as_deref(), Some("video, 0:09 long, 3 frames"));
+    let (chat_id, options) = (Some(chat.clone()), app.options.clone());
+    app.ui(UiCmd::Send { chat_id, text: "and this?".into(), attachments: vec![id], options, place: Place::Unfiled });
+    app.idle().await;
+    let sent = parts(&served, 2, 0);
+    assert_eq!(sent[..3], ["and this?", "[haico] Frames of a video the user attached, without its sound:", "Time: 0.0s"]);
+    assert_eq!(sent[3..], ["<image>", "Time: 3.0s", "<image>", "Time: 4.5s", "<image>"]);
 }
 
 #[tokio::test]

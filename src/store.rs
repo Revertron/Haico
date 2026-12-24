@@ -180,6 +180,10 @@ pub const DEFAULT_LOOP_LIMIT: u64 = 5;
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Below this a short version saves next to nothing for the request it takes.
 pub const DEFAULT_COMPRESS_OVER: u64 = 800;
+/// What video models are trained on, Muse Glimmer among them.
+pub const DEFAULT_VIDEO_FPS: f64 = 2.;
+/// About 25,000 tokens.
+pub const DEFAULT_VIDEO_FRAMES: usize = 96;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,6 +192,10 @@ pub struct Config {
     pub theme: String,
     /// Largest image file that can be attached, or read by the model, in megabytes.
     pub max_image_mb: u64,
+    /// How many frames of each second of a video the model is shown, and of how many it is at most;
+    /// a longer video's are further apart.
+    pub video_fps: f64,
+    pub video_frames: usize,
     pub search: Search,
     /// The shell a project's run_command hands its command lines to.
     pub shell: ShellChoice,
@@ -247,6 +255,8 @@ impl Default for Config {
         Config {
             theme: "system".into(),
             max_image_mb: 20,
+            video_fps: DEFAULT_VIDEO_FPS,
+            video_frames: DEFAULT_VIDEO_FRAMES,
             search: Search::default(),
             shell: ShellChoice::default(),
             hook_shell: None,
@@ -275,6 +285,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// How much of images and videos the user lets the model be shown.
+    pub fn sight(&self) -> crate::files::Sight {
+        let fps = if self.video_fps > 0. { self.video_fps } else { DEFAULT_VIDEO_FPS };
+        let video = crate::video::Sampling { fps, frames: self.video_frames.max(1) };
+        crate::files::Sight { max_image_mb: self.max_image_mb, video }
+    }
     /// How many sub-agents the user lets this model run at once; None leaves it to the server.
     pub fn at_once(&self, server: &str, model: &str) -> Option<usize> {
         self.sub_agents.iter().find(|a| a.server == server && a.model == model).map(|a| a.at_once.max(1))
@@ -946,7 +962,7 @@ impl Store {
         for message in &mut chat.messages {
             for image in &mut message.images {
                 let Some((ext, bytes)) = decode_data_url(image) else { continue };
-                match self.save_image(&chat.id, &bytes, ext) {
+                match self.save_image(&chat.id, &bytes, ext, None) {
                     Ok(name) => {
                         *image = name;
                         changed = true;
@@ -975,12 +991,14 @@ impl Store {
     }
 
     /// Writes an image into the chat's folder and returns the file name it got.
-    pub fn save_image(&self, chat_id: &str, bytes: &[u8], ext: &str) -> Result<String> {
+    /// `at` is the time of a video's frame, in milliseconds (`frame_time`).
+    pub fn save_image(&self, chat_id: &str, bytes: &[u8], ext: &str, at: Option<u64>) -> Result<String> {
         let dir = self.images_dir(chat_id);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let base = format!("{:x}", now_ms());
+        let end = at.map_or(format!(".{ext}"), |at| format!("-t{at}.{ext}"));
         for n in 0.. {
-            let name = if n == 0 { format!("{base}.{ext}") } else { format!("{base}-{n}.{ext}") };
+            let name = if n == 0 { format!("{base}{end}") } else { format!("{base}-{n}{end}") };
             let path = dir.join(&name);
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
@@ -1078,6 +1096,17 @@ impl Store {
 /// the directory.
 fn safe_id(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// The time in milliseconds of an image that is a video's frame, which its file name has.
+pub fn frame_time(name: &str) -> Option<u64> {
+    name.rsplit_once('.')?.0.rsplit_once('-')?.1.strip_prefix('t')?.parse().ok()
+}
+
+/// Whether the image `next` goes on the video that the one before it is from: only within one do
+/// the times rise.
+pub fn same_video(name: &str, next: &str) -> bool {
+    frame_time(name).zip(frame_time(next)).is_some_and(|(a, b)| a < b)
 }
 
 /// The MIME type for an image file name, by its extension.

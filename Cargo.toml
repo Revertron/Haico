@@ -15,8 +15,9 @@ ratex-layout = "0.1.16"
 ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
 ratex-types = "0.1.16"
 # Decodes RaTeX's PNG for a GPUI image, and turns a pasted screenshot (a bitmap) or a project's
-# WebP into PNG; the version GPUI itself uses, which builds these codecs already.
-image = { version = "0.25", default-features = false, features = ["png", "bmp", "webp"] }
+# WebP into PNG, and a video's frames into JPEG; the version GPUI itself uses, which builds these
+# codecs already.
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "webp", "jpeg"] }
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
@@ -56,6 +57,8 @@ raw-window-handle = "0.6"
 # A job object that kills a project's commands and background jobs when the app exits, and
 # the title bar's dark mode (Dwm).
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# Media Foundation, which decodes the videos the model is shown (`video.rs`).
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.

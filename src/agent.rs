@@ -353,7 +353,7 @@ pub fn setup(of: &Setup, task: &Task) -> Setup {
         seen: Default::default(),
         mcp: of.mcp.clone(),
         skills: Default::default(),
-        max_image_mb: of.max_image_mb,
+        sight: of.sight,
     }
 }
 

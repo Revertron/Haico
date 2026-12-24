@@ -27,6 +27,7 @@ mod thoughts;
 mod testserver;
 mod tools;
 mod turn;
+mod video;
 mod view;
 
 fn main() -> anyhow::Result<()> {

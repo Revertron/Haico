@@ -6,8 +6,9 @@ use crate::command::truncate_middle;
 use crate::llm::Client;
 use crate::markdown::split_think;
 use crate::request;
-use crate::store::{Chat, Compaction, Message, Role, ToolCall, todo_lines};
+use crate::store::{Chat, Compaction, Message, Role, ToolCall, frame_time, todo_lines};
 use crate::turn::estimate_tokens;
+use crate::video::FRAME_TOKENS;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
@@ -58,7 +59,12 @@ themselves, starting with the line \"Task:\".";
 
 /// What an image is counted as. How many tokens one takes is the model's own business, by its size
 /// or not; the server's count comes with the next reply.
-pub const IMAGE_TOKENS: u64 = 1000;
+const IMAGE_TOKENS: u64 = 1000;
+
+/// What images take, by their names among the chat's; a video's frames are made smaller.
+pub fn image_tokens<'a>(images: impl IntoIterator<Item = &'a String>) -> u64 {
+    images.into_iter().map(|name| frame_time(name).map_or(IMAGE_TOKENS, |_| FRAME_TOKENS)).sum()
+}
 
 /// A compaction to be made: the request for the notes, and the first message that stays.
 #[derive(Debug)]
@@ -217,17 +223,17 @@ fn tokens(chat: &Chat, m: &Message) -> u64 {
         return 0;
     }
     let calls: u64 = m.tool_calls.iter().map(|c| estimate_tokens(&c.arguments) + result_tokens(chat, c)).sum();
-    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text) + image_tokens(chat, n.image.iter().len())).sum();
+    let named: u64 = m.mentions.iter().map(|n| estimate_tokens(&n.text) + seen_tokens(chat, &n.image)).sum();
     let thoughts = request::thoughts(chat, m).map_or(0, estimate_tokens);
     // A note can be long: what a hook says goes in it whole.
     let note = m.note.as_deref().map_or(0, estimate_tokens);
-    let attached = m.images.len() as u64 * IMAGE_TOKENS;
+    let attached = image_tokens(&m.images);
     estimate_tokens(&m.content) + attached + thoughts + named + note + calls + pushed_back(m)
 }
 
 /// What the images the model has read take.
-fn image_tokens(chat: &Chat, images: usize) -> u64 {
-    if chat.blind { 0 } else { images as u64 * IMAGE_TOKENS }
+fn seen_tokens<'a>(chat: &Chat, images: impl IntoIterator<Item = &'a String>) -> u64 {
+    if chat.blind { 0 } else { image_tokens(images) }
 }
 
 fn pushed_back(m: &Message) -> u64 {
@@ -236,7 +242,7 @@ fn pushed_back(m: &Message) -> u64 {
 
 fn result_tokens(chat: &Chat, call: &ToolCall) -> u64 {
     let texts: u64 = [&call.result, &call.note].into_iter().flatten().map(|text| estimate_tokens(text)).sum();
-    texts + image_tokens(chat, call.images.len())
+    texts + seen_tokens(chat, &call.images)
 }
 
 fn render(messages: &[Message], budget: Option<usize>) -> String {

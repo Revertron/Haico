@@ -133,8 +133,8 @@ pub struct Setup {
     pub mcp: Arc<Vec<crate::mcp::Tool>>,
     /// The skills there are, for the `skill` tool.
     pub skills: Arc<Vec<skills::Skill>>,
-    /// The largest image read_file shows the model (`Config::max_image_mb`).
-    pub max_image_mb: u64,
+    /// How much of images and videos the model may be shown.
+    pub sight: files::Sight,
 }
 
 impl Setup {
@@ -172,7 +172,7 @@ impl Output {
     /// Puts its images with the chat's, and gives the names they got.
     pub fn keep_images(&mut self, store: &Store, chat_id: &str) -> Vec<String> {
         let kept: anyhow::Result<Vec<String>> =
-            std::mem::take(&mut self.images).iter().map(|i| store.save_image(chat_id, &i.bytes, i.ext)).collect();
+            std::mem::take(&mut self.images).iter().map(|i| store.save_image(chat_id, &i.bytes, i.ext, i.at)).collect();
         kept.unwrap_or_else(|e| {
             self.text.push_str(&format!("\n\n[haico] What it has of images can't be shown to you: {e:#}"));
             Vec::new()
@@ -294,16 +294,16 @@ impl WebTools {
                 command::BACKGROUND => command::run_background(&setup.shell, root, &args, &setup.jobs).await,
                 command::BACKGROUND_OUTPUT => command::background_output(&args, &setup.jobs),
                 command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
-                _ => files::call(root, name, &args, &setup.seen, setup.max_image_mb, record).await,
+                _ => files::call(root, name, &args, &setup.seen, setup.sight, record).await,
             };
         }
         if name == skills::NAME {
             let runs = setup.project.is_some() && offered(command::NAME);
-            return skills::call(&setup.skills, &args, runs, setup.max_image_mb).await;
+            return skills::call(&setup.skills, &args, runs, setup.sight).await;
         }
         if let Some(tool) = setup.mcp.iter().find(|t| t.name == name) {
             // Boxed: rmcp's future is big enough to overflow the stack in a debug build.
-            return Box::pin(tool.call(args, setup.max_image_mb)).await;
+            return Box::pin(tool.call(args, setup.sight.max_image_mb)).await;
         }
         let url = args["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
         match name {

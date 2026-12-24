@@ -5,6 +5,7 @@
 use crate::seen::{Seen, SharedSeen, Shown};
 use crate::store::{Mention, now_ms};
 use crate::tools::Output;
+use crate::video;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +16,16 @@ use std::sync::{Arc, Mutex};
 pub struct Picture {
     pub ext: &'static str,
     pub bytes: Vec<u8>,
+    /// Its time in the video it is a frame of, in milliseconds.
+    pub at: Option<u64>,
+}
+
+/// How much the user lets the model be shown.
+#[derive(Clone, Copy)]
+pub struct Sight {
+    /// The largest image (`Config::max_image_mb`).
+    pub max_image_mb: u64,
+    pub video: video::Sampling,
 }
 
 /// Every file tool, in the order they are offered.
@@ -73,11 +84,13 @@ pub fn definition(name: &str) -> Option<Value> {
             json!(["pattern"]),
         ),
         "read_file" => (
-            "Read a text file of the project. Each line comes with its number, a tab, then the line's text. Returns up to 2000 lines; use offset and limit for more. Read a file before you change it. A PNG, JPEG, GIF or WebP comes back as an image, so this is also how to look at a screenshot or a mockup.",
+            "Read a text file of the project. Each line comes with its number, a tab, then the line's text. Returns up to 2000 lines; use offset and limit for more. Read a file before you change it. A PNG, JPEG, GIF or WebP comes back as an image, so this is also how to look at a screenshot or a mockup. A video (MP4, MOV, WebM, MKV, AVI, WMV) comes back as frames with their times, without its sound.",
             json!({
                 "path": { "type": "string", "description": "The file, relative to the project folder" },
                 "offset": { "type": "integer", "description": "The first line to read, counted from 1 (default 1)" },
-                "limit": { "type": "integer", "description": "How many lines to read (default 2000)" }
+                "limit": { "type": "integer", "description": "How many lines to read (default 2000)" },
+                "start": { "type": "number", "description": "Of a video, the second to start at (default 0)" },
+                "end": { "type": "number", "description": "Of a video, the second to stop at (default: its end)" }
             }),
             json!(["path"]),
         ),
@@ -140,7 +153,7 @@ pub async fn call(
     name: &str,
     args: &Value,
     seen: &SharedSeen,
-    max_image_mb: u64,
+    sight: Sight,
     record: Option<Record>,
 ) -> Output {
     // Stop aborts the turn, which drops this future, but a thread on the blocking pool can't be
@@ -149,7 +162,7 @@ pub async fn call(
     let _guard = CancelOnDrop(cancel.clone());
     let (root, owned, args, seen) = (root.to_path_buf(), name.to_string(), args.clone(), seen.clone());
     tokio::task::spawn_blocking(move || {
-        let output = call_blocking(&root, &owned, &args, &seen, max_image_mb, &cancel);
+        let output = call_blocking(&root, &owned, &args, &seen, sight, &cancel);
         let written = seen.lock().unwrap().written.take();
         if let (Some(record), Some(written)) = (record, written) {
             record(written);
@@ -169,19 +182,24 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, max_image_mb: u64, cancel: &AtomicBool) -> Output {
+fn call_blocking(root: &Path, name: &str, args: &Value, seen: &SharedSeen, sight: Sight, cancel: &AtomicBool) -> Output {
     let real_root = match root.canonicalize() {
         Ok(r) => r,
         Err(e) => return Output::err(format!("The project folder {} can't be opened: {e}", root.display())),
     };
     let path = args["path"].as_str().map(str::trim).unwrap_or("");
     if name == "read_file"
-        && let Some(read) = picture(&real_root, path, max_image_mb)
+        && let Some(read) = picture(&real_root, path, sight.max_image_mb)
     {
         return match read {
             Ok((shown, about, picture)) => Output { images: vec![picture], ..Output::ok(format!("{shown} is a {about}.")) },
             Err(why) => Output::err(why),
         };
+    }
+    if name == "read_file"
+        && let Some((file, shown)) = moving(&real_root, path)
+    {
+        return watch(&file, &shown, args, sight.video, cancel);
     }
     let mut writing = WRITES.contains(&name).then(|| WRITING.lock().unwrap_or_else(|e| e.into_inner()));
     let result = match name {
@@ -485,6 +503,35 @@ fn picture(root: &Path, path: &str, max_mb: u64) -> Option<Result<(String, Strin
     Some(shown_image.map(|(about, picture)| (shown, about, picture)))
 }
 
+/// A file that is a video, and its name in answers.
+fn moving(root: &Path, path: &str) -> Option<(PathBuf, String)> {
+    use std::io::Read;
+    let (file, shown) = resolve(root, path).ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(&file).ok()?.take(12).read_to_end(&mut head).ok()?;
+    video::is_video(&head).then_some((file, shown))
+}
+
+/// Shows the model a video, or the part of it that the call asks for.
+fn watch(file: &Path, shown: &str, args: &Value, sampling: video::Sampling, cancel: &AtomicBool) -> Output {
+    // Models write numbers as text now and then.
+    let second = |key: &str| args[key].as_f64().or_else(|| args[key].as_str()?.trim().parse().ok());
+    match video::read(file, second("start"), second("end"), sampling, cancel) {
+        Ok(clip) => {
+            let mut text = format!("{shown} is a {}.", clip.about());
+            if clip.sparse {
+                text.push_str(&format!(
+                    " The user's settings allow {} frames at a time, so these are further apart than the usual {} a second. To \
+                     see a part more closely, read it with `start` and `end`.",
+                    sampling.frames, sampling.fps
+                ));
+            }
+            Output { images: clip.frames, ..Output::ok(text) }
+        }
+        Err(why) => Output::err(format!("{shown} is a video that can't be shown: {why}.")),
+    }
+}
+
 fn fits(shown: &str, kind: &str, size: u64, max_mb: u64) -> Result<(), String> {
     if size <= max_mb.saturating_mul(1024 * 1024) {
         return Ok(());
@@ -503,7 +550,7 @@ pub fn to_show(shown: &str, bytes: Vec<u8>, max_mb: u64) -> Option<Result<(Strin
     let convert = || {
         fits(shown, kind, size, max_mb)?;
         if ext != "webp" {
-            return Ok(Picture { ext, bytes });
+            return Ok(Picture { ext, bytes, at: None });
         }
         // From haico: LM Studio refuses `image/webp`, and llama.cpp can't decode it whatever it is called.
         let failed = |e: image::ImageError| format!("{shown} is a {kind} image that can't be read: {e}");
@@ -511,7 +558,7 @@ pub fn to_show(shown: &str, bytes: Vec<u8>, max_mb: u64) -> Option<Result<(Strin
         let mut png = Vec::new();
         decoded.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(failed)?;
         fits(shown, kind, png.len() as u64, max_mb)?;
-        Ok(Picture { ext: "png", bytes: png })
+        Ok(Picture { ext: "png", bytes: png, at: None })
     };
     Some(convert().map(|picture| (format!("{kind} image, {}", file_size(size)), picture)))
 }
@@ -579,6 +626,12 @@ pub fn mentioned(root: &Path, path: &str, seen: &mut Seen, max_image_mb: u64) ->
             }
             Err(why) => (Mention::not_sent(shown, why), None),
         });
+    }
+    if moving(&root, path).is_some() {
+        // Left to the model: a long one takes a while to decode, and every chat would wait for it.
+        let about = format!("video, {}", file_size(full.metadata().map_or(0, |m| m.len())));
+        let text = format!("{shown} is a {about}. Look at it with read_file.");
+        return Some((Mention { path: shown, about, text, image: None }, None));
     }
     let (read, about) = if full.is_dir() {
         (list_dir(&root, path), "folder".to_string())
@@ -934,7 +987,8 @@ mod tests {
     fn images_are_told_by_their_bytes_and_sent_in_a_format_servers_take() {
         let root = project("images");
         let read = |path: &str, max_mb: u64| {
-            call_blocking(&root, "read_file", &json!({ "path": path }), &SharedSeen::default(), max_mb, &AtomicBool::new(false))
+            let sight = Sight { max_image_mb: max_mb, ..crate::store::Config::default().sight() };
+            call_blocking(&root, "read_file", &json!({ "path": path }), &SharedSeen::default(), sight, &AtomicBool::new(false))
         };
         let encoded = |format| {
             let mut bytes = std::io::Cursor::new(Vec::new());

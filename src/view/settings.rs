@@ -7,7 +7,10 @@ use crate::hooks::Shown;
 use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
-use crate::store::{Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, Expert, Server, ServerKind};
+use crate::store::{
+    Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES, Expert,
+    Server, ServerKind,
+};
 use crate::turn::estimate_tokens;
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, h_flex,
@@ -163,6 +166,8 @@ struct Fields {
     mcp_call: Entity<InputState>,
     mcp_max: Entity<InputState>,
     image_mb: Entity<InputState>,
+    video_fps: Entity<InputState>,
+    video_frames: Entity<InputState>,
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
     compress_over: Entity<InputState>,
@@ -223,6 +228,8 @@ impl Settings {
             mcp_call: input("0", window, cx),
             mcp_max: input(&DEFAULT_MAX_KB.to_string(), window, cx),
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
+            video_fps: input(&DEFAULT_VIDEO_FPS.to_string(), window, cx),
+            video_frames: input(&DEFAULT_VIDEO_FRAMES.to_string(), window, cx),
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
             compress_over: input(&DEFAULT_COMPRESS_OVER.to_string(), window, cx),
@@ -253,6 +260,13 @@ impl Settings {
         watch(&fields.mcp_call, |s, v| s.with_mcp(|x| x.call_secs = v.trim().parse().unwrap_or(0)));
         watch(&fields.mcp_max, |s, v| s.with_mcp(|x| x.max_kb = v.trim().parse().unwrap_or(DEFAULT_MAX_KB)));
         watch(&fields.image_mb, |s, v| s.draft.max_image_mb = v.trim().parse().unwrap_or(DEFAULT_IMAGE_MB));
+        watch(&fields.video_fps, |s, v| {
+            let given = v.trim().replace(',', ".").parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.);
+            s.draft.video_fps = given.unwrap_or(DEFAULT_VIDEO_FPS);
+        });
+        watch(&fields.video_frames, |s, v| {
+            s.draft.video_frames = v.trim().parse().ok().filter(|n| *n > 0).unwrap_or(DEFAULT_VIDEO_FRAMES)
+        });
         watch(&fields.loop_limit, |s, v| s.draft.loop_limit = v.trim().parse().unwrap_or(DEFAULT_LOOP_LIMIT));
         watch(&fields.compact_at, |s, v| {
             s.draft.compact_at = v.trim().trim_end_matches('%').parse().map_or(DEFAULT_COMPACT_AT, |n: u64| n.min(100))
@@ -398,6 +412,8 @@ impl Settings {
         f.mcp_env.update(cx, |s, cx| s.set_value(pair_lines(&mcp.env, "="), window, cx));
         f.mcp_headers.update(cx, |s, cx| s.set_value(pair_lines(&mcp.headers, ": "), window, cx));
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
+        set(&f.video_fps, self.draft.video_fps.to_string(), window, cx);
+        set(&f.video_frames, self.draft.video_frames.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
         set(&f.compress_over, self.draft.compress_over.to_string(), window, cx);
@@ -992,6 +1008,18 @@ impl Settings {
                 p,
             ))
             .child(field("Largest image to attach, or for the model to read (MB)", Input::new(&self.fields.image_mb), None, p))
+            .child(field(
+                "Frames per second of a video",
+                Input::new(&self.fields.video_fps),
+                Some("The model is shown videos as frames, without their sound. Models that take video are trained on about 2."),
+                p,
+            ))
+            .child(field(
+                "Most frames of a video",
+                Input::new(&self.fields.video_frames),
+                Some("Each takes about 250 tokens. The frames of a longer video are further apart."),
+                p,
+            ))
             .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
     }
 

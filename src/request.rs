@@ -3,12 +3,12 @@
 //! and the server's prompt cache matches.
 
 use crate::mention;
-use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall};
+use crate::store::{Chat, Expert, Message, Role, Store, Thoughts, ToolCall, frame_time, same_video};
 use crate::tools;
 use serde_json::{Value, json};
 
 /// What a model that takes no images is told where it has read one.
-const BLIND: &str = "[haico] The image can't be shown to you: this model, or the server it runs on, takes no images.";
+const BLIND: &str = "[haico] It can't be shown to you: this model, or the server it runs on, takes no images or videos.";
 
 /// What goes out as the user's words before the next message: with it when it is the user's, else
 /// on its own.
@@ -64,7 +64,7 @@ pub fn body(chat: &Chat, system: &str, expert: Option<&Expert>, store: &Store) -
                             Some(_) => call.name.clone(),
                             None => format!("{} {}", call.name, tools::label(&call.name, &call.arguments)),
                         };
-                        before.images.extend(call.images.iter().flat_map(|name| image(chat, name, &from, store)));
+                        before.images.extend(image_parts(chat, &call.images, Some(&from), store));
                     }
                     if let Some(note) = &call.note {
                         result.push_str(&format!("\n\n{note}"));
@@ -102,13 +102,36 @@ pub fn has_read_images(chat: &Chat) -> bool {
     !chat.blind && chat.messages[first_sent(chat)..].iter().any(|m| m.blocked.is_none() && read(m))
 }
 
-/// An image the model has read as content parts, after where it is from: nothing else ties it to
-/// its call. None for a missing file, which is left out rather than fail the whole request.
-fn image(chat: &Chat, name: &str, from: &str, store: &Store) -> Vec<Value> {
-    let label = json!({ "type": "text", "text": format!("[haico] The image from {from}:") });
-    image_part(chat, name, store).map_or(Vec::new(), |part| vec![label, part])
+/// Images as content parts. `from` is where the model has read them, which nothing else ties them
+/// to; None for the user's attachments. A video's frames each come after their time, the way models
+/// that take video are trained on it.
+fn image_parts(chat: &Chat, names: &[String], from: Option<&str>, store: &Store) -> Vec<Value> {
+    let text = |text: String| json!({ "type": "text", "text": text });
+    let mut parts = Vec::new();
+    for shown in names.chunk_by(|a, b| same_video(a, b)) {
+        let is_video = frame_time(&shown[0]).is_some();
+        match from {
+            Some(from) if is_video => parts.push(text(format!("[haico] Frames of the video from {from}, without its sound:"))),
+            None if is_video => parts.push(text("[haico] Frames of a video the user attached, without its sound:".into())),
+            Some(from) => parts.push(text(format!("[haico] The image from {from}:"))),
+            None => {}
+        }
+        for name in shown {
+            let Some(part) = image_part(chat, name, store) else { continue };
+            parts.extend(frame_time(name).map(|at| text(format!("Time: {}s", seconds(at)))));
+            parts.push(part);
+        }
+    }
+    parts
 }
 
+/// 1500 → "1.5", and 1540 → "1.54".
+fn seconds(ms: u64) -> String {
+    let s = ms as f64 / 1000.;
+    if ms % 100 == 0 { format!("{s:.1}") } else { format!("{s:.2}") }
+}
+
+/// None for a missing file, which is left out rather than fail the whole request.
 fn image_part(chat: &Chat, name: &str, store: &Store) -> Option<Value> {
     match store.image_data_url(&chat.id, name) {
         Ok(url) => Some(json!({ "type": "image_url", "image_url": { "url": url } })),
@@ -162,9 +185,9 @@ fn question(chat: &Chat, m: &Message, before: Before, store: &Store) -> Value {
     let blind = (chat.blind && !read.is_empty()).then_some(BLIND);
     let text = [before.text.as_deref(), Some(m.content.as_str()), named.as_deref(), blind, m.note.as_deref()];
     let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n\n");
-    let mut images: Vec<Value> = m.images.iter().filter_map(|name| image_part(chat, name, store)).collect();
+    let mut images = image_parts(chat, &m.images, None, store);
     if !chat.blind {
-        images.extend(read.into_iter().flat_map(|(name, path)| image(chat, name, path, store)));
+        images.extend(read.into_iter().flat_map(|(name, path)| image_parts(chat, std::slice::from_ref(name), Some(path), store)));
     }
     let mut parts = before.images;
     if parts.is_empty() && images.is_empty() {
