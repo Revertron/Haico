@@ -19,6 +19,13 @@ use std::rc::Rc;
 const CARD_FILES: usize = 8;
 /// Every row of the panel, a file's name or a line of its diff: the list needs them alike.
 const ROW: Pixels = px(22.);
+const FONT: &str = "Cascadia Mono";
+const TEXT: Pixels = px(12.);
+/// Left of a line's text: its number, and its sign.
+const NUMBER: f32 = 44.;
+const SIGN: f32 = 22.;
+/// Right of a line's text, where the scrollbar is.
+const TEXT_END: f32 = 14.;
 /// The part of the window's width the panel takes until the user resizes it.
 const SHARE: f32 = 0.40;
 /// The narrowest the panel is dragged: its header's buttons need this much, Close among them.
@@ -38,8 +45,10 @@ pub struct Panel {
     /// Files folded to just their name.
     folded: HashSet<String>,
     rows: Rc<Vec<Row>>,
-    /// The row that decides how far the panel scrolls sideways.
-    widest: usize,
+    /// The rows as the list has them: a line too long for the panel takes several.
+    shown: Rc<Vec<Shown>>,
+    /// The width of text `shown` was made for; None once `rows` has changed.
+    wrapped: Option<Pixels>,
     /// The newest list so far (`Event::Changes`).
     pub rev: u64,
 }
@@ -50,6 +59,17 @@ enum Row {
     /// Lines left out between two parts of a diff.
     Gap,
     Line { sign: char, number: usize, text: String },
+}
+
+/// One row of the list.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    /// The `Row` it is of.
+    row: usize,
+    /// The part of the line's text it shows.
+    part: Range<usize>,
+    /// Spaces before that part, which keep a wrapped line under its own indent.
+    indent: usize,
 }
 
 impl Panel {
@@ -77,10 +97,68 @@ impl Panel {
                 rows.extend(diff_rows(&file.diff));
             }
         }
-        let width = |row: &Row| if let Row::Line { text, .. } = row { text.chars().count() } else { 0 };
-        self.widest = (0..rows.len()).max_by_key(|&i| width(&rows[i])).unwrap_or(0);
         self.rows = Rc::new(rows);
+        self.wrapped = None;
     }
+
+    /// Wraps the lines to this width of text, unless they already are.
+    fn wrap(&mut self, width: Pixels, scroll: &UniformListScrollHandle, cx: &App) {
+        if self.wrapped == Some(width) {
+            return;
+        }
+        let system = cx.text_system();
+        let mut wrapper = system.line_wrapper(font(FONT), TEXT);
+        let advance = system.em_advance(system.resolve_font(&font(FONT)), TEXT).unwrap_or(TEXT);
+        let shown = wrap_rows(&self.rows, |text| {
+            // Most lines fit, and dragging the panel's edge comes here for all of them every frame.
+            if text.is_ascii() && advance * text.len() as f32 <= width {
+                return Vec::new();
+            }
+            // Under a deep indent a narrow panel would have room for a letter or two per row.
+            let indent = text.len() - text.trim_start_matches(' ').len();
+            let adjust = if advance * indent as f32 > width / 2. {
+                IndentAdjustment::NoIndent
+            } else {
+                IndentAdjustment::SameIndent
+            };
+            let fragments = [LineFragment::text(text)];
+            wrapper.wrap_line(&fragments, width, adjust).map(|b| (b.ix, b.next_indent as usize)).collect()
+        });
+        // What is at the top stays there while the panel is resized, however many rows the lines above it take now.
+        if self.wrapped.is_some() && !self.shown.is_empty() {
+            let state = scroll.0.borrow();
+            let height = state.last_item_size.map_or(ROW, |s| s.contents.height / self.shown.len() as f32);
+            let offset = state.base_handle.offset();
+            let top = (-offset.y / height).max(0.);
+            if let Some(old) = self.shown.get(top as usize) {
+                let y = -height * (find(&shown, old) as f32 + top.fract());
+                state.base_handle.set_offset(point(offset.x, y));
+            }
+        }
+        self.shown = Rc::new(shown);
+        self.wrapped = Some(width);
+    }
+}
+
+/// The rows of the list, with each line broken where `breaks` says: at which byte, and how many
+/// spaces go before what follows.
+fn wrap_rows(rows: &[Row], mut breaks: impl FnMut(&str) -> Vec<(usize, usize)>) -> Vec<Shown> {
+    let mut shown = Vec::with_capacity(rows.len());
+    for (row, r) in rows.iter().enumerate() {
+        let text = if let Row::Line { text, .. } = r { text.as_str() } else { "" };
+        let (mut start, mut indent) = (0, 0);
+        for (end, next) in breaks(text) {
+            shown.push(Shown { row, part: start..end, indent });
+            (start, indent) = (end, next);
+        }
+        shown.push(Shown { row, part: start..text.len(), indent });
+    }
+    shown
+}
+
+/// Where the text that `old` begins with is, now that the lines are wrapped anew.
+fn find(shown: &[Shown], old: &Shown) -> usize {
+    shown.partition_point(|s| (s.row, s.part.start) <= (old.row, old.part.start)).saturating_sub(1)
 }
 
 /// A unified diff's lines, numbered as in the file they are in: the new one, or for a removed
@@ -231,26 +309,27 @@ fn width(share: f32, window: f32, sidebar: f32) -> f32 {
 }
 
 /// The whole chat's changes, right of the conversation.
-pub fn panel(view: &HaicoView, p: &Palette, window: &Window, cx: &mut Context<HaicoView>) -> impl IntoElement {
+pub fn panel(view: &mut HaicoView, p: &Palette, window: &Window, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
+    let sidebar = if view.sidebar_open { sidebar::WIDTH } else { 0. };
+    let across = f32::from(window.viewport_size().width);
+    let wide = width(view.changes.share.unwrap_or(SHARE), across, sidebar);
+    // Less the border as well.
+    view.changes.wrap(px((wide - 1. - NUMBER - SIGN - TEXT_END).max(0.)), &view.changes_scroll, cx);
     let panel = &view.changes;
-    let (rows, files) = (panel.rows.clone(), panel.files.clone());
+    let (rows, shown, files) = (panel.rows.clone(), panel.shown.clone(), panel.files.clone());
     let folded: Rc<HashSet<String>> = Rc::new(panel.folded.clone());
     let (added, removed) = panel.totals();
     let busy = view.busy();
     let weak = cx.entity().downgrade();
-    let list = uniform_list("changes", rows.len(), move |range, _, _| {
-        range.map(|i| row(i, &rows[i], &files, &folded, &weak, &p)).collect::<Vec<_>>()
+    let list = uniform_list("changes", shown.len(), move |range, _, _| {
+        range.map(|i| row(i, &shown[i], &rows[shown[i].row], &files, &folded, &weak, &p)).collect::<Vec<_>>()
     })
-    .with_width_from_item(Some(panel.widest))
-    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .track_scroll(&view.changes_scroll)
     .size_full();
-    let sidebar = if view.sidebar_open { sidebar::WIDTH } else { 0. };
-    let across = f32::from(window.viewport_size().width);
     div()
         .relative()
-        .w(px(width(panel.share.unwrap_or(SHARE), across, sidebar)))
+        .w(px(wide))
         .flex_none()
         .overflow_hidden()
         .h_full()
@@ -313,8 +392,8 @@ pub fn panel(view: &HaicoView, p: &Palette, window: &Window, cx: &mut Context<Ha
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .font_family("Cascadia Mono")
-                .text_size(px(12.))
+                .font_family(FONT)
+                .text_size(TEXT)
                 .child(list)
                 .vertical_scrollbar(&view.changes_scroll)
                 .into_any_element()
@@ -345,13 +424,14 @@ pub fn panel(view: &HaicoView, p: &Palette, window: &Window, cx: &mut Context<Ha
 
 fn row(
     i: usize,
+    shown: &Shown,
     row: &Row,
     files: &[FileChange],
     folded: &HashSet<String>,
     view: &WeakEntity<HaicoView>,
     p: &Palette,
 ) -> AnyElement {
-    let base = div().h(ROW).min_w_full().flex().items_center().whitespace_nowrap();
+    let base = div().h(ROW).w_full().flex().items_center().whitespace_nowrap();
     match row {
         Row::File(n) => {
             let file = &files[*n];
@@ -363,8 +443,15 @@ fn row(
                 .bg(p.active)
                 .cursor_pointer()
                 .child(icon(look, 14.).flex_none())
-                .child(div().font_weight(FontWeight::MEDIUM).child(file.path.clone()))
-                .when(file.created, |d| d.child(div().text_color(p.muted).child("new")))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis_start()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(file.path.clone()),
+                )
+                .when(file.created, |d| d.child(div().flex_none().text_color(p.muted).child("new")))
                 .child(counts(file.added, file.removed, p))
                 .on_click(move |_, _, cx| {
                     _ = view.update(cx, |this, cx| {
@@ -381,10 +468,14 @@ fn row(
                 '-' => (p.danger, p.danger.opacity(0.10)),
                 _ => (p.text_2, p.bg),
             };
+            // The rest of a wrapped line has no number, which tells it from a line of its own.
+            let (number, sign) =
+                if shown.part.start == 0 { (number.to_string(), sign.to_string()) } else { Default::default() };
+            let text = format!("{:indent$}{}", "", &text[shown.part.clone()], indent = shown.indent);
             base.bg(ground)
-                .child(div().w(px(44.)).flex_none().flex().justify_end().text_color(p.faint).child(number.to_string()))
-                .child(div().w(px(22.)).flex_none().flex().justify_center().text_color(color).child(sign.to_string()))
-                .child(div().pr(px(14.)).text_color(color).child(text.clone()))
+                .child(div().w(px(NUMBER)).flex_none().flex().justify_end().text_color(p.faint).child(number))
+                .child(div().w(px(SIGN)).flex_none().flex().justify_center().text_color(color).child(sign))
+                .child(div().flex_none().text_color(color).child(text))
                 .into_any_element()
         }
     }
@@ -465,7 +556,7 @@ pub fn ask_undo(chat_id: String, files: Vec<Undo>, then: Then, window: &mut Wind
 #[cfg(test)]
 mod tests {
     // Not `*`, which brings in GPUI's own `test` attribute.
-    use super::{CHAT_MIN, PANEL_MIN, Row, diff_rows, width};
+    use super::{CHAT_MIN, PANEL_MIN, Row, Shown, diff_rows, find, width, wrap_rows};
 
     #[test]
     fn the_panel_and_the_conversation_keep_their_room() {
@@ -476,6 +567,27 @@ mod tests {
         assert_eq!(width(0.5, 1000., 264.), 1000. - 264. - CHAT_MIN);
         // Too small for that as well.
         assert_eq!(width(0.99, 640., 264.), 282.);
+    }
+
+    #[test]
+    fn long_lines_take_several_rows() {
+        let line = |text: &str| Row::Line { sign: ' ', number: 1, text: text.into() };
+        let rows = [Row::File(0), line("short"), line("  a long one"), line("")];
+        // Every five bytes, as a wrapper would break the long one only.
+        let breaks = |text: &str| if text.len() > 5 { vec![(5, 2), (10, 2)] } else { Vec::new() };
+        let shown = wrap_rows(&rows, breaks);
+        let row = |row, part, indent| Shown { row, part, indent };
+        assert_eq!(
+            shown,
+            [row(0, 0..0, 0), row(1, 0..5, 0), row(2, 0..5, 0), row(2, 5..10, 2), row(2, 10..12, 2), row(3, 0..0, 0)]
+        );
+
+        // In a wider panel, what was at the top is found in the row that has it now.
+        let wide = wrap_rows(&rows, |_| Vec::new());
+        assert_eq!(find(&wide, &shown[4]), 2);
+        assert_eq!(find(&wide, &shown[5]), 3);
+        assert_eq!(find(&shown, &wide[3]), 5);
+        assert_eq!(find(&shown, &wide[0]), 0);
     }
 
     #[test]
