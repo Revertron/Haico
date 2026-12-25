@@ -5,6 +5,7 @@
 //! same channel, so the actor is the only owner of the chats.
 
 use crate::agent::{self, Helpers, Slots};
+use crate::audit::{self, Reviewer};
 use crate::changes::{self, FileChange, Undo};
 use crate::compact;
 use crate::files;
@@ -20,7 +21,7 @@ use crate::seen::SharedSeen;
 use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{
-    AgentRun, Change, Chat, Compaction, Config, Expert, Folder, HookNote, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
+    AgentRun, Audit, Change, Chat, Compaction, Config, Expert, Folder, HookNote, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
     Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir, video_length,
 };
 use crate::tasks::{self, Question};
@@ -85,6 +86,8 @@ pub enum UiCmd {
     DeleteMessage { chat_id: String, index: usize },
     ListModels { server: String },
     ProbeServer { server: crate::store::Server },
+    /// Tries the reviewer's own connection, as it is being set up.
+    ProbeAudit { audit: Audit },
     SaveSettings { config: Config },
     SetTheme { theme: String },
     PickImages,
@@ -200,6 +203,8 @@ pub enum Event {
     Toast(String),
     /// The answer to `UiCmd::ProbeServer`: how many models the server listed.
     Probe(Result<usize, String>),
+    /// The answer to `UiCmd::ProbeAudit`: what the reviewer said of two commands.
+    AuditProbe(Result<String, String>),
     /// The MCP servers that were started, as they are now.
     Mcp(Vec<mcp::Status>),
     /// The answer to `UiCmd::ProbeMcp`: the names of its tools.
@@ -374,6 +379,8 @@ pub enum Input {
     StepDone { chat_id: String, index: usize, step: usize, error: bool },
     /// The model is about to be asked; `reply` gets the request to send, or what comes first.
     NextRound { chat_id: String, need: Need, reply: oneshot::Sender<Next> },
+    /// The reviewer is about to be asked; `reply` gets what the user has said (`audit::said`).
+    Said { chat_id: String, limit: usize, reply: oneshot::Sender<Option<String>> },
     /// The notes for the messages before `at`, or why there are none.
     Compacted { chat_id: String, at: usize, notes: Result<String, String> },
     /// The short version of a reply's thinking; None when none could be made.
@@ -769,6 +776,9 @@ impl Controller {
                 self.dirty_live.insert(chat_id);
             }
             Input::NextRound { chat_id, need, reply } => self.next_round(&chat_id, need, reply),
+            Input::Said { chat_id, limit, reply } => {
+                let _ = reply.send(self.chat(&chat_id).and_then(|chat| audit::said(chat, limit)));
+            }
             Input::Compacted { chat_id, at, notes } => self.compacted(&chat_id, at, notes),
             Input::Shortened { chat_id, thoughts, short } => self.shortened(&chat_id, &thoughts, short),
             Input::Freed { chat_id } => {
@@ -1130,6 +1140,12 @@ impl Controller {
                 tokio::spawn(async move {
                     let result = Client::new(&server).list_models(&server.kind).await;
                     let _ = events.send(Event::Probe(result.map(|m| m.len()).map_err(|e| format!("{e:#}"))));
+                });
+            }
+            UiCmd::ProbeAudit { audit } => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(Event::AuditProbe(audit::probe(&audit).await.map_err(|e| format!("{e:#}"))));
                 });
             }
             UiCmd::SaveSettings { config } => {
@@ -2130,8 +2146,7 @@ impl Controller {
                 access,
                 tx: self.tx.clone(),
                 chat_id: chat_id.to_string(),
-                client: client.clone(),
-                model: chat.model.clone(),
+                reviewer: Reviewer::new(&self.config.audit, &client, &chat.model, chat.no_effort),
                 project: chat.project.clone(),
                 seen: seen.clone(),
                 mcp: Default::default(),

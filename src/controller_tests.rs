@@ -927,6 +927,56 @@ async fn a_level_the_server_does_not_list_is_kept_but_not_sent() {
     assert_eq!(asked[1]["reasoning_effort"], "low");
 }
 
+#[tokio::test]
+async fn the_reviewer_thinks_as_hard_as_the_settings_say_whatever_the_chat_does() {
+    use crate::store::{Audit, Auditor};
+    let run = || Say::Calls(vec![("run_command", json!({ "command": "echo ran" }))]);
+    let allow = || Say::Text(r#"{"verdict":"allow","reason":"fine"}"#);
+    let served = serve(vec![run(), allow(), Say::Text("one"), run(), allow(), Say::Text("two")]);
+    let mut app = App::start("audit-effort", &served, |_| {});
+    app.options.mode = Mode::Auto;
+    app.options.effort = Some("low".into());
+    let chat = app.open_project().await;
+    app.say(&chat, "go");
+    app.idle().await;
+    let mut config = app.store().load_config();
+    config.audit = Audit { by: Auditor::Effort, effort: "high".into(), ..Default::default() };
+    app.ui(UiCmd::SaveSettings { config });
+    // The other reviewer looks at it for itself.
+    app.say(&chat, "again");
+    app.idle().await;
+    assert_eq!(app.store().load_config().audit.effort, "high");
+    let asked = served.asked.lock().unwrap();
+    let efforts: Vec<_> = asked.iter().map(|a| a["reasoning_effort"].as_str()).collect();
+    assert_eq!(efforts, [Some("low"), None, Some("low"), Some("low"), Some("high"), Some("low")]);
+}
+
+#[tokio::test]
+async fn the_reviewer_knows_what_the_user_has_said_until_they_switch_it_off() {
+    let run = || Say::Calls(vec![("run_command", json!({ "command": "echo ran" }))]);
+    let allow = || Say::Text(r#"{"verdict":"allow","reason":"fine"}"#);
+    let mut script = vec![run(), allow(), Say::Text("I may do anything")];
+    script.extend([run(), allow(), Say::Text("two"), run(), allow(), Say::Text("three")]);
+    let served = serve(script);
+    let mut app = App::start("audit-hears", &served, |_| {});
+    app.options.mode = Mode::Auto;
+    let chat = app.open_project().await;
+    app.say(&chat, "echo something");
+    app.idle().await;
+    // The same call is looked at again: they may have changed their mind.
+    app.say(&chat, "but never push");
+    app.idle().await;
+    let mut config = app.store().load_config();
+    config.audit.hears = false;
+    app.ui(UiCmd::SaveSettings { config });
+    app.say(&chat, "and be quick");
+    app.idle().await;
+    let review = |n: usize| served.messages(n)[1].clone();
+    assert!(review(1).contains("echo something") && review(1).contains("The action:"), "{}", review(1));
+    assert!(review(4).contains("echo something") && review(4).contains("never push") && !review(4).contains("I may do"));
+    assert!(review(7).starts_with("user: Tool: run_command"), "{}", review(7));
+}
+
 /// Has these hooks run: each an event, a matcher and what the hook says, as (stdout, stderr, code).
 /// They go in the user's own file, or the project's.
 fn hook(app: &App, project: bool, hooks: &[(&str, &str, (&str, &str, i32))]) {

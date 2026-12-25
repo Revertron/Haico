@@ -16,8 +16,12 @@ const RETRY_DELAYS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs
 /// The model list waits for this, and is worth more than what it adds.
 const PROPS_TIMEOUT: Duration = Duration::from_secs(3);
 
+const ENDPOINTS: [&str; 2] = ["/chat/completions", "/systemone"];
+
 pub fn normalize_base_url(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
+    // Providers' pages give the whole address of an endpoint, and that is what gets pasted.
+    let url = ENDPOINTS.iter().find_map(|e| url.strip_suffix(e)).unwrap_or(url).trim_end_matches('/');
     url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/').to_string()
 }
 
@@ -297,9 +301,21 @@ impl Client {
 
     /// One short non-streamed answer, for side questions such as naming a chat.
     pub async fn complete(&self, body: Value) -> Result<String> {
+        let parsed = self.post("/v1/chat/completions", &body).await?;
+        Ok(parsed["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Puts typed questions to a decision model (the System One API), and gives its answers by the
+    /// questions' names.
+    pub async fn decide(&self, body: Value) -> Result<Value> {
+        let mut parsed = self.post("/v1/systemone", &body).await?;
+        Ok(parsed["answers"].take())
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let response = self
-            .auth(self.http.post(format!("{}/v1/chat/completions", self.base_url)))
-            .json(&body)
+            .auth(self.http.post(format!("{}{path}", self.base_url)))
+            .json(body)
             .send()
             .await
             .context("Could not reach the server")?;
@@ -312,7 +328,7 @@ impl Client {
         if let Some(error) = parsed.get("error").filter(|e| !e.is_null()) {
             bail!("The server reported an error: {}", error_message(error));
         }
-        Ok(parsed["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+        Ok(parsed)
     }
 
     /// The models a server offers. LM Studio's native API is asked first when the server is
@@ -472,6 +488,13 @@ mod tests {
         assert_eq!(seeing[3..], [(Some(true), true), (None, false), (None, false)]);
         // Named or not, a server's only model is the one that answers.
         assert!(answering(&models, "").is_none() && answering(&models[..1], "").is_some());
+    }
+
+    #[test]
+    fn a_base_url_is_found_in_whatever_address_was_pasted() {
+        for url in ["https://x.org/api", "https://x.org/api/v1/", " https://x.org/api/v1/systemone", "https://x.org/api/v1/chat/completions/"] {
+            assert_eq!(normalize_base_url(url), "https://x.org/api", "{url}");
+        }
     }
 
     #[test]

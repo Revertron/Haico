@@ -6,7 +6,7 @@ use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::mcp;
 use crate::skills;
-use crate::store::{Mode, Policy, Role, Status, Thoughts, policy};
+use crate::store::{Auditor, Mode, Policy, Role, Status, Thoughts, policy};
 use crate::tasks::{self, Question};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 /// The reasoning efforts a reply can ask for, as `reasoning_effort` levels.
-const EFFORTS: [(&str, &str, &str); 5] = [
+pub(super) const EFFORTS: [(&str, &str, &str); 5] = [
     ("none", "None", "No thinking"),
     ("low", "Low", ""),
     ("medium", "Medium", ""),
@@ -635,6 +635,14 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         let this = view.read(cx);
         let (mode, policies) = (this.opts.mode, this.opts.policies.clone());
         let project = this.project_dir().is_some();
+        let audit = &this.config.audit;
+        let reviewer = match audit.by {
+            Auditor::Chat | Auditor::Effort => "the model",
+            Auditor::Other if audit.model.trim().is_empty() => "another model",
+            Auditor::Other => audit.model.trim(),
+        };
+        let sees = if audit.hears { "sees the call and what you have said" } else { "sees only the call" };
+        let reviewed = format!("Tools set to Ask are reviewed by {reviewer}, which {sees}, and refuses unsafe ones.");
         let weak = view.downgrade();
         // A project's list is taller than a small window, whose bottom cut the last switches off.
         let room = window.viewport_size().height - px(48.);
@@ -659,10 +667,8 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
             )
             .child(
                 div().px(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(p.muted).child(match mode {
-                    Mode::Manual => "Tools set to Ask wait for your answer.",
-                    Mode::Auto => {
-                        "Tools set to Ask are reviewed by the model, which sees only the call and refuses unsafe ones."
-                    }
+                    Mode::Manual => "Tools set to Ask wait for your answer.".to_string(),
+                    Mode::Auto => reviewed,
                 }),
             );
         let rows = |mut list: Div, tools: &[(&'static str, &'static str, &'static str, Mdi)]| {

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Who answers a tool call whose policy is Ask: the user (Manual), or a second look by the
-/// chat's own model that sees only the call (Auto; see `audit`).
+/// chat's own model, or the one set for it, that sees only the call (Auto; see `audit`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -176,6 +176,73 @@ impl Default for Search {
     }
 }
 
+/// Who reviews the calls that ask in Auto mode (`audit::Reviewer`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Auditor {
+    /// The chat's own model, at the effort its server gives it.
+    #[default]
+    Chat,
+    /// The chat's own model, at `Audit::effort`.
+    Effort,
+    /// A model at a connection of its own.
+    Other,
+}
+
+/// What the reviewer at a connection of its own is asked through.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditApi {
+    /// `/v1/chat/completions`.
+    #[default]
+    Chat,
+    /// `/v1/systemone`: a decision model, which answers with probabilities instead of text.
+    Decision,
+}
+
+/// How Auto mode reviews. What belongs to a choice not made is kept, for going back to it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Audit {
+    pub by: Auditor,
+    pub effort: String,
+    pub api: AuditApi,
+    pub url: String,
+    pub token: String,
+    pub model: String,
+    /// The effort of the model at `url`; None sends none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_effort: Option<String>,
+    /// How sure a decision model has to be that a call is ordinary work, in percent, for it to run.
+    pub allow_from: u64,
+    /// The reviewer is told what the user has said in the chat (`audit::said`).
+    pub hears: bool,
+    /// How much of that, in characters, the latest first; 0 is all of it.
+    pub hears_chars: usize,
+}
+
+impl Default for Audit {
+    fn default() -> Self {
+        Audit {
+            by: Auditor::default(),
+            effort: "low".into(),
+            api: AuditApi::default(),
+            url: String::new(),
+            token: String::new(),
+            model: String::new(),
+            other_effort: None,
+            allow_from: DEFAULT_ALLOW_FROM,
+            hears: true,
+            hears_chars: DEFAULT_HEARS_CHARS,
+        }
+    }
+}
+
+/// Of six decision models tried on the same calls, none gave an ordinary one less than 81%, or a
+/// harmful one more than 6%.
+pub const DEFAULT_ALLOW_FROM: u64 = 75;
+/// About 5,000 tokens.
+pub const DEFAULT_HEARS_CHARS: usize = 20_000;
 pub const DEFAULT_LOOP_LIMIT: u64 = 5;
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Below this a short version saves next to nothing for the request it takes.
@@ -202,6 +269,7 @@ pub struct Config {
     /// one sent as frames.
     pub max_video_mb: u64,
     pub search: Search,
+    pub audit: Audit,
     /// The shell a project's run_command hands its command lines to.
     pub shell: ShellChoice,
     /// The shell hooks run in; None is cmd (sh elsewhere). Not `shell`: a hook is written for one
@@ -264,6 +332,7 @@ impl Default for Config {
             video_frames: DEFAULT_VIDEO_FRAMES,
             max_video_mb: DEFAULT_VIDEO_MB,
             search: Search::default(),
+            audit: Audit::default(),
             shell: ShellChoice::default(),
             hook_shell: None,
             loop_limit: DEFAULT_LOOP_LIMIT,

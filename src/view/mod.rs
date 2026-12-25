@@ -585,6 +585,11 @@ impl HaicoView {
                     settings.update(cx, |s, cx| s.probe_result(result, cx));
                 }
             }
+            Event::AuditProbe(result) => {
+                if let Some(settings) = self.settings.as_ref().and_then(|s| s.upgrade()) {
+                    settings.update(cx, |s, cx| s.probe_result(result, cx));
+                }
+            }
             Event::Mcp(servers) => self.mcp = servers,
             Event::Skills { project, skills } => {
                 self.set_skills(project, skills);
@@ -629,6 +634,7 @@ impl HaicoView {
             Some("experts") => Some(settings::Tab::Experts),
             Some("web") => Some(settings::Tab::Web),
             Some("projects") => Some(settings::Tab::Projects),
+            Some("audit") => Some(settings::Tab::Audit),
             Some("mcp") => Some(settings::Tab::Mcp),
             Some("skills") => Some(settings::Tab::Skills),
             Some("hooks") => Some(settings::Tab::Hooks),
@@ -1174,6 +1180,10 @@ impl HaicoView {
 
     pub fn probe(&self, server: crate::store::Server) {
         self.send(UiCmd::ProbeServer { server });
+    }
+
+    pub fn probe_audit(&self, audit: crate::store::Audit) {
+        self.send(UiCmd::ProbeAudit { audit });
     }
 
     pub fn probe_mcp(&self, server: McpServer) {

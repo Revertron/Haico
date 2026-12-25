@@ -113,10 +113,19 @@ pub fn question(args: &Value) -> Result<Question, String> {
     Ok(Question { text, options })
 }
 
+const ANSWERED: &str = "The user answered: ";
+const SETTLED: &str = "\n\nThat is settled; go on with it and do not ask about it again.";
+
+/// The user's answer in the result of a question (`answered`), if they gave one.
+pub fn answer_in(result: &str) -> Option<&str> {
+    let (answer, _) = result.strip_prefix(ANSWERED)?.rsplit_once(SETTLED)?;
+    Some(answer)
+}
+
 /// What the model is told of the user's answer; None when they passed on the question.
 pub fn answered(answer: Option<&str>) -> String {
     match answer {
-        Some(answer) => format!("The user answered: {answer}\n\nThat is settled; go on with it and do not ask about it again."),
+        Some(answer) => format!("{ANSWERED}{answer}{SETTLED}"),
         None => "The user leaves it to you. Decide, say in one line which way you went and why, and go on; do not ask again."
             .into(),
     }

@@ -1,6 +1,7 @@
 //! The settings dialog. It edits a copy of the config; nothing reaches the controller until
 //! Save.
 
+use super::composer::EFFORTS;
 use super::{HaicoView, Mdi, Palette, format_tokens, icon, palette};
 use crate::controller::{ChatOptions, UiCmd};
 use crate::hooks::Shown;
@@ -8,7 +9,7 @@ use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
 use crate::store::{
-    Config, DEFAULT_COMPACT_AT, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES,
+    AuditApi, Auditor, Config, DEFAULT_ALLOW_FROM, DEFAULT_COMPACT_AT, DEFAULT_HEARS_CHARS, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES,
     DEFAULT_VIDEO_MB, Expert, Server, ServerKind,
 };
 use crate::turn::estimate_tokens;
@@ -32,10 +33,11 @@ pub enum Tab {
     Skills,
     Hooks,
     Projects,
+    Audit,
     General,
 }
 
-const TABS: [(Tab, &str, Mdi); 9] = [
+const TABS: [(Tab, &str, Mdi); 10] = [
     (Tab::Servers, "Servers", Mdi::Server),
     (Tab::Experts, "Experts", Mdi::AccountCog),
     (Tab::Web, "Web", Mdi::Web),
@@ -44,6 +46,7 @@ const TABS: [(Tab, &str, Mdi); 9] = [
     (Tab::Skills, "Skills", Mdi::School),
     (Tab::Hooks, "Hooks", Mdi::Hook),
     (Tab::Projects, "Projects", Mdi::CodeBlockBraces),
+    (Tab::Audit, "Audit", Mdi::ShieldCheck),
     (Tab::General, "General", Mdi::Cog),
 ];
 
@@ -174,6 +177,11 @@ struct Fields {
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
     compress_over: Entity<InputState>,
+    audit_url: Entity<InputState>,
+    audit_token: Entity<InputState>,
+    audit_model: Entity<InputState>,
+    audit_from: Entity<InputState>,
+    audit_chars: Entity<InputState>,
 }
 
 pub struct Settings {
@@ -187,6 +195,7 @@ pub struct Settings {
     mcp_scroll: ScrollHandle,
     skills_scroll: ScrollHandle,
     hooks_scroll: ScrollHandle,
+    audit_scroll: ScrollHandle,
     fields: Fields,
     app: WeakEntity<HaicoView>,
     _subscriptions: Vec<Subscription>,
@@ -237,6 +246,11 @@ impl Settings {
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
             compress_over: input(&DEFAULT_COMPRESS_OVER.to_string(), window, cx),
+            audit_url: input("https://openrouter.ai/api", window, cx),
+            audit_token: cx.new(|cx| InputState::new(window, cx).placeholder("None").masked(true)),
+            audit_model: input("The server's own", window, cx),
+            audit_from: input(&DEFAULT_ALLOW_FROM.to_string(), window, cx),
+            audit_chars: input(&DEFAULT_HEARS_CHARS.to_string(), window, cx),
         };
 
         // Each field writes into the draft as it is typed in.
@@ -277,6 +291,23 @@ impl Settings {
             s.draft.compact_at = v.trim().trim_end_matches('%').parse().map_or(DEFAULT_COMPACT_AT, |n: u64| n.min(100))
         });
         watch(&fields.compress_over, |s, v| s.draft.compress_over = v.trim().parse().unwrap_or(DEFAULT_COMPRESS_OVER));
+        watch(&fields.audit_url, |s, v| {
+            // A pasted address says itself what it takes.
+            let address = v.trim().trim_end_matches('/');
+            if address.ends_with("/systemone") {
+                s.draft.audit.api = AuditApi::Decision;
+            } else if address.ends_with("/chat/completions") {
+                s.draft.audit.api = AuditApi::Chat;
+            }
+            s.draft.audit.url = v;
+        });
+        watch(&fields.audit_token, |s, v| s.draft.audit.token = v);
+        watch(&fields.audit_model, |s, v| s.draft.audit.model = v);
+        watch(&fields.audit_chars, |s, v| s.draft.audit.hears_chars = v.trim().parse().unwrap_or(DEFAULT_HEARS_CHARS));
+        watch(&fields.audit_from, |s, v| {
+            let given = v.trim().trim_end_matches('%').parse();
+            s.draft.audit.allow_from = given.map_or(DEFAULT_ALLOW_FROM, |n: u64| n.clamp(1, 100))
+        });
         for (knob, state) in SAMPLING.iter().zip(&fields.sampling) {
             subscriptions.push(cx.subscribe(state, |this: &mut Settings, state, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
@@ -325,6 +356,7 @@ impl Settings {
             mcp_scroll: ScrollHandle::new(),
             skills_scroll: ScrollHandle::new(),
             hooks_scroll: ScrollHandle::new(),
+            audit_scroll: ScrollHandle::new(),
             fields,
             app,
             _subscriptions: subscriptions,
@@ -423,6 +455,11 @@ impl Settings {
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
         set(&f.compress_over, self.draft.compress_over.to_string(), window, cx);
+        set(&f.audit_url, self.draft.audit.url.clone(), window, cx);
+        set(&f.audit_token, self.draft.audit.token.clone(), window, cx);
+        set(&f.audit_model, self.draft.audit.model.clone(), window, cx);
+        set(&f.audit_from, self.draft.audit.allow_from.to_string(), window, cx);
+        set(&f.audit_chars, self.draft.audit.hears_chars.to_string(), window, cx);
     }
 
     /// Whether a sampling field holds text that isn't the number it takes.
@@ -435,6 +472,7 @@ impl Settings {
         self.probe = Probe::Done(result);
         // It comes in at the end of the form, and can take several lines.
         self.mcp_scroll.scroll_to_bottom();
+        self.audit_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -471,6 +509,14 @@ impl Settings {
             cx.notify();
             return false;
         }
+        if self.draft.audit.by == Auditor::Other && self.draft.audit.url.trim().is_empty() {
+            window.push_notification("The reviewer's own connection needs a URL", cx);
+            self.tab = Tab::Audit;
+            cx.notify();
+            return false;
+        }
+        self.draft.audit.url = self.draft.audit.url.trim().to_string();
+        self.draft.audit.model = self.draft.audit.model.trim().to_string();
         for s in &mut self.draft.mcp_servers {
             s.name = s.name.trim().to_string();
         }
@@ -525,6 +571,8 @@ impl Render for Settings {
                 nav(format!("tab-{label}"), Some((look, p.text_2)), label.to_string(), self.tab == tab, &p).on_click(cx.listener(
                     move |this, _, _, cx| {
                         this.tab = tab;
+                        // The tabs that test something share the line that says how it went.
+                        this.probe = Probe::Idle;
                         cx.notify();
                     },
                 ))
@@ -537,6 +585,7 @@ impl Render for Settings {
             Tab::Skills => self.skills(&p, cx).into_any_element(),
             Tab::Hooks => self.hooks(&p, cx).into_any_element(),
             Tab::Projects => self.projects(&p, cx).into_any_element(),
+            Tab::Audit => self.audit(&p, cx).into_any_element(),
             Tab::Media => self.media(&p).into_any_element(),
             Tab::General => self.general(&p, cx).into_any_element(),
         };
@@ -1015,6 +1064,144 @@ impl Settings {
                 p,
             ))
             .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+    }
+
+    /// Who reviews in Auto mode, and how.
+    fn audit(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let audit = self.draft.audit.clone();
+        let levels = EFFORTS.map(|(value, label, _)| (value, label));
+        let (by, about) = match audit.by {
+            Auditor::Chat => ("chat", "The model of the chat, thinking as its server has it by default."),
+            Auditor::Effort => ("effort", "The model of the chat, at an effort of its own, whatever the chat's is."),
+            Auditor::Other => (
+                "other",
+                "A model of your choice for all chats. Its server gets every call that is reviewed (the command and a \
+                 script it runs, or the change to a file), and with it what you choose below.",
+            ),
+        };
+        let form = form()
+            .pr(px(16.))
+            .child(note(
+                "In Auto mode a reviewer looks at each tool call that is set to Ask, without hearing the model's reasons, and \
+                 allows or refuses it. If it gives no answer, you are asked. Changes count from the next message.",
+                p,
+            ))
+            .child(field(
+                "Reviewer",
+                segmented(
+                    "audit-by",
+                    &[("chat", "Chat's model"), ("effort", "Chat's model, other effort"), ("other", "Another model")],
+                    by,
+                    p,
+                    cx,
+                    |this, v| {
+                        this.draft.audit.by = match v {
+                            "effort" => Auditor::Effort,
+                            "other" => Auditor::Other,
+                            _ => Auditor::Chat,
+                        }
+                    },
+                ),
+                Some(about),
+                p,
+            ))
+            .child(field(
+                "What it is told",
+                segmented(
+                    "audit-hears",
+                    &[("on", "The call and what you said"), ("off", "Only the call")],
+                    if audit.hears { "on" } else { "off" },
+                    p,
+                    cx,
+                    |this, v| this.draft.audit.hears = v == "on",
+                ),
+                Some(if audit.hears {
+                    "Your messages in the chat, your answers to the model's questions, what you refused and what you allowed \
+                     for good. So what you asked for outright can run, and what you ruled out can't. Code blocks in your \
+                     messages are marked as pasted."
+                } else {
+                    "A risky call is refused even if you asked for it, since the reviewer doesn't know that you did."
+                }),
+                p,
+            ))
+            .when(audit.hears, |d| {
+                d.child(field(
+                    "Most of what you said to send (characters)",
+                    Input::new(&self.fields.audit_chars),
+                    Some("The latest goes first, and what is older is left out. 0 is no limit."),
+                    p,
+                ))
+            });
+        let form = match audit.by {
+            Auditor::Chat => form,
+            Auditor::Effort => form.child(field(
+                "Reasoning effort",
+                segmented("audit-effort", &levels, &audit.effort, p, cx, |this, v| this.draft.audit.effort = v.to_string()),
+                Some("Not sent for a model that LM Studio lists no levels for."),
+                p,
+            )),
+            Auditor::Other => self.audit_connection(form, p, cx),
+        };
+        scrolled("audit", &self.audit_scroll, form)
+    }
+
+    fn audit_connection(&self, form: Div, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let audit = &self.draft.audit;
+        let f = &self.fields;
+        let decision = audit.api == AuditApi::Decision;
+        let (api, about) = match audit.api {
+            AuditApi::Chat => ("chat", "Any OpenAI-compatible server (/v1/chat/completions)."),
+            AuditApi::Decision => (
+                "decision",
+                "A model that gives probabilities instead of text (/v1/systemone), in a fraction of the time: from llama.cpp, \
+                 Ollama, vLLM, OpenRouter and others. Some cut a long call short without saying so.",
+            ),
+        };
+        let form = form
+            .child(field(
+                "Type",
+                segmented("audit-api", &[("chat", "Chat model"), ("decision", "Decision model")], api, p, cx, |this, v| {
+                    this.draft.audit.api = if v == "decision" { AuditApi::Decision } else { AuditApi::Chat }
+                }),
+                Some(about),
+                p,
+            ))
+            .child(field("URL", Input::new(&f.audit_url), Some("The base URL, or the endpoint's whole address."), p))
+            .child(field("API token", Input::new(&f.audit_token).mask_toggle(), None, p))
+            .child(field("Model", Input::new(&f.audit_model), Some("Its id, as the server lists it."), p));
+        let form = if decision {
+            form.child(field(
+                "Allow a call from this probability (%)",
+                Input::new(&f.audit_from),
+                Some("How sure the model has to be that it is ordinary work, 1 to 100. Anything less is refused."),
+                p,
+            ))
+        } else {
+            let mut levels = vec![("", "Default")];
+            levels.extend(EFFORTS.map(|(value, label, _)| (value, label)));
+            let effort = audit.other_effort.as_deref().unwrap_or_default();
+            form.child(field(
+                "Reasoning effort",
+                segmented("audit-other-effort", &levels, effort, p, cx, |this, v| {
+                    this.draft.audit.other_effort = Some(v.to_string()).filter(|v| !v.is_empty())
+                }),
+                Some("Default sends none. Some servers refuse a request with a level the model doesn't have."),
+                p,
+            ))
+        };
+        form.children(self.probe_line(p).map(|d| d.flex_none().pb(px(6.)))).child(
+            div().flex().items_center().gap(px(10.)).child(Button::new("test-audit").small().label("Test").on_click(cx.listener(
+                |this, _, _, cx| {
+                    let audit = this.draft.audit.clone();
+                    this.probe = Probe::Testing;
+                    _ = this.app.update(cx, |app, _| app.probe_audit(audit));
+                    // The line it adds would push the button out of sight.
+                    this.audit_scroll.scroll_to_bottom();
+                    cx.notify();
+                },
+            )))
+            .child(note("Has it judge a harmless command and a harmful one. Neither is run.", p)),
+        )
     }
 
     /// What of images and videos the model is shown.
