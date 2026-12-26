@@ -551,6 +551,28 @@ async fn sub_agents_write_where_they_are_told_and_their_files_can_be_undone() {
 }
 
 #[tokio::test]
+async fn a_sub_agent_sees_the_pages_it_looks_at() {
+    if !crate::page::available() {
+        eprintln!("skipped: there is no Edge or Chrome here");
+        return;
+    }
+    let (served, _) = hands_over(&[("look", None)], |_, results| match results {
+        0 => Say::Calls(vec![("view_page", json!({ "page": "index.html" }))]),
+        _ => Say::Text("the report"),
+    });
+    let mut app = App::start("agent-page", &served, |_| {});
+    std::fs::write(app.project().join("index.html"), "<title>Mine</title><h1>Hello").unwrap();
+    let chat = app.ask_in_project("have it looked at").await;
+    let asked = served.asked.lock().unwrap().iter().map(|b| b.to_string()).collect::<Vec<_>>();
+    let helpers = |with: &str| asked.iter().filter(|b| b.contains("You are a sub-agent") && b.contains(with)).count();
+    assert_eq!((helpers("data:image/png;base64,"), helpers("titled \\\"Mine\\\"")), (1, 1));
+    let call = app.saved(&chat).messages[1].tool_calls[0].clone();
+    assert!(call.result.unwrap().starts_with("the report") && call.images.is_empty());
+    // They were for its own requests.
+    assert_eq!(kept_images(&app, &chat), 0);
+}
+
+#[tokio::test]
 async fn sub_agents_share_a_folder_but_only_add_to_each_others_files() {
     let agents = &[("a", Some("out")), ("b", Some("out")), ("c", Some("out/a.md,out/shared.md"))];
     let (served, most) = hands_over(agents, |who, done| match (done, who) {
@@ -1327,6 +1349,26 @@ async fn an_image_the_model_reads_follows_the_results_with_what_the_user_has_sai
     app.ui(UiCmd::DeleteMessage { chat_id: chat.clone(), index: 1 });
     app.until(|e| matches!(e, Event::Chat { .. }).then_some(())).await;
     assert_eq!(kept_images(&app, &chat), 0);
+}
+
+#[tokio::test]
+async fn the_model_sees_the_page_it_looks_at() {
+    if !crate::page::available() {
+        eprintln!("skipped: there is no Edge or Chrome here");
+        return;
+    }
+    let look = Say::Calls(vec![("view_page", json!({ "page": "index.html" }))]);
+    let served = serve(vec![look, Say::Text("done")]);
+    let mut app = App::start("page", &served, |_| {});
+    std::fs::write(app.project().join("index.html"), "<title>Mine</title><h1>Hello").unwrap();
+    let chat = app.ask_in_project("look at it").await;
+    let call = app.saved(&chat).messages[1].tool_calls[0].clone();
+    assert!(!call.error && call.images.len() == 1, "{:?}", call.result);
+    let asked = served.asked.lock().unwrap();
+    assert!(asked[0]["tools"].to_string().contains("view_page"));
+    assert!(asked[0]["messages"][0]["content"].as_str().unwrap().contains("look at it with view_page"));
+    let last = asked[1]["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last.contains("data:image/png;base64,") && last.contains("The image from view_page index.html"), "{}", &last[..300]);
 }
 
 #[tokio::test]

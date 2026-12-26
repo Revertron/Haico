@@ -58,6 +58,20 @@ pub fn scope(tool: &str, args: &Value) -> Scope {
         "web_search" => Scope { keys: vec![tool.into()], label: "Allow all web searches".into() },
         "web_get" => Scope { keys: vec![tool.into()], label: "Allow all page reads".into() },
         "web_fetch" => Scope { keys: vec![tool.into()], label: "Allow all page extractions".into() },
+        crate::page::NAME => {
+            let hosts = crate::page::hosts(args).unwrap_or_default();
+            // Without their names, which are in what is asked: a label that long pushed the field for
+            // rejecting the call out of the panel.
+            let label = match hosts.len() {
+                0 => "Allow looking at all pages".to_string(),
+                1 => "Allow all pages to load from this host".to_string(),
+                n => format!("Allow all pages to load from these {n} hosts"),
+            };
+            Scope {
+                keys: std::iter::once(tool.to_string()).chain(hosts.iter().map(|h| format!("{tool}:{h}"))).collect(),
+                label,
+            }
+        }
         _ => Scope { keys: vec![tool.into()], label: format!("Allow all '{}' calls", crate::mcp::shown(tool).as_deref().unwrap_or(tool)) },
     }
 }

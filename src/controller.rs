@@ -2096,6 +2096,9 @@ impl Controller {
         if chat.project.is_some() {
             let rest = [tasks::TODO, tasks::ASK, crate::command::NAME, crate::command::BACKGROUND];
             enabled.extend(files::ALL.into_iter().chain(rest).map(str::to_string));
+            if crate::page::available() {
+                enabled.push(crate::page::NAME.into());
+            }
         }
         enabled.retain(|n| policy(&options.policies, n) != Policy::Deny);
         let skills = Arc::new(self.skills(chat.project.as_deref()));

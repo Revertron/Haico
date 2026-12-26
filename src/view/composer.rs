@@ -5,6 +5,7 @@ use crate::agent;
 use crate::controller::UiCmd;
 use crate::gate::{Answer, Approval};
 use crate::mcp;
+use crate::page;
 use crate::skills;
 use crate::store::{Auditor, Mode, Policy, Role, Status, Thoughts, policy};
 use crate::tasks::{self, Question};
@@ -35,11 +36,12 @@ const WEB_TOOLS: [(&str, &str, &str, Mdi); 3] = [
 ];
 
 /// A project's tools, listed only in a project.
-const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 9] = [
+const PROJECT_TOOLS: [(&str, &str, &str, Mdi); 10] = [
     ("list_dir", "List folders", "See what is in a folder", Mdi::Folder),
     ("glob", "Find files", "By name pattern", Mdi::FolderSearch),
     ("grep", "Search contents", "Regular expressions across files", Mdi::FileSearch),
     ("read_file", "Read files", "", Mdi::FileDocument),
+    (page::NAME, "Look at pages", "Going online always asks", Mdi::Eye),
     ("edit_file", "Edit files", "Replace part of a file", Mdi::Pencil),
     ("write_file", "Write files", "Create or replace whole files", Mdi::FilePlus),
     ("append_to_file", "Add to files", "At the end only; nothing is lost", Mdi::TextBoxPlus),
@@ -672,7 +674,8 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
                 }),
             );
         let rows = |mut list: Div, tools: &[(&'static str, &'static str, &'static str, Mdi)]| {
-            for &(name, label, sub, look) in tools {
+            // One that needs a browser is no choice where there is none.
+            for &(name, label, sub, look) in tools.iter().filter(|t| t.0 != page::NAME || page::available()) {
                 let pick = |value: Policy| {
                     let weak = weak.clone();
                     move |cx: &mut App| {

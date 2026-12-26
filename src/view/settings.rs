@@ -9,7 +9,7 @@ use crate::mcp::{self, DEFAULT_MAX_KB, DEFAULT_START_SECS, McpKind, McpServer};
 use crate::shell::ShellChoice;
 use crate::skills;
 use crate::store::{
-    AuditApi, Auditor, Config, DEFAULT_ALLOW_FROM, DEFAULT_COMPACT_AT, DEFAULT_HEARS_CHARS, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES,
+    AuditApi, Auditor, Config, DEFAULT_ALLOW_FROM, DEFAULT_COMPACT_AT, DEFAULT_HEARS_CHARS, DEFAULT_COMPRESS_OVER, DEFAULT_LOOP_LIMIT, DEFAULT_PAGE_SHOTS, DEFAULT_VIDEO_FPS, DEFAULT_VIDEO_FRAMES,
     DEFAULT_VIDEO_MB, Expert, Server, ServerKind,
 };
 use crate::turn::estimate_tokens;
@@ -173,6 +173,7 @@ struct Fields {
     image_mb: Entity<InputState>,
     video_fps: Entity<InputState>,
     video_frames: Entity<InputState>,
+    page_shots: Entity<InputState>,
     video_mb: Entity<InputState>,
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
@@ -242,6 +243,7 @@ impl Settings {
             image_mb: input(&DEFAULT_IMAGE_MB.to_string(), window, cx),
             video_fps: input(&DEFAULT_VIDEO_FPS.to_string(), window, cx),
             video_frames: input(&DEFAULT_VIDEO_FRAMES.to_string(), window, cx),
+            page_shots: input(&DEFAULT_PAGE_SHOTS.to_string(), window, cx),
             video_mb: input(&DEFAULT_VIDEO_MB.to_string(), window, cx),
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
@@ -285,6 +287,9 @@ impl Settings {
         });
         watch(&fields.video_frames, |s, v| {
             s.draft.video_frames = v.trim().parse().ok().filter(|n| *n > 0).unwrap_or(DEFAULT_VIDEO_FRAMES)
+        });
+        watch(&fields.page_shots, |s, v| {
+            s.draft.page_shots = v.trim().parse().ok().filter(|n| *n > 0).unwrap_or(DEFAULT_PAGE_SHOTS)
         });
         watch(&fields.loop_limit, |s, v| s.draft.loop_limit = v.trim().parse().unwrap_or(DEFAULT_LOOP_LIMIT));
         watch(&fields.compact_at, |s, v| {
@@ -451,6 +456,7 @@ impl Settings {
         set(&f.image_mb, self.draft.max_image_mb.to_string(), window, cx);
         set(&f.video_fps, self.draft.video_fps.to_string(), window, cx);
         set(&f.video_frames, self.draft.video_frames.to_string(), window, cx);
+        set(&f.page_shots, self.draft.page_shots.to_string(), window, cx);
         set(&f.video_mb, self.draft.max_video_mb.to_string(), window, cx);
         set(&f.loop_limit, self.draft.loop_limit.to_string(), window, cx);
         set(&f.compact_at, self.draft.compact_at.to_string(), window, cx);
@@ -1227,6 +1233,12 @@ impl Settings {
                     "Where the server says that the model takes video, as llama.cpp and OpenRouter do. Bigger ones go as frames, \
                      and so do those so long that frames take fewer tokens. 0 sends frames always.",
                 ),
+                p,
+            ))
+            .child(field(
+                "Most screenshots of a web page at a time",
+                Input::new(&self.fields.page_shots),
+                Some("When the model looks at a page it is making. Each takes about 1,000 tokens; a long page has more screens than this."),
                 p,
             ))
     }

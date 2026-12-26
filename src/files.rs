@@ -25,6 +25,8 @@ pub struct Picture {
 pub struct Sight {
     /// The largest image (`Config::max_image_mb`).
     pub max_image_mb: u64,
+    /// The most screenshots of one `view_page` (`Config::page_shots`).
+    pub page_shots: usize,
     pub video: video::Sampling,
 }
 

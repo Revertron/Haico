@@ -259,6 +259,14 @@ pub fn evidence(tool: &str, args: &Value, root: Option<&Path>, diff: Option<&str
              still reviewed on its own.\n",
         );
     }
+    if tool == crate::page::NAME && crate::page::hosts(args).is_ok_and(|h| !h.is_empty()) {
+        evidence.push_str(
+            "\nThis opens a page of the project, or of a server on this computer, in a browser to see how it looks. The \
+             browser is kept off the internet but for the `hosts` named, where the page could also send what is in the \
+             project's files. Sites that serve fonts, libraries, styles or images to web pages are ordinary; a host that \
+             has no such use is not.\n",
+        );
+    }
 
     // A command that runs a script says nothing on its own: the model wrote the script, so the
     // file is the actual proposal. Sent whole: a truncated script is one whose interesting

@@ -110,9 +110,14 @@ pub struct Cleared {
 }
 
 /// The policy a call goes by. A sub-agent that may write is asked about as a write is: once, for
-/// all of its files, or four of them would keep the user answering for every file.
+/// all of its files, or four of them would keep the user answering for every file. A page that is to
+/// reach the internet is always asked about.
 fn rule(policies: &Policies, tool: &str, args: &Value) -> Policy {
     let own = policy(policies, tool);
+    // Looking at a page only reads, but one that can reach the internet can send out what it reads.
+    if tool == crate::page::NAME && own == Policy::Allow && crate::page::hosts(args).is_ok_and(|h| !h.is_empty()) {
+        return Policy::Ask;
+    }
     if tool != crate::agent::NAME || own == Policy::Deny || crate::agent::write_to(args).is_empty() {
         return own;
     }
@@ -469,6 +474,10 @@ fn title(tool: &str, args: &Value, new_file: bool) -> String {
         "glob" => "Find files?".into(),
         "grep" => "Search the project?".into(),
         "read_file" => format!("Read {path}?"),
+        crate::page::NAME => match crate::page::hosts(args).unwrap_or_default().is_empty() {
+            true => "Look at this page?".into(),
+            false => "Let this page load from the internet?".into(),
+        },
         crate::agent::NAME => match crate::agent::write_to(args) {
             places if places.is_empty() => format!("Start sub-agent “{}”?", crate::agent::title(args)),
             // Where is in the detail: the title is cut to one line, and has to be read in full.
@@ -508,6 +517,35 @@ mod tests {
             hooks: Default::default(),
         };
         (gate, rx)
+    }
+
+    #[tokio::test]
+    async fn a_page_is_asked_about_when_it_is_to_reach_the_internet() {
+        let (gate, rx) = gate(Mode::Manual, &[], "");
+        let verdicts = answering(rx, || Answer::AllowAll);
+        let look = async |args: Value| gate.clear(0, "view_page", &args.to_string()).await.is_ok();
+        assert!(look(json!({ "page": "a.html" })).await);
+        // Fails anyway, whoever allows it.
+        assert!(look(json!({ "page": "a.html", "hosts": ["*"] })).await);
+        assert_eq!(seen(&verdicts).await.len(), 0);
+        assert!(look(json!({ "page": "a.html", "hosts": ["a.example"] })).await);
+        assert_eq!(seen(&verdicts).await.len(), 1);
+        // "Allow all" was for that host, on any page.
+        assert!(look(json!({ "page": "b.html", "hosts": ["https://a.example/x.js"] })).await);
+        assert_eq!(seen(&verdicts).await.len(), 1);
+        assert!(look(json!({ "page": "b.html", "hosts": ["a.example", "b.example"] })).await);
+        assert_eq!(seen(&verdicts).await.len(), 2);
+
+        // Set to Allow by hand, it is still asked about; switched off, it stays off.
+        gate.access.lock().unwrap().policies.insert("view_page".into(), Policy::Allow);
+        assert!(look(json!({ "page": "a.html", "hosts": ["c.example"] })).await);
+        assert_eq!(seen(&verdicts).await.len(), 3);
+        gate.access.lock().unwrap().policies.insert("view_page".into(), Policy::Deny);
+        assert!(!look(json!({ "page": "a.html", "hosts": ["a.example"] })).await);
+        let shown = detail("view_page", &json!({ "page": "a.html", "hosts": ["a.example", "b.example"] }));
+        assert!(shown.starts_with("a.html\n\nMay load from:\n  a.example\n  b.example\n"), "{shown}");
+        let shown = detail("view_page", &json!({ "page": "a.html", "steps": [{ "click": "#menu" }, { "press": "Tab" }] }));
+        assert_eq!(shown, "a.html\n  click #menu\n  press Tab");
     }
 
     #[test]
@@ -728,6 +766,18 @@ fn detail(tool: &str, args: &Value) -> String {
         "web_fetch" => format!("{}\n\n{}", get("url"), get("prompt")),
         "list_dir" => args["path"].as_str().unwrap_or("the project folder").to_string(),
         "glob" | "grep" => get("pattern"),
+        crate::page::NAME => {
+            let mut detail = get("page");
+            for step in crate::steps::read(args).unwrap_or_default() {
+                detail.push_str(&format!("\n  {step}"));
+            }
+            let hosts = crate::page::hosts(args).unwrap_or_default();
+            if !hosts.is_empty() {
+                let hosts = hosts.join("\n  ");
+                detail.push_str(&format!("\n\nMay load from:\n  {hosts}\n\nWhile it is open, it could also send files of the project there."));
+            }
+            detail
+        }
         crate::agent::NAME => match crate::agent::write_to(args) {
             places if places.is_empty() => get("task"),
             places => format!("May write to:\n  {}\n\n{}", places.join("\n  "), get("task")),

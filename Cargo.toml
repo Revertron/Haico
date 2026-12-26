@@ -1,6 +1,6 @@
 [package]
 name = "haico_agent"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by GPUI."
 
@@ -21,9 +21,12 @@ image = { version = "0.25", default-features = false, features = ["png", "bmp", 
 url = "2.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util", "net"] }
 # Compression and cookies are for the web tools, which present themselves as a browser.
 reqwest = { version = "0.13", features = ["json", "gzip", "deflate", "brotli", "zstd", "cookies"] }
+# view_page talks to the browser over a WebSocket on this computer, so without TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # web_search parses result pages; web_get turns a page into reader-mode text (from haico).
 scraper = "0.29"
 ego-tree = "0.11"

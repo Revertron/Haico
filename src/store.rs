@@ -79,6 +79,8 @@ pub fn policy(policies: &Policies, tool: &str) -> Policy {
         // Until it is set by itself: a chat saved before the tool existed may have writing
         // switched off, and must not get a new way to write.
         None if tool == crate::files::APPEND => policy(policies, "write_file"),
+        // It shows what is in the project's files.
+        None if tool == crate::page::NAME => policy(policies, "read_file"),
         None => default_policy(tool),
     }
 }
@@ -251,6 +253,8 @@ pub const DEFAULT_COMPRESS_OVER: u64 = 800;
 pub const DEFAULT_VIDEO_FPS: f64 = 2.;
 /// About 25,000 tokens.
 pub const DEFAULT_VIDEO_FRAMES: usize = 96;
+/// About 6,000 tokens.
+pub const DEFAULT_PAGE_SHOTS: usize = 6;
 /// It goes out again with every request of the chat.
 pub const DEFAULT_VIDEO_MB: u64 = 20;
 
@@ -268,6 +272,8 @@ pub struct Config {
     /// The largest video that is sent whole, in megabytes, to a model that takes videos; 0 has every
     /// one sent as frames.
     pub max_video_mb: u64,
+    /// The most screenshots the model gets from one look at a page (`page.rs`).
+    pub page_shots: usize,
     pub search: Search,
     pub audit: Audit,
     /// The shell a project's run_command hands its command lines to.
@@ -330,6 +336,7 @@ impl Default for Config {
             max_image_mb: 20,
             video_fps: DEFAULT_VIDEO_FPS,
             video_frames: DEFAULT_VIDEO_FRAMES,
+            page_shots: DEFAULT_PAGE_SHOTS,
             max_video_mb: DEFAULT_VIDEO_MB,
             search: Search::default(),
             audit: Audit::default(),
@@ -365,7 +372,7 @@ impl Config {
         let fps = if self.video_fps > 0. { self.video_fps } else { DEFAULT_VIDEO_FPS };
         let whole_mb = if watches { self.max_video_mb } else { 0 };
         let video = crate::video::Sampling { fps, frames: self.video_frames.max(1), whole_mb };
-        crate::files::Sight { max_image_mb: self.max_image_mb, video }
+        crate::files::Sight { max_image_mb: self.max_image_mb, page_shots: self.page_shots.max(1), video }
     }
     /// How many sub-agents the user lets this model run at once; None leaves it to the server.
     pub fn at_once(&self, server: &str, model: &str) -> Option<usize> {
@@ -1261,6 +1268,16 @@ mod tests {
         assert_eq!(policy(&policies, "append_to_file"), Policy::Deny);
         policies.insert("append_to_file".into(), Policy::Allow);
         assert_eq!((policy(&policies, "append_to_file"), policy(&policies, "write_file")), (Policy::Allow, Policy::Deny));
+    }
+
+    #[test]
+    fn looking_at_pages_goes_by_the_policy_for_reading_files_until_it_has_its_own() {
+        let mut policies = Policies::new();
+        assert_eq!(policy(&policies, "view_page"), Policy::Allow);
+        policies.insert("read_file".into(), Policy::Deny);
+        assert_eq!(policy(&policies, "view_page"), Policy::Deny);
+        policies.insert("view_page".into(), Policy::Ask);
+        assert_eq!(policy(&policies, "view_page"), Policy::Ask);
     }
 
     #[test]

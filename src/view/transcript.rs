@@ -8,6 +8,7 @@ use crate::agent;
 use crate::controller::{MessageView, ToolView};
 use crate::gate::Stage;
 use crate::mcp;
+use crate::page;
 use crate::skills;
 use crate::store::{Compaction, HookNote, Judge, Role, Stats, Verdict, dir_name, frame_time, same_video};
 use crate::turn::estimate_tokens;
@@ -860,6 +861,7 @@ fn tool_look(name: &str) -> (Mdi, Cow<'static, str>, Cow<'static, str>) {
         "glob" => (Mdi::FolderSearch, "Finding files", "Found files"),
         "grep" => (Mdi::FileSearch, "Searching for", "Searched for"),
         "read_file" => (Mdi::FileDocument, "Reading", "Read"),
+        page::NAME => (Mdi::Eye, "Looking at", "Looked at"),
         "write_file" => (Mdi::FilePlus, "Writing", "Wrote"),
         "edit_file" => (Mdi::Pencil, "Editing", "Edited"),
         "append_to_file" => (Mdi::TextBoxPlus, "Adding to", "Added to"),

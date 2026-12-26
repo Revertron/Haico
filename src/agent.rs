@@ -19,6 +19,7 @@ use crate::gate::Gate;
 use crate::llm::{Client, Reply, refuses_images};
 use crate::markdown::split_think;
 use crate::mcp;
+use crate::page;
 use crate::project::{join, today};
 use crate::request;
 use crate::store::{Chat, DEFAULT_COMPACT_AT, Expert, Message, Server, Step, Store, ToolCall, fallback_title};
@@ -39,7 +40,7 @@ pub const NAME: &str = "sub_agent";
 /// What a helper is offered, of what the chat has on; the ones that write only with a
 /// `write_to`. Named here rather than "all but": nothing that starts a loop of its own, asks the
 /// user, or leaves a job running that nobody would stop.
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 12] = [
     "web_search",
     "web_get",
     "web_fetch",
@@ -51,6 +52,7 @@ const TOOLS: [&str; 11] = [
     "edit_file",
     APPEND,
     command::NAME,
+    page::NAME,
 ];
 
 /// Characters of a call's label kept with the chat; a command can be a whole script.
@@ -74,6 +76,9 @@ pub fn definition(at_once: usize, enabled: &[String], mcp: &[mcp::Tool]) -> Valu
     }
     if on(command::NAME) {
         can.push("run commands".into());
+    }
+    if on(page::NAME) {
+        can.push("look at web pages of the project".into());
     }
     if on("web_search") || on("web_get") || on("web_fetch") {
         can.push("look things up on the web".into());

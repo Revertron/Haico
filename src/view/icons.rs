@@ -55,6 +55,7 @@ mdi! {
     Undo => "undo-variant",
     Dots => "dots-horizontal",
     Export => "export-variant",
+    Eye => "eye-outline",
     FileDocument => "file-document-outline",
     Image => "image-outline",
     Movie => "movie-outline",

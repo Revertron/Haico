@@ -8,6 +8,7 @@ use crate::shell::Shell;
 use crate::skills;
 use crate::llm::Client;
 use crate::markdown;
+use crate::page;
 use crate::readable;
 use crate::store::{Search, Store};
 use crate::tasks;
@@ -103,6 +104,9 @@ fn definitions(enabled: &[String], shell: &Result<Shell, String>) -> Value {
     if on(skills::NAME) {
         list.push(skills::definition());
     }
+    if on(page::NAME) {
+        list.push(page::definition());
+    }
     if on(command::NAME) {
         list.push(command::definition(shell));
     }
@@ -190,6 +194,7 @@ fn label_key(name: &str) -> &'static str {
         tasks::ASK => "question",
         crate::agent::NAME => "title",
         skills::NAME => "name",
+        page::NAME => "page",
         _ => "path",
     }
 }
@@ -296,6 +301,12 @@ impl WebTools {
                 command::BACKGROUND_STOP => command::background_stop(&args, &setup.jobs).await,
                 _ => files::call(root, name, &args, &setup.seen, setup.sight, record).await,
             };
+        }
+        if name == page::NAME {
+            let Some(root) = &setup.project else {
+                return Output::err(format!("There is no tool named `{name}`."));
+            };
+            return Box::pin(page::call(root, &args, setup.sight)).await;
         }
         if name == skills::NAME {
             let runs = setup.project.is_some() && offered(command::NAME);

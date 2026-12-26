@@ -2,6 +2,7 @@
 
 mod agent;
 mod audit;
+mod browser;
 mod changes;
 mod command;
 mod compact;
@@ -13,6 +14,7 @@ mod llm;
 mod markdown;
 mod mcp;
 mod mention;
+mod page;
 mod permissions;
 mod project;
 mod readable;
@@ -20,6 +22,7 @@ mod request;
 mod seen;
 mod shell;
 mod skills;
+mod steps;
 mod store;
 mod tasks;
 mod thoughts;

@@ -2,6 +2,7 @@
 //! work on code, where the model is, and the project's own instructions.
 
 use crate::command;
+use crate::page;
 use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{Chat, Expert, Policy, now_ms, policy};
@@ -77,7 +78,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell, String>, skills: &[Skill]) -> String {
     let skills = skills::index(skills).filter(|_| skills::on(&chat.policies, chat.project.is_some()));
     let mut parts: Vec<String> = Vec::new();
-    let on = |name: &str| policy(&chat.policies, name) != Policy::Deny;
+    let on = |name: &str| policy(&chat.policies, name) != Policy::Deny && (name != page::NAME || page::available());
     let named = |list: &[(&str, &str)]| -> Vec<String> {
         list.iter().filter(|(tool, _)| on(tool)).map(|(_, text)| text.to_string()).collect()
     };
@@ -112,6 +113,7 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
         (crate::files::APPEND, "add to the end of a file with append_to_file"),
         (command::NAME, "run shell commands in it with run_command"),
         (command::BACKGROUND, "keep a dev server or watcher running with run_background"),
+        (page::NAME, "see a web page as a browser shows it with view_page"),
     ]);
     let mut note = format!("You are a coding agent working in the project folder {}.", dir.display());
     if !abilities.is_empty() {
@@ -144,6 +146,9 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
             "\n- When a decision is the user's to make and neither the request nor the code settles it, ask with ask_user \
              before you build on a guess. Do not ask what you can find out.",
         );
+    }
+    if on(page::NAME) {
+        working.push_str("\n- After you have made or changed a web page, look at it with view_page, at 1280 and at 390 wide, and try its menus and forms with steps. Fix what is wrong.");
     }
     if on(crate::agent::NAME) {
         working.push_str(
