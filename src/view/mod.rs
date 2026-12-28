@@ -1,6 +1,7 @@
 //! The window: one GPUI view that mirrors what the controller tells it and sends commands
 //! back. It owns no chat data of its own beyond that mirror.
 
+mod backdrop;
 mod changes;
 mod composer;
 mod icons;
@@ -234,6 +235,7 @@ pub struct HaicoView {
     /// The spacer row's height, from the last layout.
     pub spacer: Pixels,
     settings: Option<WeakEntity<settings::Settings>>,
+    pub backdrop: backdrop::Backdrop,
     checks: Checks,
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
@@ -409,6 +411,7 @@ impl HaicoView {
             pin_tries: 0,
             spacer: SPACER_MIN,
             settings: None,
+            backdrop: backdrop::Backdrop::default(),
             checks: Checks::default(),
             _subscriptions: subscriptions,
             _pump: pump,
@@ -1155,6 +1158,9 @@ impl HaicoView {
         let app = cx.entity().downgrade();
         let settings = cx.new(|cx| settings::Settings::new(self.config.clone(), &self.opts, tab, app, window, cx));
         self.settings = Some(settings.downgrade());
+        // The backdrop shows what the dialog has, and goes back to what is saved once it is gone.
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        cx.observe_release(&settings, |_, _, cx| cx.notify()).detach();
         settings::open(settings, window, cx);
     }
 
@@ -1175,6 +1181,10 @@ impl HaicoView {
     }
 
     pub fn save_settings(&mut self, config: Config) {
+        // The dialog is gone before the controller sends the config back, and the old picture would
+        // be read again in between.
+        self.config.background = config.background.clone();
+        self.config.background_opacity = config.background_opacity;
         self.send(UiCmd::SaveSettings { config });
     }
 
@@ -1239,6 +1249,7 @@ impl Render for HaicoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_pin(cx);
         self.track_mention(window, cx);
+        self.update_backdrop(window, cx);
         let p = palette(cx);
         let title = self.chat.as_ref().map(|c| c.title.clone()).unwrap_or_else(|| "New chat".into());
         let project = self.project_dir().map(|d| d.display().to_string());
@@ -1266,6 +1277,7 @@ impl Render for HaicoView {
             }))
             .on_action(cx.listener(|this, _: &StopReply, _, _| this.stop()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.drop_files(paths)))
+            .children(self.backdrop.layer())
             .when(self.sidebar_open, |d| d.child(sidebar::render(self, &p, cx)))
             .child(
                 v_flex_root()
@@ -1275,6 +1287,7 @@ impl Render for HaicoView {
                     .bg(p.bg)
                     .when(self.sidebar_open, |d| d.border_l_1().border_color(p.border))
                     .overflow_hidden()
+                    .children(self.backdrop.layer())
                     .child(
                         div()
                             .h(px(40.))

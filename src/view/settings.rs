@@ -18,6 +18,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::{Scrollbar, ScrollbarMode},
+    slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -178,6 +179,7 @@ struct Fields {
     loop_limit: Entity<InputState>,
     compact_at: Entity<InputState>,
     compress_over: Entity<InputState>,
+    background_opacity: Entity<SliderState>,
     audit_url: Entity<InputState>,
     audit_token: Entity<InputState>,
     audit_model: Entity<InputState>,
@@ -248,6 +250,10 @@ impl Settings {
             loop_limit: input(&DEFAULT_LOOP_LIMIT.to_string(), window, cx),
             compact_at: input(&DEFAULT_COMPACT_AT.to_string(), window, cx),
             compress_over: input(&DEFAULT_COMPRESS_OVER.to_string(), window, cx),
+            background_opacity: cx.new(|_| {
+                let percent = f32::from(config.background_opacity);
+                SliderState::new().min(1.).max(100.).step(1.).default_value(percent)
+            }),
             audit_url: input("https://openrouter.ai/api", window, cx),
             audit_token: cx.new(|cx| InputState::new(window, cx).placeholder("None").masked(true)),
             audit_model: input("The server's own", window, cx),
@@ -322,6 +328,12 @@ impl Settings {
                 }
             }));
         }
+        subscriptions.push(cx.subscribe(&fields.background_opacity, |this: &mut Settings, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(percent) = event {
+                this.draft.background_opacity = percent.end().round() as u8;
+                cx.notify();
+            }
+        }));
         let mut watch_lines = |state: &Entity<TextareaState>, write: fn(&mut Settings, String)| {
             subscriptions.push(cx.subscribe(state, move |this: &mut Settings, state, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
@@ -368,6 +380,11 @@ impl Settings {
         };
         settings.load_fields(window, cx);
         settings
+    }
+
+    /// The config as it would be saved now.
+    pub fn draft(&self) -> &Config {
+        &self.draft
     }
 
     fn with_server(&mut self, edit: impl FnOnce(&mut Server)) {
@@ -1044,6 +1061,12 @@ impl Settings {
                 None,
                 p,
             ))
+            .child(field("Background picture", self.background(p, cx), None, p))
+            .when(!self.draft.background.is_empty(), |d| {
+                let label = format!("Opacity of the picture: {}%", self.draft.background_opacity);
+                let slider = div().px(px(8.)).py(px(4.)).child(Slider::new(&self.fields.background_opacity));
+                d.child(field(&label, slider, None, p))
+            })
             .child(field(
                 "Notifications",
                 segmented(
@@ -1070,6 +1093,45 @@ impl Settings {
                 p,
             ))
             .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+    }
+
+    /// The picture behind the window: which file, and the buttons to pick another or none.
+    fn background(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let file = self.draft.background.clone();
+        let picked = !file.is_empty();
+        h_flex()
+            .gap(px(8.))
+            .child(Button::new("background-pick").small().label("Choose…").on_click(cx.listener(|_, _, _, cx| {
+                cx.spawn(async move |this, cx| {
+                    let picked = rfd::AsyncFileDialog::new()
+                        .add_filter("Images", &super::backdrop::EXTENSIONS)
+                        .set_title("Background picture")
+                        .pick_file()
+                        .await;
+                    if let Some(file) = picked {
+                        _ = this.update(cx, |this, cx| {
+                            this.draft.background = file.path().display().to_string();
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            })))
+            .when(picked, |d| {
+                d.child(Button::new("background-clear").small().ghost().label("Remove").on_click(cx.listener(|this, _, _, cx| {
+                    this.draft.background.clear();
+                    cx.notify();
+                })))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(p.muted)
+                    .child(if picked { file } else { "None".into() }),
+            )
     }
 
     /// Who reviews in Auto mode, and how.

@@ -338,6 +338,7 @@ pub fn panel(view: &mut HaicoView, p: &Palette, window: &Window, cx: &mut Contex
         .bg(p.bg)
         .border_l_1()
         .border_color(p.border)
+        .children(view.backdrop.layer())
         .child(
             div()
                 .h(px(40.))

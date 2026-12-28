@@ -31,7 +31,7 @@ A few things that make everyday use nicer:
 - **Fix the conversation:** edit your last message, regenerate a reply, delete messages you don't want the model to see, or export the whole chat as Markdown.
 - **See how fast it is:** every reply shows its speed and how long the first word took.
 
-It follows your system's light or dark theme, or you can pick one yourself.
+It follows your system's light or dark theme, or you can pick one yourself. In **Settings › General** you can put a picture of your own behind the whole window, as faint or as strong as you like.
 
 Handy keys: **Enter** sends (during a reply too), **Shift+Enter** adds a line, **Esc** stops a reply, **Ctrl+N** starts a new chat, **Ctrl+T** starts one in the project you are in, **Ctrl+Shift+N** opens a folder as a project, **Ctrl+,** opens Settings.
 

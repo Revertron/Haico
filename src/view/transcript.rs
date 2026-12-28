@@ -67,6 +67,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
     let state = &view.list;
     let scrolled_up = state.max_offset_for_scrollbar().y > px(0.) && !state.is_scrolled_to_end().unwrap_or(true);
     let bg = p.bg;
+    let plain = !view.backdrop.shows();
     div()
         .id("transcript")
         .relative()
@@ -84,8 +85,9 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
             .size_full(),
         )
         .vertical_scrollbar(state)
-        // There is more below: a fade says so, and a button goes there.
-        .when(scrolled_up, |d| {
+        // There is more below: a fade says so, unless it would blot out the picture behind, and a
+        // button goes there.
+        .when(scrolled_up && plain, |d| {
             d.child(
                 div()
                     .absolute()
@@ -95,7 +97,9 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
                     .h(px(48.))
                     .bg(linear_gradient(180., linear_color_stop(bg.opacity(0.), 0.), linear_color_stop(bg, 1.))),
             )
-            .child(
+        })
+        .when(scrolled_up, |d| {
+            d.child(
                 div().absolute().left_0().right_0().bottom(px(12.)).flex().justify_center().child(
                     Button::new("jump-to-latest")
                         .icon(IconName::ArrowDown)

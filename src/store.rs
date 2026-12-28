@@ -245,6 +245,7 @@ impl Default for Audit {
 pub const DEFAULT_ALLOW_FROM: u64 = 75;
 /// About 5,000 tokens.
 pub const DEFAULT_HEARS_CHARS: usize = 20_000;
+pub const DEFAULT_BACKGROUND_OPACITY: u8 = 15;
 pub const DEFAULT_LOOP_LIMIT: u64 = 5;
 pub const DEFAULT_COMPACT_AT: u64 = 80;
 /// Below this a short version saves next to nothing for the request it takes.
@@ -263,6 +264,11 @@ pub const DEFAULT_VIDEO_MB: u64 = 20;
 pub struct Config {
     /// "system", "light" or "dark".
     pub theme: String,
+    /// The picture file shown behind the whole window; empty for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub background: String,
+    /// How strongly it shows, in percent.
+    pub background_opacity: u8,
     /// Largest image file that can be attached, or read by the model, in megabytes.
     pub max_image_mb: u64,
     /// How many frames of each second of a video the model is shown, and of how many it is at most;
@@ -333,6 +339,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             theme: "system".into(),
+            background: String::new(),
+            background_opacity: DEFAULT_BACKGROUND_OPACITY,
             max_image_mb: 20,
             video_fps: DEFAULT_VIDEO_FPS,
             video_frames: DEFAULT_VIDEO_FRAMES,
