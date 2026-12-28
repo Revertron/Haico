@@ -4,7 +4,7 @@
 
 use super::{HaicoView, Mdi, Palette, icon, icon_btn, pulse, settings};
 use crate::controller::{ChatMeta, Place, UiCmd};
-use crate::store::{Folder, Project, now_ms};
+use crate::store::{Folder, Project, local_offset_ms, now_ms};
 use std::rc::Rc;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
@@ -876,34 +876,6 @@ fn theme_button(view: &HaicoView, _: &Palette, cx: &mut Context<HaicoView>) -> i
 fn start_of_today() -> u64 {
     let now = now_ms() as i64 + local_offset_ms();
     (now - now.rem_euclid(MS_PER_DAY as i64) - local_offset_ms()) as u64
-}
-
-/// The local time zone's offset from UTC, from the OS.
-#[cfg(windows)]
-fn local_offset_ms() -> i64 {
-    #[repr(C)]
-    struct TimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: [u16; 8],
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: [u16; 8],
-        daylight_bias: i32,
-    }
-    unsafe extern "system" {
-        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
-    }
-    let mut info: TimeZoneInformation = unsafe { std::mem::zeroed() };
-    // 2 is TIME_ZONE_ID_DAYLIGHT: summer time is in effect.
-    let which = unsafe { GetTimeZoneInformation(&mut info) };
-    let bias = info.bias + if which == 2 { info.daylight_bias } else { info.standard_bias };
-    -(bias as i64) * 60_000
-}
-
-#[cfg(not(windows))]
-fn local_offset_ms() -> i64 {
-    0
 }
 
 fn day_group(ms: u64, today: u64) -> &'static str {

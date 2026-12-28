@@ -5,7 +5,7 @@ use crate::command;
 use crate::page;
 use crate::shell::Shell;
 use crate::skills::{self, Skill};
-use crate::store::{Chat, Expert, Policy, now_ms, policy};
+use crate::store::{Chat, Expert, Policy, local_offset_ms, now_ms, policy};
 use crate::tasks;
 use std::path::Path;
 
@@ -74,7 +74,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
 }
 
-/// Everything the model is told before the conversation; empty when there is nothing to say.
+/// Everything the model is told before the conversation: in a plain chat with no tools, the date.
 pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell, String>, skills: &[Skill]) -> String {
     let skills = skills::index(skills).filter(|_| skills::on(&chat.policies, chat.project.is_some()));
     let mut parts: Vec<String> = Vec::new();
@@ -90,13 +90,15 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
         ("web_get", "read a page with web_get"),
         ("web_fetch", "have web_fetch extract a specific fact from a page"),
     ]);
+    // In every chat: a plain one was told nothing, and the model took the year its training ended for this one.
+    let mut date = format!("Today is {}.", today());
     if !web.is_empty() {
-        parts.push(format!(
-            "Today is {}. You can {}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
-            today(),
+        date.push_str(&format!(
+            " You can {}; use them for anything recent or that you are unsure of, and cite the URLs you used.",
             join(&web)
         ));
     }
+    parts.push(date);
     let Some(dir) = &chat.project else {
         parts.extend(skills);
         parts.extend(chat.hook_context.clone());
@@ -159,9 +161,6 @@ pub fn system_prompt(chat: &Chat, expert: Option<&Expert>, shell: &Result<Shell,
     parts.push(working);
 
     let mut place = format!("# Environment\nPlatform: {}.", std::env::consts::OS);
-    if web.is_empty() {
-        place.push_str(&format!(" Today is {}.", today()));
-    }
     if let (Ok(shell), true) = (shell, on(command::NAME)) {
         place.push_str(&format!(" {}", shell.syntax_note()));
     }
@@ -191,10 +190,25 @@ pub fn join(items: &[String]) -> String {
     }
 }
 
-/// Today's date as YYYY-MM-DD (UTC): without it a model searching for "latest" has no idea
-/// what now is.
+/// Today's date where the user is, as "Monday, 2026-12-28 (UTC+3)": without it a model searching
+/// for "latest" has no idea what now is.
 pub fn today() -> String {
-    let days = (now_ms() / 86_400_000) as i64;
+    date(now_ms() as i64, local_offset_ms() / 60_000)
+}
+
+/// The day it is at `ms` since the epoch, `offset` minutes from UTC. In UTC the date was
+/// yesterday's for the first hours of the day east of it.
+fn date(ms: i64, offset: i64) -> String {
+    let days = (ms + offset * 60_000).div_euclid(86_400_000);
+    // The epoch was a Thursday.
+    let weekday = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"][days.rem_euclid(7) as usize];
+    let mut zone = "UTC".to_string();
+    if offset != 0 {
+        zone.push_str(&format!("{}{}", if offset < 0 { '-' } else { '+' }, offset.abs() / 60));
+        if offset % 60 != 0 {
+            zone.push_str(&format!(":{:02}", offset.abs() % 60));
+        }
+    }
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -205,7 +219,7 @@ pub fn today() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
+    format!("{weekday}, {year:04}-{month:02}-{day:02} ({zone})")
 }
 
 #[cfg(test)]
@@ -238,10 +252,22 @@ mod tests {
 
     #[test]
     fn a_plain_chat_is_told_only_what_applies_to_it() {
-        assert_eq!(system_prompt(&Chat::default(), None, &Err("none".into()), &[]), "");
+        let prompt = system_prompt(&Chat::default(), None, &Err("none".into()), &[]);
+        assert!(prompt.starts_with("Today is ") && prompt.ends_with(")."), "{prompt}");
         let policies = [("web_search".to_string(), Policy::Allow)].into_iter().collect();
         let prompt = system_prompt(&Chat { policies, ..Chat::default() }, None, &Err("none".into()), &[]);
         assert!(prompt.contains("web_search") && !prompt.contains("web_get") && !prompt.contains("project"), "{prompt}");
+    }
+
+    #[test]
+    fn the_date_is_the_users_and_not_utcs() {
+        // 2026-12-27 22:30 UTC, a Sunday.
+        let ms = 1_798_410_600_000;
+        assert_eq!(date(ms, 0), "Sunday, 2026-12-27 (UTC)");
+        assert_eq!(date(ms, 180), "Monday, 2026-12-28 (UTC+3)");
+        assert_eq!(date(ms, 330), "Monday, 2026-12-28 (UTC+5:30)");
+        assert_eq!(date(ms, -210), "Sunday, 2026-12-27 (UTC-3:30)");
+        assert_eq!(date(0, -60), "Wednesday, 1969-12-31 (UTC-1)");
     }
 
     #[test]

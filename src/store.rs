@@ -847,6 +847,34 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// The local time zone's offset from UTC, from the OS.
+#[cfg(windows)]
+pub fn local_offset_ms() -> i64 {
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: [u16; 8],
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: [u16; 8],
+        daylight_bias: i32,
+    }
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(info: *mut TimeZoneInformation) -> u32;
+    }
+    let mut info: TimeZoneInformation = unsafe { std::mem::zeroed() };
+    // 2 is TIME_ZONE_ID_DAYLIGHT: summer time is in effect.
+    let which = unsafe { GetTimeZoneInformation(&mut info) };
+    let bias = info.bias + if which == 2 { info.daylight_bias } else { info.standard_bias };
+    -(bias as i64) * 60_000
+}
+
+#[cfg(not(windows))]
+pub fn local_offset_ms() -> i64 {
+    0
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
