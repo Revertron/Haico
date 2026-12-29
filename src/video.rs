@@ -7,9 +7,11 @@
 //! is: Muse Glimmer packs four frames of one into the tokens of a single image. The frames are kept
 //! beside it all the same, for the user to see and for a model or a server that doesn't take it.
 //!
-//! Decoded by Media Foundation, so what can be read is what Windows can play.
+//! Decoded by Media Foundation, so what can be read is what Windows can play; elsewhere by the user's
+//! ffmpeg (`ffmpeg.rs`).
 
 use crate::files::Picture;
+use image::RgbImage;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -17,13 +19,21 @@ pub const EXTENSIONS: [&str; 7] = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "w
 
 /// The most pixels of a frame: 256 tokens of 28 by 28, what Muse Glimmer makes of one itself. Sent
 /// as it is, a frame is an image like any other, and one of full HD takes 2700.
-const FRAME_PIXELS: u32 = 256 * 28 * 28;
+pub const FRAME_PIXELS: u32 = 256 * 28 * 28;
 /// What a frame of that size is counted as.
 pub const FRAME_TOKENS: u64 = 256;
 /// What a second of a whole video is counted as: Muse Glimmer took 98 on llama.cpp, which shows it 4
 /// frames a second.
 const SECOND_TOKENS: u64 = 100;
 const JPEG_QUALITY: u8 = 85;
+
+/// A frame this little before the time asked for is the one that was meant.
+pub const SLACK: f64 = 0.02;
+/// From this far apart, in seconds, frames are sought rather than read up to: decoding all that
+/// lies between those of an hour takes minutes.
+pub const SEEK_FROM: f64 = 2.;
+/// How many times the distance between frames seeking may lead back before it is given up.
+pub const SEEK_BACK: f64 = 3.;
 
 /// What a whole video of this many milliseconds is counted as.
 pub fn whole_tokens(ms: u64) -> u64 {
@@ -85,16 +95,40 @@ pub fn is_video(head: &[u8]) -> bool {
 
 /// The times to show, in seconds, and whether they are further apart than asked for. None of them
 /// when the length is unknown.
-fn times(from: f64, to: f64, sampling: Sampling) -> (Vec<f64>, bool) {
+pub fn times(from: f64, to: f64, sampling: Sampling) -> (Vec<f64>, bool) {
     let span = (to - from).max(0.);
     let wanted = (span * sampling.fps).ceil().max(1.) as usize;
     let n = wanted.min(sampling.frames.max(1));
     ((0..n).map(|i| from + span * i as f64 / n as f64).collect(), n < wanted)
 }
 
+/// The part of a video of this length that is shown: from the one time to the other.
+pub fn part(from: Option<f64>, to: Option<f64>, length: Option<f64>, sampling: Sampling) -> Result<(f64, f64), String> {
+    let from = from.unwrap_or(0.).max(0.);
+    if let Some(length) = length.filter(|l| from >= *l) {
+        return Err(format!("it is only {length:.1} seconds long"));
+    }
+    // One that doesn't say how long it is, as a recording cut short, is shown from its start on.
+    let most = from + sampling.frames.max(1) as f64 / sampling.fps;
+    let to = to.unwrap_or(f64::MAX).min(length.unwrap_or(most));
+    if to <= from {
+        return Err("the `end` has to come after the `start`".into());
+    }
+    Ok((from, to))
+}
+
+/// A frame as it is sent, taken at this many seconds.
+pub fn jpeg(frame: &RgbImage, at: f64) -> Option<Picture> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY).encode_image(frame).ok()?;
+    Some(Picture { ext: "jpg", bytes, at: Some((at * 1000.).round().max(0.) as u64) })
+}
+
+#[cfg(unix)]
+use crate::ffmpeg as decode;
+
 /// Frames of a video between two times in seconds, evenly spread. Blocks for as long as it takes to
 /// decode; `cancel` ends it early.
-#[cfg(windows)]
 pub fn read(path: &Path, from: Option<f64>, to: Option<f64>, sampling: Sampling, cancel: &AtomicBool) -> Result<Clip, String> {
     let mut clip = decode::read(path, from, to, sampling, cancel)?;
     let all = from.is_none_or(|s| s <= 0.) && to.is_none_or(|s| clip.length.is_some_and(|l| s >= l));
@@ -106,7 +140,6 @@ pub fn read(path: &Path, from: Option<f64>, to: Option<f64>, sampling: Sampling,
 
 /// The file as it is, unless it is too big, or so long that its frames take fewer tokens: servers
 /// show the model as many as there are, and an hour of them would leave room for nothing else.
-#[cfg(windows)]
 fn whole(path: &Path, clip: &Clip, max_mb: u64) -> Option<Picture> {
     let ms = (clip.length? * 1000.) as u64;
     if whole_tokens(ms) > clip.frames.len() as u64 * FRAME_TOKENS {
@@ -119,14 +152,9 @@ fn whole(path: &Path, clip: &Clip, max_mb: u64) -> Option<Picture> {
     Some(Picture { ext, bytes, at: Some(ms) })
 }
 
-#[cfg(not(windows))]
-pub fn read(_: &Path, _: Option<f64>, _: Option<f64>, _: Sampling, _: &AtomicBool) -> Result<Clip, String> {
-    Err("videos can only be read on Windows".into())
-}
-
 #[cfg(windows)]
 mod decode {
-    use super::{Clip, FRAME_PIXELS, JPEG_QUALITY, Sampling, times};
+    use super::{Clip, FRAME_PIXELS, SEEK_BACK, SEEK_FROM, SLACK, Sampling, jpeg, part, times};
     use crate::files::Picture;
     use image::{RgbImage, imageops};
     use std::path::Path;
@@ -138,13 +166,6 @@ mod decode {
 
     /// Media Foundation's unit of time, in a second.
     const TICKS: f64 = 10_000_000.;
-    /// A frame this little before the time asked for is the one that was meant.
-    const SLACK: f64 = 0.02;
-    /// From this far apart, in seconds, frames are sought rather than read up to: decoding all that
-    /// lies between those of an hour takes minutes.
-    const SEEK_FROM: f64 = 2.;
-    /// How many times the distance between frames seeking may lead back before it is given up.
-    const SEEK_BACK: f64 = 3.;
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
@@ -231,9 +252,7 @@ mod decode {
                 270 => imageops::rotate270(&frame),
                 _ => frame,
             };
-            let mut bytes = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY).encode_image(&frame).ok()?;
-            Some(Picture { ext: "jpg", bytes, at: Some((at * 1000.).round().max(0.) as u64) })
+            jpeg(&frame, at)
         }
     }
 
@@ -317,16 +336,7 @@ mod decode {
         let reader = open(path).map_err(failed)?;
         let mut layout = Layout::of(&reader).map_err(failed)?;
         let length = length(&reader);
-        let from = from.unwrap_or(0.).max(0.);
-        if let Some(length) = length.filter(|l| from >= *l) {
-            return Err(format!("it is only {length:.1} seconds long"));
-        }
-        // One that doesn't say how long it is, as a recording cut short, is shown from its start on.
-        let most = from + sampling.frames.max(1) as f64 / sampling.fps;
-        let to = to.unwrap_or(f64::MAX).min(length.unwrap_or(most));
-        if to <= from {
-            return Err("the `end` has to come after the `start`".into());
-        }
+        let (from, to) = part(from, to, length, sampling)?;
         let (times, sparse) = times(from, to, sampling);
         let step = times.get(1).map_or(0., |t| t - times[0]);
         let mut seeking = step >= SEEK_FROM;
@@ -371,19 +381,17 @@ mod decode {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// Red for 3 seconds, green for 3 and blue for 3, 10 frames a second, those at 0 and 4.5 seconds
     /// stored whole.
-    #[cfg(windows)]
     fn colors(from: Option<f64>, to: Option<f64>, fps: f64, frames: usize) -> Result<Clip, String> {
         let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
         read(&clip.canonicalize().unwrap(), from, to, Sampling { fps, frames, whole_mb: 1 }, &AtomicBool::new(false))
     }
 
     /// Each frame's time and color.
-    #[cfg(windows)]
     fn seen(clip: &Clip) -> Vec<(u64, char)> {
         let color = |f: &Picture| {
             let pixel = image::load_from_memory(&f.bytes).unwrap().to_rgb8().get_pixel(80, 45).0;
@@ -392,9 +400,21 @@ mod tests {
         clip.frames.iter().map(|f| (f.at.unwrap(), color(f))).collect()
     }
 
-    #[cfg(windows)]
+    /// The tests of videos need ffmpeg where there is no Media Foundation.
+    pub fn no_decoder() -> bool {
+        #[cfg(unix)]
+        if crate::ffmpeg::find().is_none() {
+            eprintln!("skipped: ffmpeg isn't installed here");
+            return true;
+        }
+        false
+    }
+
     #[test]
     fn a_video_is_shown_as_frames_with_their_own_times() {
+        if no_decoder() {
+            return;
+        }
         let clip = colors(None, None, 1., 96).unwrap();
         assert_eq!((clip.about().as_str(), clip.sparse), ("video, 0:09 long", false));
         assert_eq!(clip.whole.as_ref().map(|w| (w.ext, w.at)), Some(("mp4", Some(9000))));

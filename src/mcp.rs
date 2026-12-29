@@ -10,7 +10,6 @@
 
 use crate::controller::Event;
 use crate::files::{self, Picture};
-use crate::shell::CREATE_NO_WINDOW;
 use crate::tools::{Output, truncate_at_boundary};
 use crate::turn::estimate_tokens;
 use base64::Engine;
@@ -700,16 +699,23 @@ fn spawn(server: &McpServer, said: Arc<Mutex<VecDeque<String>>>) -> Result<Tokio
     let mut wrap = CommandWrap::from(command);
     #[cfg(windows)]
     {
-        wrap.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
+        wrap.wrap(process_wrap::tokio::CreationFlags(crate::shell::CREATE_NO_WINDOW));
         // With what it starts: `npx` runs the server as a grandchild, which outlived it. Windows
         // closes the job with the app, so nothing outlives that either.
         wrap.wrap(process_wrap::tokio::JobObject);
     }
+    // The same for `npx` here: the whole group is killed, not the one process.
+    #[cfg(unix)]
+    wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
     wrap.wrap(KillOnDrop);
     let (transport, stderr) = TokioChildProcess::builder(wrap)
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("{} can't be run: {e}", program.display()))?;
+    #[cfg(unix)]
+    if let Some(pid) = transport.id() {
+        crate::shell::contain_group(pid);
+    }
     if let Some(stderr) = stderr {
         // Read to the end: a server whose stderr nobody empties stops once the pipe is full. As
         // bytes: Windows' own messages come in the system's code page, and reading them as UTF-8
@@ -1025,10 +1031,28 @@ mod tests {
             args: args.iter().map(|a| a.to_string()).collect(),
             ..Default::default()
         };
-        let said = probe(server("cmd", &["/c", "echo no such database 1>&2"]), None).await.unwrap_err();
+        let (shell, run, wait) = if cfg!(windows) { ("cmd", "/c", "ping -n 20 127.0.0.1 >nul") } else { ("sh", "-c", "sleep 20") };
+        let said = probe(server(shell, &[run, "echo no such database 1>&2"]), None).await.unwrap_err();
         assert!(said.contains("no such database"), "{said}");
         assert!(probe(server("no-such-program-here", &[]), None).await.unwrap_err().contains("can't be run"));
-        let slow = McpServer { start_secs: 1, ..server("cmd", &["/c", "ping -n 20 127.0.0.1 >nul"]) };
+        let slow = McpServer { start_secs: 1, ..server(shell, &[run, wait]) };
         assert!(probe(slow, None).await.unwrap_err().contains("within 1 seconds"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_program_has_started_ends_with_it() {
+        let file = std::env::temp_dir().join(format!("haico-mcp-child-{}", std::process::id()));
+        // As `npx` does: the server is its child.
+        let line = format!("sleep 60 & echo $! > '{}'; wait", file.display());
+        let server = McpServer { command: "sh".into(), args: vec!["-c".into(), line], start_secs: 1, ..Default::default() };
+        assert!(probe(server, None).await.is_err());
+        let child: i32 = std::fs::read_to_string(&file).unwrap().trim().parse().unwrap();
+        let ended = async {
+            while unsafe { libc::kill(child, 0) } == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), ended).await.expect("it still runs");
     }
 }

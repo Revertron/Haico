@@ -622,7 +622,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                     .border_color(p.border)
                     .text_color(p.muted)
                     .text_size(px(12.))
-                    .font_family("Cascadia Mono")
+                    .font_family(super::palette::mono())
                     .child(content)
                     .children(videos_and_images(&call.images).map(|shown| {
                         if is_frame(&shown[0]) {

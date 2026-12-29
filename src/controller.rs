@@ -22,7 +22,7 @@ use crate::shell::Shell;
 use crate::skills::{self, Skill};
 use crate::store::{
     AgentRun, Audit, Change, Chat, Compaction, Config, Expert, Folder, HookNote, Message, Mode, Policies, Policy, Project, Role, ServerKind, Stats, Status, Step,
-    Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_dir, video_length,
+    Store, Thoughts, Todo, ToolCall, Verdict, dir_name, fallback_title, now_ms, policy, same_path, video_length,
 };
 use crate::tasks::{self, Question};
 use crate::thoughts;
@@ -1969,7 +1969,7 @@ impl Controller {
             self.toast(format!("{} is not a folder", dir.display()));
             return;
         }
-        let dir = match self.projects.iter_mut().find(|p| same_dir(&p.dir, &dir)) {
+        let dir = match self.projects.iter_mut().find(|p| same_path(&p.dir, &dir)) {
             Some(project) => {
                 project.collapsed = false;
                 project.dir.clone()

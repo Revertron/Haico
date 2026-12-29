@@ -24,7 +24,7 @@ use crate::store::{Compaction, Config, Folder, Mode, Placement, Policy, Project,
 use crate::tasks::Question;
 use crate::video;
 use gpui_kit::component::{
-    Icon, IconNamed, WindowExt as _,
+    Icon, IconNamed, TitleBar, WindowExt as _,
     input::{InputEvent, InputState, TextareaState},
 };
 use gpui_kit::{TaskExt as _, prelude::FluentBuilder as _, *};
@@ -37,6 +37,9 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 actions!(haico, [NewChat, NewChatHere, NewProject, OpenSettings, StopReply]);
+
+/// What the window is called, in its title bar and the desktop's lists of windows.
+const TITLE: &str = concat!("Haico ", env!("CARGO_PKG_VERSION"));
 
 /// The default window size, and the smallest it can be made.
 const WINDOW_SIZE: (f32, f32) = (1180., 780.);
@@ -74,7 +77,7 @@ pub fn run(store: Store, core: UnboundedSender<Input>, events: UnboundedReceiver
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some(concat!("Haico ", env!("CARGO_PKG_VERSION")).into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), ..Default::default() }),
             window_bounds: Some(initial_bounds(&store, cx)),
             window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
             ..Default::default()
@@ -120,6 +123,17 @@ fn save_placement(store: &Store, changes_share: Option<f32>, window: &Window) {
     if let Err(e) = store.save_placement(&placement) {
         eprintln!("saving the window's placement: {e:#}");
     }
+}
+
+/// The window as the user sees it, in its own coordinates. One without a frame from the desktop
+/// draws its shadow itself, and `viewport_size` has that too.
+pub fn frame(window: &Window) -> Bounds<Pixels> {
+    let shadow = gpui_kit::component::window_paddings(window);
+    let whole = window.viewport_size();
+    Bounds::from_corners(
+        point(shadow.left, shadow.top),
+        point(whole.width - shadow.right, whole.height - shadow.bottom),
+    )
 }
 
 /// The models a server listed, or why it couldn't.
@@ -235,6 +249,8 @@ pub struct HaicoView {
     /// The spacer row's height, from the last layout.
     pub spacer: Pixels,
     settings: Option<WeakEntity<settings::Settings>>,
+    /// Saves the window's placement, before it closes.
+    keep_placement: Rc<dyn Fn(&Window, &App)>,
     pub backdrop: backdrop::Backdrop,
     checks: Checks,
     _subscriptions: Vec<Subscription>,
@@ -262,10 +278,16 @@ impl HaicoView {
         let mut changes = changes::Panel::default();
         changes.share = store.load_placement().and_then(|p| p.changes_share).filter(|s| s.is_finite());
         let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
+        let keep_placement: Rc<dyn Fn(&Window, &App)> = Rc::new(move |window, cx| {
             let share = this.read_with(cx, |this, _| this.changes.share).ok().flatten();
             save_placement(&store, share, window);
-            true
+        });
+        window.on_window_should_close(cx, {
+            let keep_placement = keep_placement.clone();
+            move |window, cx| {
+                keep_placement(window, cx);
+                true
+            }
         });
 
         let composer =
@@ -411,6 +433,7 @@ impl HaicoView {
             pin_tries: 0,
             spacer: SPACER_MIN,
             settings: None,
+            keep_placement,
             backdrop: backdrop::Backdrop::default(),
             checks: Checks::default(),
             _subscriptions: subscriptions,
@@ -1262,7 +1285,8 @@ impl Render for HaicoView {
         };
         let in_project = project.is_some();
 
-        h_flex_root()
+        let title_bar = self.title_bar(window, &p);
+        let root = v_flex_root()
             .id("haico")
             .key_context("Haico")
             .track_focus(&self.focus)
@@ -1278,6 +1302,11 @@ impl Render for HaicoView {
             .on_action(cx.listener(|this, _: &StopReply, _, _| this.stop()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.drop_files(paths)))
             .children(self.backdrop.layer())
+            .children(title_bar);
+        let panes = h_flex_root()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .when(self.sidebar_open, |d| d.child(sidebar::render(self, &p, cx)))
             .child(
                 v_flex_root()
@@ -1359,7 +1388,27 @@ impl Render for HaicoView {
                     )
                     .child(composer::render(self, &p, cx)),
             )
-            .when(changes_open, |d| d.child(changes::panel(self, &p, window, cx)))
+            .when(changes_open, |d| d.child(changes::panel(self, &p, window, cx)));
+        root.child(panes)
+    }
+}
+
+impl HaicoView {
+    /// The bar that moves, maximizes and closes the window, where the desktop leaves it to the
+    /// app (GNOME on Wayland); elsewhere it would be a second one.
+    fn title_bar(&self, window: &Window, p: &Palette) -> Option<TitleBar> {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return None;
+        }
+        let keep_placement = self.keep_placement.clone();
+        let title = div().text_size(px(12.5)).text_color(p.muted).child(TITLE);
+        // Without a ground of its own, it has the root's and the backdrop.
+        let bar = TitleBar::new().bg(transparent_black()).border_color(p.border).child(title);
+        Some(bar.on_close_window(move |_, window, cx| {
+            // GPUI asks `on_window_should_close` only when the desktop closes the window.
+            keep_placement(window, cx);
+            window.remove_window();
+        }))
     }
 }
 

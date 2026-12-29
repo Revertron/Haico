@@ -821,10 +821,16 @@ pub fn dir_name(dir: &Path) -> String {
     dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Whether two paths are the same folder, whatever case and slashes they are written with.
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    parts(a) == parts(b)
+/// A path as it is compared with others: to Windows `Out` and `out` are one folder, elsewhere they
+/// are two.
+pub fn spelled(path: &Path) -> PathBuf {
+    if cfg!(windows) { path.to_string_lossy().to_lowercase().into() } else { path.into() }
+}
+
+/// Whether two paths are the same file or folder, whatever slashes they are written with, and on
+/// Windows whatever case.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    spelled(a) == spelled(b)
 }
 
 /// A chat's title until the model has written one: the first words of its first message.
@@ -870,9 +876,16 @@ pub fn local_offset_ms() -> i64 {
     -(bias as i64) * 60_000
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn local_offset_ms() -> i64 {
-    0
+    let now = (now_ms() / 1000) as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        // `localtime_r` alone need not notice that the zone has been changed since the last time.
+        libc::tzset();
+        libc::localtime_r(&now, &mut local);
+    }
+    local.tm_gmtoff as i64 * 1000
 }
 
 #[derive(Clone)]
@@ -891,6 +904,7 @@ impl Store {
             .context("no APPDATA or HOME to keep data in")?;
         let dir = base.join("haico_agent");
         std::fs::create_dir_all(dir.join("chats")).with_context(|| format!("creating {}", dir.display()))?;
+        keep_private(&dir, 0o700);
         let home = std::env::var_os("USERPROFILE").or(std::env::var_os("HOME")).map(PathBuf::from);
         Ok(Store { dir, home })
     }
@@ -996,12 +1010,12 @@ impl Store {
         let known = projects.len();
         for i in 0..chats.len() {
             let Some(dir) = chats[i].project.clone() else { continue };
-            if let Some(project) = projects.iter().find(|p| same_dir(&p.dir, &dir)) {
+            if let Some(project) = projects.iter().find(|p| same_path(&p.dir, &dir)) {
                 chats[i].project = Some(project.dir.clone());
                 continue;
             }
             let own: Vec<usize> =
-                (i..chats.len()).filter(|&j| chats[j].project.as_deref().is_some_and(|d| same_dir(d, &dir))).collect();
+                (i..chats.len()).filter(|&j| chats[j].project.as_deref().is_some_and(|d| same_path(d, &dir))).collect();
             // Several that were renamed apart: none of their names is the project's.
             let name = match own.iter().all(|&j| chats[j].title == chats[i].title) {
                 true => chats[i].title.clone(),
@@ -1274,10 +1288,31 @@ fn decode_data_url(url: &str) -> Option<(&'static str, Vec<u8>)> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        // Before there is anything in it.
+        keep_private(&tmp, 0o600);
+        file.write_all(bytes)
+    };
+    write().with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
+
+/// Leaves a file or a folder to the user alone. There are API keys in the config, and Linux lets
+/// everybody on the computer read what is created without more ado; `%APPDATA%` is the user's own.
+/// Not every file system has permissions, and one without them is no reason not to save.
+#[cfg(unix)]
+fn keep_private(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        eprintln!("{}: others may be able to read it: {e}", path.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private(_: &Path, _: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -1329,6 +1364,34 @@ mod tests {
     }
 
     #[test]
+    fn letter_case_tells_folders_apart_except_on_windows() {
+        let same = |a: &str, b: &str| same_path(Path::new(a), Path::new(b));
+        assert!(same("/home/me/app", "/home/me/app/") && !same("/home/me/app", "/home/me/apps"));
+        assert_eq!(same("/home/me/App", "/home/me/app"), cfg!(windows));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_saved_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("haico-store-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One that others could read, from before.
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        std::fs::set_permissions(dir.join("config.toml"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        Store::at(dir.clone()).save_config(&Config::default()).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("config.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_time_zone_is_the_systems() {
+        let said = std::process::Command::new("date").arg("+%z").output().unwrap().stdout;
+        let said: i64 = String::from_utf8(said).unwrap().trim().parse().unwrap();
+        assert_eq!(local_offset_ms(), (said / 100 * 60 + said % 100) * 60_000);
+    }
+
+    #[test]
     fn chats_that_were_projects_get_one_and_a_title_of_their_own() {
         let dir = std::env::temp_dir().join(format!("haico-store-projects-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1345,7 +1408,7 @@ mod tests {
         let mut chats = vec![
             chat("a", "Shop", "C:/code/shop", "fix the cart please, it loses items"),
             chat("b", "site", "C:/code/site", "add a page"),
-            chat("c", "Site redesign", "c:\\Code\\site\\", ""),
+            chat("c", "Site redesign", if cfg!(windows) { "c:\\Code\\site\\" } else { "C:/code//site/" }, ""),
             Chat { id: "d".into(), title: "plain".into(), ..Default::default() },
         ];
         let projects = store.load_projects(&mut chats);

@@ -408,7 +408,7 @@ async fn a_project_holds_several_chats() {
     let dir = app.project();
     std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
     // The folder has a project already, however it is spelled.
-    let spelled = PathBuf::from(dir.display().to_string().to_uppercase());
+    let spelled = if cfg!(windows) { PathBuf::from(dir.display().to_string().to_uppercase()) } else { dir.join("") };
     app.tx.send(Input::NewProject { dir: spelled, folder: None }).ok().unwrap();
     let projects = app.until(|e| if let Event::Projects(p) = e { Some(p.clone()) } else { None }).await;
     assert_eq!((projects.len(), projects[0].name.as_str()), (1, "project"));
@@ -1419,9 +1419,11 @@ async fn an_image_named_in_a_message_goes_with_it_unless_the_model_takes_none() 
     assert_eq!(kept_images(&app, &chat), 1);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn a_video_goes_to_the_model_as_frames_read_or_attached() {
+    if crate::video::tests::no_decoder() {
+        return;
+    }
     let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
     let part = Say::Calls(vec![("read_file", json!({ "path": "clip.mp4", "start": 2, "end": "4" }))]);
     let served = serve(vec![part, Say::Text("done"), Say::Text("seen")]);
@@ -1448,9 +1450,11 @@ async fn a_video_goes_to_the_model_as_frames_read_or_attached() {
     assert_eq!(sent[3..], ["<image>", "Time: 3.0s", "<image>", "Time: 4.5s", "<image>"]);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn a_video_goes_whole_to_a_model_that_takes_it_until_the_server_refuses_one() {
+    if crate::video::tests::no_decoder() {
+        return;
+    }
     let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/colors.mp4");
     let refuse = Say::Refuse("failed to decode video");
     let served = serve(vec![read("clip.mp4"), Say::Text("done"), Say::Text("seen"), refuse, Say::Text("fine")]);

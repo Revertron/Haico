@@ -33,7 +33,7 @@ ego-tree = "0.11"
 html2text = "0.17.4"
 dom_smoothie = "0.20.0"
 # The client side of MCP: servers that run as a child process, and ones at a URL.
-rmcp = { version = "3.12.1", default-features = false, features = [
+rmcp = { version = "3.17", default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
@@ -48,8 +48,8 @@ anyhow = "1"
 base64 = "0.23"
 rfd = { version = "0.18.0", default-features = false }
 # A project's glob and grep: a walk that honors .gitignore, glob patterns, and the regex.
-ignore = "0.4.33"
-globset = "0.4.20"
+ignore = "0.4.35"
+globset = "0.4.22"
 regex = "1.13"
 # The diff of a write or an edit, which the user approves and the reviewer judges.
 similar = "3.3.0"
@@ -62,6 +62,15 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 # Media Foundation, which decodes the videos the model is shown (`video.rs`).
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+
+[target.'cfg(unix)'.dependencies]
+# Ends the process groups the app has started when it exits, and tells the local time zone.
+libc = "0.2"
+tokio = { version = "1", features = ["signal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# rfd needs one dialog backend on Linux: the desktop's own file picker over D-Bus, no GTK.
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 
 [build-dependencies]
 # Embeds res/icon.ico into the exe.

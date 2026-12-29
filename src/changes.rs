@@ -6,7 +6,7 @@
 
 use crate::files::Written;
 use crate::seen::hash;
-use crate::store::{Change, Chat, Store};
+use crate::store::{Change, Chat, Store, same_path, spelled};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -82,7 +82,7 @@ pub fn of_chat(chat: &Chat, store: &Store) -> Vec<FileChange> {
     let mut list = Vec::new();
     for change in standing(chat, 0).filter(|c| !c.kept) {
         // The first change of a file knows what it was before all of them.
-        if !done.insert(change.path.to_lowercase()) {
+        if !done.insert(spelled(Path::new(&change.path))) {
             continue;
         }
         let before = change.before.as_ref().and_then(|name| store.checkpoint(&chat.id, name).ok());
@@ -101,7 +101,7 @@ pub fn plan(chat: &Chat, from: usize) -> Vec<Undo> {
     let Some(root) = &chat.project else { return Vec::new() };
     let mut list: Vec<(Undo, u64)> = Vec::new();
     for change in standing(chat, from) {
-        match list.iter_mut().find(|(u, _)| u.path.eq_ignore_ascii_case(&change.path)) {
+        match list.iter_mut().find(|(u, _)| same_path(Path::new(&u.path), Path::new(&change.path))) {
             Some((_, after)) => *after = change.after,
             None => {
                 let checkpoint = change.before.clone();
@@ -135,7 +135,7 @@ pub fn undo(chat: &mut Chat, from: usize, plan: &[Undo], store: &Store) -> (Vec<
         }
     }
     for change in chat.messages.iter_mut().skip(from).flat_map(|m| &mut m.tool_calls).flat_map(|c| &mut c.changes) {
-        if undone.iter().any(|p| p.eq_ignore_ascii_case(&change.path)) {
+        if undone.iter().any(|p| same_path(Path::new(p), Path::new(&change.path))) {
             change.undone = true;
         }
     }
@@ -222,6 +222,17 @@ mod tests {
         assert_eq!(f.undo(0), ["a.txt"]);
         assert_eq!(f.read("a.txt").unwrap(), "one\r\n");
         assert!(!any_standing(&f.chat, 0) && of_chat(&f.chat, &f.store).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_whose_names_differ_in_case_are_undone_each_by_itself() {
+        let mut f = Fixture::new("case");
+        f.write("Makefile", "a\n");
+        f.write("makefile", "b\n");
+        assert_eq!(of_chat(&f.chat, &f.store).len(), 2);
+        assert_eq!(f.undo(0), ["Makefile", "makefile"]);
+        assert!(f.read("Makefile").is_none() && f.read("makefile").is_none());
     }
 
     #[test]

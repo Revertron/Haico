@@ -17,7 +17,7 @@
 use crate::command::KillTreeOnDrop;
 use crate::seen::hash;
 use crate::shell::Shell;
-use crate::store::{HookNote, Mode, Store};
+use crate::store::{HookNote, Mode, Store, spelled};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -319,11 +319,11 @@ pub struct Word {
     allowed: bool,
 }
 
-/// By project folder, in lower case: to Windows `E:\x` and `e:\X` are one.
+/// By project folder, as `spelled` has it.
 pub type Words = BTreeMap<String, Word>;
 
 fn key(project: &Path) -> String {
-    project.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>().join("/")
+    spelled(project).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
 /// Keeps the user's word on a project's hooks, as they were when it was given.

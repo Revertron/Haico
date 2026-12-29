@@ -184,7 +184,7 @@ fn a_projects_hooks_wait_for_the_users_word_and_again_once_they_change() {
     set_word(&store, &project, fingerprint.clone(), true).unwrap();
     // Laid out anew it is the same file, however the folder is spelled.
     write("a", " \n ");
-    let spelled = PathBuf::from(project.display().to_string().to_lowercase());
+    let spelled = if cfg!(windows) { PathBuf::from(project.display().to_string().to_lowercase()) } else { project.join("") };
     assert_eq!(look(&spelled), (true, Some(true), fingerprint.clone()));
     write("b", "");
     assert_eq!((look(&project).0, look(&project).1), (false, None));

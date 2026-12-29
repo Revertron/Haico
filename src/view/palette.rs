@@ -2,7 +2,9 @@
 //! view borrows from gpui-kit.
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Hsla, Window, WindowAppearance, rgb, rgba};
+use gpui_kit::{App, Hsla, SharedString, Window, WindowAppearance, rgb, rgba};
+use std::rc::Rc;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -13,11 +15,15 @@ pub struct Palette {
     /// Raised surfaces: the composer, menus, dialogs.
     pub panel: Hsla,
     pub text: Hsla,
+    /// The grays for text are read over a background picture too, and in the sidebar over its gray:
+    /// lighter ones, fine on plain white, were hard to make out there.
     pub text_2: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
+    /// Around the composer while it has the focus.
+    pub border_focus: Hsla,
     pub hover: Hsla,
     pub active: Hsla,
     pub soft: Hsla,
@@ -40,11 +46,12 @@ fn light() -> Palette {
         bg: rgb(0xffffff).into(),
         panel: rgb(0xffffff).into(),
         text: rgb(0x1c1e1d).into(),
-        text_2: rgb(0x4a4f4c).into(),
-        muted: rgb(0x8b908d).into(),
-        faint: rgb(0xb9bdbb).into(),
+        text_2: rgb(0x363b38).into(),
+        muted: rgb(0x585e5b).into(),
+        faint: rgb(0x6c726f).into(),
         border: rgb(0xe4e6e5).into(),
         border_strong: rgb(0xd6d9d7).into(),
+        border_focus: rgb(0xb9bdbb).into(),
         hover: rgb(0xebedec).into(),
         active: rgb(0xe3e6e4).into(),
         soft: rgb(0xf4f5f4).into(),
@@ -67,11 +74,12 @@ fn dark() -> Palette {
         bg: rgb(0x272b29).into(),
         panel: rgb(0x2f3331).into(),
         text: rgb(0xe6e9e7).into(),
-        text_2: rgb(0xbcc2bf).into(),
-        muted: rgb(0x979e9a).into(),
-        faint: rgb(0x707773).into(),
+        text_2: rgb(0xcfd4d1).into(),
+        muted: rgb(0xb0b7b3).into(),
+        faint: rgb(0x929995).into(),
         border: rgb(0x393e3b).into(),
         border_strong: rgb(0x4a504d).into(),
+        border_focus: rgb(0x707773).into(),
         hover: rgb(0x353a38).into(),
         active: rgb(0x3f4542).into(),
         soft: rgb(0x2c302e).into(),
@@ -96,14 +104,40 @@ pub fn palette(cx: &App) -> Palette {
 pub fn install(cx: &mut App) {
     let registry = ThemeRegistry::global_mut(cx);
     registry.load_themes_from_str(include_str!("theme.json")).expect("theme.json is valid");
-    let light = registry.themes().get("Haico Light").cloned().expect("Haico Light");
-    let dark = registry.themes().get("Haico Dark").cloned().expect("Haico Dark");
+    let mut light = registry.themes().get("Haico Light").cloned().expect("Haico Light");
+    let mut dark = registry.themes().get("Haico Dark").cloned().expect("Haico Dark");
+    if cfg!(target_os = "linux") {
+        let family = system_mono(cx);
+        for theme in [&mut light, &mut dark] {
+            Rc::make_mut(theme).mono_font_family = Some(family.clone());
+        }
+    }
+    _ = MONO.set(light.mono_font_family.clone().expect("theme.json names it"));
     let theme = Theme::global_mut(cx);
     theme.light_theme = light;
     theme.dark_theme = dark;
 }
 
-/// Applies the theme setting: "light", "dark", or "system" to follow Windows.
+static MONO: OnceLock<SharedString> = OnceLock::new();
+
+/// The font for code, commands and diffs.
+pub fn mono() -> SharedString {
+    MONO.get().cloned().expect("installed before anything is drawn")
+}
+
+/// The desktop's own monospaced font. The theme's comes with Windows, and for a font that isn't
+/// there GPUI takes a proportional one: code lost its columns.
+fn system_mono(cx: &App) -> SharedString {
+    let named = std::process::Command::new("fc-match").args(["-f", "%{family[0]}", "monospace"]).output();
+    let named = named.ok().and_then(|out| String::from_utf8(out.stdout).ok()).filter(|name| !name.is_empty());
+    match named {
+        Some(name) if cx.text_system().all_font_names().contains(&name) => name.into(),
+        // The one gpui-kit has found installed.
+        _ => Theme::global(cx).mono_font_family.clone(),
+    }
+}
+
+/// Applies the theme setting: "light", "dark", or "system" to follow the system.
 pub fn apply(setting: &str, window: &mut Window, cx: &mut App) {
     let mode = match setting {
         "light" => ThemeMode::Light,

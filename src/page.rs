@@ -1081,7 +1081,9 @@ mod tests {
         let root = folder("target");
         let open = |page: &str| target(&root, page).map(|t| (t.url.to_string(), t.shown, t.folder));
         let home = ("http://project.localhost/site/index.html".to_string(), "site/index.html".to_string(), Some("site".to_string()));
-        for page in ["site/index.html", "./site/", "site", r"site\index.html", "http://project.localhost/site/index.html"] {
+        // Elsewhere a backslash is a letter like any other.
+        let slashed = if cfg!(windows) { r"site\index.html" } else { "site//index.html" };
+        for page in ["site/index.html", "./site/", "site", slashed, "http://project.localhost/site/index.html"] {
             assert_eq!(open(page).as_ref(), Ok(&home), "{page}");
         }
         assert_eq!(open("site/my docs").unwrap().0, "http://project.localhost/site/my%20docs/index.html");
@@ -1502,7 +1504,7 @@ mod tests {
         std::fs::write(root.join("site/index.html"), "<script>for (;;);</script>").unwrap();
         let mine = format!("{}-", std::process::id());
         let profiles = || -> HashSet<PathBuf> {
-            let all = std::fs::read_dir(std::env::temp_dir().join("haico_view_page")).into_iter().flatten().flatten();
+            let all = std::fs::read_dir(browser::profiles(browser::find().unwrap())).into_iter().flatten().flatten();
             all.filter(|e| e.file_name().to_string_lossy().starts_with(&mine)).map(|e| e.path()).collect()
         };
         let browser = Browser::start(browser::turn().await, &[]).await.unwrap();
@@ -1513,7 +1515,8 @@ mod tests {
         // As Stop does: the turn's task, and this future with it, is dropped.
         assert!(tokio::time::timeout(Duration::from_secs(2), tab.look_all(&page, &wanted(&json!({})).unwrap(), 6)).await.is_err());
         drop(tab);
-        // Only once no process of the browser holds a file in it can its folder go. The other tests'
+        // On Windows its folder can go only once no process of the browser holds a file in it; elsewhere
+        // `browser.rs` has a test that looks at the processes. The other tests'
         // browsers come and go meanwhile, but none of them for this long.
         let by = Instant::now() + Duration::from_secs(20);
         while with_it.iter().any(|p| p.exists()) {

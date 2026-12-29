@@ -1,7 +1,7 @@
 //! What the model changed in the project: the card under a reply that changed files, the panel
 //! with the whole chat's changes, and the questions about undoing them.
 
-use super::{HaicoView, Mdi, Palette, icon, icon_btn, sidebar};
+use super::{HaicoView, Mdi, Palette, icon, icon_btn, palette, sidebar};
 use crate::changes::{FileChange, Undo};
 use crate::controller::{MessageView, Then, UiCmd};
 use gpui_kit::component::{
@@ -19,7 +19,6 @@ use std::rc::Rc;
 const CARD_FILES: usize = 8;
 /// Every row of the panel, a file's name or a line of its diff: the list needs them alike.
 const ROW: Pixels = px(22.);
-const FONT: &str = "Cascadia Mono";
 const TEXT: Pixels = px(12.);
 /// Left of a line's text: its number, and its sign.
 const NUMBER: f32 = 44.;
@@ -107,8 +106,9 @@ impl Panel {
             return;
         }
         let system = cx.text_system();
-        let mut wrapper = system.line_wrapper(font(FONT), TEXT);
-        let advance = system.em_advance(system.resolve_font(&font(FONT)), TEXT).unwrap_or(TEXT);
+        let mono = font(palette::mono());
+        let advance = system.em_advance(system.resolve_font(&mono), TEXT).unwrap_or(TEXT);
+        let mut wrapper = system.line_wrapper(mono, TEXT);
         let shown = wrap_rows(&self.rows, |text| {
             // Most lines fit, and dragging the panel's edge comes here for all of them every frame.
             if text.is_ascii() && advance * text.len() as f32 <= width {
@@ -312,7 +312,7 @@ fn width(share: f32, window: f32, sidebar: f32) -> f32 {
 pub fn panel(view: &mut HaicoView, p: &Palette, window: &Window, cx: &mut Context<HaicoView>) -> impl IntoElement {
     let p = *p;
     let sidebar = if view.sidebar_open { sidebar::WIDTH } else { 0. };
-    let across = f32::from(window.viewport_size().width);
+    let across = f32::from(super::frame(window).size.width);
     let wide = width(view.changes.share.unwrap_or(SHARE), across, sidebar);
     // Less the border as well.
     view.changes.wrap(px((wide - 1. - NUMBER - SIGN - TEXT_END).max(0.)), &view.changes_scroll, cx);
@@ -393,7 +393,7 @@ pub fn panel(view: &mut HaicoView, p: &Palette, window: &Window, cx: &mut Contex
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .font_family(FONT)
+                .font_family(palette::mono())
                 .text_size(TEXT)
                 .child(list)
                 .vertical_scrollbar(&view.changes_scroll)
@@ -414,8 +414,9 @@ pub fn panel(view: &mut HaicoView, p: &Palette, window: &Window, cx: &mut Contex
                 .drag_over::<Resizing>(move |s, _, _, _| s.bg(p.border_strong))
                 .on_drag(Resizing, |_, _, _, cx| cx.new(|_| EmptyView))
                 .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Resizing>, window, cx| {
-                    let across = f32::from(window.viewport_size().width);
-                    let wanted = across - f32::from(e.event.position.x) + HANDLE / 2.;
+                    let frame = super::frame(window);
+                    let across = f32::from(frame.size.width);
+                    let wanted = f32::from(frame.right() - e.event.position.x) + HANDLE / 2.;
                     // What is kept is what shows, or dragging back from past an end would do nothing at first.
                     this.changes.share = Some(width(wanted / across, across, sidebar) / across);
                     cx.notify();

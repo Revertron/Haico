@@ -22,7 +22,7 @@ use crate::mcp;
 use crate::page;
 use crate::project::{join, today};
 use crate::request;
-use crate::store::{Chat, DEFAULT_COMPACT_AT, Expert, Message, Server, Step, Store, ToolCall, fallback_title};
+use crate::store::{Chat, DEFAULT_COMPACT_AT, Expert, Message, Server, Step, Store, ToolCall, fallback_title, spelled};
 use crate::tools::{self, Output, Setup, WebTools};
 use crate::turn::LoopGuard;
 use serde_json::{Value, json};
@@ -261,25 +261,24 @@ fn real(root: &Path) -> Result<PathBuf, String> {
     root.canonicalize().map_err(|e| format!("The project folder {} can't be opened: {e}", root.display()))
 }
 
-/// Whether `path` is `place` or inside it. Letter case aside: what doesn't exist yet is spelled
-/// as the model wrote it, and to Windows `Out` and `out` are one folder.
+/// Whether `path` is `place` or inside it. By `spelled`, since what doesn't exist yet is spelled as
+/// the model wrote it.
 fn holds(place: &Path, path: &Path) -> bool {
-    let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    parts(path).starts_with(&parts(place))
+    spelled(path).starts_with(spelled(place))
 }
 
 /// Who has written which file, among the helpers of one reply. They may share a folder, as
 /// models give them one whatever they are told, and each would take the other's file for one
 /// left from before.
 #[derive(Default)]
-pub struct Claims(Mutex<HashMap<String, BTreeSet<usize>>>);
+pub struct Claims(Mutex<HashMap<PathBuf, BTreeSet<usize>>>);
 
 impl Claims {
     /// Whether helper `who` may write to a file, and the claim if this is its first time. One
     /// another helper has written can only be added to, which loses nothing of it.
     fn claim(&self, path: &Path, who: usize, adds: bool) -> Option<Claim<'_>> {
         // As in `holds`: one file, however it is spelled.
-        let file = path.to_string_lossy().to_lowercase();
+        let file = spelled(path);
         let mut claims = self.0.lock().unwrap();
         let writers = claims.entry(file.clone()).or_default();
         if !adds && writers.iter().any(|w| *w != who) {
@@ -293,7 +292,7 @@ impl Claims {
 /// A claim about to be used.
 struct Claim<'a> {
     claims: &'a Claims,
-    file: String,
+    file: PathBuf,
     who: usize,
     new: bool,
 }
@@ -678,7 +677,8 @@ mod tests {
     #[test]
     fn a_place_holds_what_is_in_it_however_it_is_spelled() {
         let held = |place: &str, path: &str| holds(Path::new(place), Path::new(path));
-        assert!(held("C:/p/out", "C:/p/Out/a.md") && held("C:/p/out/a.md", "C:/p/out/a.md"));
+        assert!(held("C:/p/out/", "C:/p/out/a.md") && held("C:/p/out/a.md", "C:/p/out/a.md"));
+        assert_eq!(held("C:/p/out", "C:/p/Out/a.md"), cfg!(windows));
         // A name that only begins the same is another folder.
         assert!(!held("C:/p/out", "C:/p/output/a.md") && !held("C:/p/out/a", "C:/p/out"));
     }
@@ -688,7 +688,8 @@ mod tests {
         let claims = Claims::default();
         let (mine, shared) = (Path::new("C:/p/out/mine.md"), Path::new("C:/p/out/shared.md"));
         assert!(claims.claim(mine, 0, false).is_some() && claims.claim(mine, 0, false).is_some());
-        assert!(claims.claim(Path::new("C:/p/Out/Mine.md"), 1, false).is_none());
+        assert!(claims.claim(mine, 1, false).is_none());
+        assert_eq!(claims.claim(Path::new("C:/p/Out/Mine.md"), 1, false).is_none(), cfg!(windows));
         // Added to by two, it can be rewritten by neither.
         assert!(claims.claim(shared, 0, true).is_some() && claims.claim(shared, 1, true).is_some());
         assert!(claims.claim(shared, 0, false).is_none() && claims.claim(shared, 2, true).is_some());

@@ -24,6 +24,11 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::collections::BTreeMap;
 
+/// The shell every machine has (`Shell::platform_default`).
+const BASIC_SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+/// Where `Store::open` keeps everything.
+const DATA_DIR: &str = if cfg!(windows) { r"%APPDATA%\haico_agent" } else { "~/.config/haico_agent" };
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Servers,
@@ -979,7 +984,7 @@ impl Settings {
                     .border_color(p.border)
                     .when(!on, |d| d.opacity(0.55))
                     .child(div().text_size(px(12.5)).text_color(p.text_2).child(hook.when.clone()))
-                    .child(div().text_size(px(12.5)).font_family("Cascadia Mono").child(hook.what.clone()))
+                    .child(div().text_size(px(12.5)).font_family(super::palette::mono()).child(hook.what.clone()))
             };
             hooks.iter().map(row).collect()
         };
@@ -1015,9 +1020,9 @@ impl Settings {
                 "Shell for hooks",
                 segmented(
                     "hook-shell",
-                    &[("cmd", "cmd"), ("powershell", "PowerShell"), ("bash", "bash")],
+                    &[(BASIC_SHELL, BASIC_SHELL), ("powershell", "PowerShell"), ("bash", "bash")],
                     match self.draft.hook_shell {
-                        None | Some(ShellChoice::Cmd | ShellChoice::Sh) => "cmd",
+                        None | Some(ShellChoice::Cmd | ShellChoice::Sh) => BASIC_SHELL,
                         Some(ShellChoice::Powershell) => "powershell",
                         Some(ShellChoice::Bash | ShellChoice::Auto) => "bash",
                     },
@@ -1078,7 +1083,7 @@ impl Settings {
                     |this, v| this.draft.notify = v == "on",
                 ),
                 Some(
-                    "When a turn finishes, fails or waits for you: from Windows while you are in another program, in the \
+                    "When a turn finishes, fails or waits for you: from the system while you are in another program, in the \
                      window while you are in another chat.",
                 ),
                 p,
@@ -1092,7 +1097,7 @@ impl Settings {
                 ),
                 p,
             ))
-            .child(note(&format!("Haico {version} · chats and settings live in %APPDATA%\\haico_agent"), p))
+            .child(note(&format!("Haico {version} · chats and settings live in {DATA_DIR}"), p))
     }
 
     /// The picture behind the window: which file, and the buttons to pick another or none.
@@ -1274,7 +1279,12 @@ impl Settings {
 
     /// What of images and videos the model is shown.
     fn media(&self, p: &Palette) -> impl IntoElement {
+        #[cfg(unix)]
+        let missing = crate::ffmpeg::find().is_none().then(|| format!("Videos can't be read: {}.", crate::ffmpeg::MISSING));
+        #[cfg(windows)]
+        let missing: Option<String> = None;
         form()
+            .children(missing.map(|why| note(&why, p)))
             .child(field("Largest image to attach, or for the model to read (MB)", Input::new(&self.fields.image_mb), None, p))
             .child(field(
                 "Frames per second of a video",
@@ -1311,9 +1321,11 @@ impl Settings {
                 "Shell for project commands",
                 segmented(
                     "shell",
-                    &[("auto", "Auto"), ("cmd", "cmd"), ("powershell", "PowerShell"), ("bash", "bash")],
+                    &[("auto", "Auto"), (BASIC_SHELL, BASIC_SHELL), ("powershell", "PowerShell"), ("bash", "bash")],
                     match self.draft.shell {
-                        ShellChoice::Auto | ShellChoice::Sh => "auto",
+                        ShellChoice::Sh if cfg!(windows) => "auto",
+                        ShellChoice::Auto => "auto",
+                        ShellChoice::Sh => "sh",
                         ShellChoice::Cmd => "cmd",
                         ShellChoice::Powershell => "powershell",
                         ShellChoice::Bash => "bash",
@@ -1323,13 +1335,18 @@ impl Settings {
                     |this, v| {
                         this.draft.shell = match v {
                             "cmd" => ShellChoice::Cmd,
+                            "sh" => ShellChoice::Sh,
                             "powershell" => ShellChoice::Powershell,
                             "bash" => ShellChoice::Bash,
                             _ => ShellChoice::Auto,
                         }
                     },
                 ),
-                Some("Auto uses Git Bash when it is installed, and cmd otherwise. PowerShell means pwsh when there is one."),
+                Some(if cfg!(windows) {
+                    "Auto uses Git Bash when it is installed, and cmd otherwise. PowerShell means pwsh when there is one."
+                } else {
+                    "Auto uses bash when it is installed, and sh otherwise. PowerShell means pwsh."
+                }),
                 p,
             ))
             .child(field(
@@ -1377,7 +1394,7 @@ fn field(label: &str, input: impl IntoElement, hint: Option<&str>, p: &Palette) 
         .when_some(hint, |d, hint| d.child(div().text_size(px(12.)).text_color(p.muted).child(hint.to_string())))
 }
 
-fn note(text: &str, p: &Palette) -> impl IntoElement {
+fn note(text: &str, p: &Palette) -> impl IntoElement + use<> {
     div().text_size(px(12.)).text_color(p.muted).py(px(4.)).child(text.to_string())
 }
 

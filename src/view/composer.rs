@@ -93,7 +93,7 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
                     .relative()
                     .children(mentions::list(view, &p, cx))
                     .border_1()
-                    .border_color(if view.composer_focused { p.faint } else { p.border_strong })
+                    .border_color(if view.composer_focused { p.border_focus } else { p.border_strong })
                     .rounded(px(9.))
                     .bg(p.panel)
                     .shadow(vec![BoxShadow {
@@ -305,7 +305,7 @@ fn hooks_panel(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Op
                     .rounded(px(5.))
                     .bg(p.panel)
                     .text_size(px(12.5))
-                    .font_family("Cascadia Mono")
+                    .font_family(super::palette::mono())
                     .children(rows),
             )
             .child(
@@ -618,7 +618,7 @@ fn thinking_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> 
             .child(menu_label("Earlier thinking", &p))
             .child(div().px(px(10.)).pb(px(4.)).child(segmented("thoughts", &options, thoughts, px(30.), &p, pick)))
             .child(div().px(px(10.)).pb(px(6.)).text_size(px(12.)).text_color(p.muted).child(about));
-        let room = window.viewport_size().height - px(48.);
+        let room = super::frame(window).size.height - px(48.);
         div().child(div().id("thinking-list").max_h(room).overflow_y_scroll().child(menu))
     })
 }
@@ -647,7 +647,7 @@ fn access_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> im
         let reviewed = format!("Tools set to Ask are reviewed by {reviewer}, which {sees}, and refuses unsafe ones.");
         let weak = view.downgrade();
         // A project's list is taller than a small window, whose bottom cut the last switches off.
-        let room = window.viewport_size().height - px(48.);
+        let room = super::frame(window).size.height - px(48.);
         let framed = move |list: Div| div().child(div().id("access-list").max_h(room).overflow_y_scroll().child(list));
         let mut list = div().w(px(420.)).flex().flex_col().child(menu_label("Approvals", &p));
         let pick_mode = |value: Mode| {
@@ -761,7 +761,7 @@ fn mcp_menu(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl 
             popover.update(cx, |s, cx| s.dismiss(window, cx));
             _ = app.update(cx, |this, cx| this.open_settings(settings::Tab::Mcp, window, cx));
         }));
-        let room = window.viewport_size().height - px(48.);
+        let room = super::frame(window).size.height - px(48.);
         div().child(div().id("mcp-list").max_h(room).overflow_y_scroll().child(list))
     })
 }
@@ -985,7 +985,7 @@ fn approval_panel(view: &HaicoView, approval: Approval, p: &Palette, cx: &mut Co
                 .rounded(px(5.))
                 .bg(p.soft)
                 .text_size(px(12.5))
-                .font_family("Cascadia Mono")
+                .font_family(super::palette::mono())
                 .child(detail),
         )
         .child(

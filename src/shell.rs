@@ -50,8 +50,59 @@ pub fn contain(child: &tokio::process::Child) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn contain(_: &tokio::process::Child) {}
+/// A process group the app has started, by its leader's pid, and when the leader started.
+#[cfg(unix)]
+type Group = (u32, Option<u64>);
+
+#[cfg(unix)]
+static GROUPS: std::sync::Mutex<Vec<Group>> = std::sync::Mutex::new(Vec::new());
+
+/// There is no job object here: a started command, which leads a process group, is remembered, and
+/// `end_all` kills it with all it has started when the app exits. That isn't reached when the app
+/// crashes or is killed with SIGKILL, and a process that makes a session of its own gets away.
+#[cfg(unix)]
+pub fn contain(child: &tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        contain_group(pid);
+    }
+}
+
+#[cfg(unix)]
+pub fn contain_group(leader: u32) {
+    let mut groups = GROUPS.lock().unwrap();
+    groups.retain(is_running);
+    groups.push((leader, started(leader)));
+}
+
+/// Kills everything the app has started and that still runs, for when it exits.
+#[cfg(unix)]
+pub fn end_all() {
+    end(std::mem::take(&mut *GROUPS.lock().unwrap()));
+}
+
+#[cfg(unix)]
+fn end(groups: Vec<Group>) {
+    for (leader, _) in groups.into_iter().filter(is_running) {
+        unsafe { libc::kill(-(leader as i32), libc::SIGKILL) };
+    }
+}
+
+/// Whether anything of a group is left, and the group is still the one that was started. A pid isn't
+/// given out again while a group has it, so when there is no such process the group is ours; when
+/// there is one, it has to be the same.
+#[cfg(unix)]
+fn is_running(&(leader, since): &Group) -> bool {
+    let now = started(leader);
+    (now.is_none() || now == since) && unsafe { libc::kill(-(leader as i32), 0) == 0 }
+}
+
+/// When a process started, in ticks since the system did: the 22nd field of its `stat`, counted from
+/// after the name, which can have spaces and brackets in it.
+#[cfg(unix)]
+fn started(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.split(' ').nth(19)?.parse().ok()
+}
 
 /// What the config asks for. `Auto` is resolved against the machine by `Shell::resolve`.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +167,7 @@ impl Shell {
 
     /// The process that runs one command line.
     pub fn command(&self, line: &str) -> tokio::process::Command {
-        let mut c = match self {
+        let c = match self {
             Shell::Cmd => cmd_command(line),
             // `arg` is right here, unlike for cmd: pwsh and powershell.exe split their command
             // line by the same MSVC rules `arg` quotes by, so quotes in the line arrive intact.
@@ -140,7 +191,11 @@ impl Shell {
             }
         };
         #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW);
+        let c = {
+            let mut c = c;
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
         c
     }
 
@@ -260,7 +315,7 @@ fn path_dirs() -> impl Iterator<Item = PathBuf> {
 
 // `symlink_metadata`, not `is_file`: pwsh installed from the Store is an app execution alias
 // in WindowsApps, a reparse point that `is_file` cannot follow and CreateProcess runs fine.
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     path_dirs().map(|dir| dir.join(&file)).find(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir()))
 }
@@ -269,6 +324,38 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Not with `end_all`, which would end what the other tests have running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_started_ends_with_the_app_but_not_a_stranger_with_its_pid() {
+        let start = || {
+            let mut command = Shell::Sh.command("sleep 60 & wait");
+            command.process_group(0).spawn().unwrap()
+        };
+        let (mut ours, mut stranger) = (start(), start());
+        let pid = stranger.id().unwrap();
+        end(vec![(ours.id().unwrap(), started(ours.id().unwrap())), (pid, started(pid).map(|t| t - 1))]);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ours.wait()).await;
+        assert!(!ended.expect("it still runs").unwrap().success());
+        assert!(stranger.try_wait().unwrap().is_none());
+
+        // The leader has exited, and what it left behind still ends.
+        let mut leader = Shell::Sh.command("sleep 60 & exit").process_group(0).spawn().unwrap();
+        let group = (leader.id().unwrap(), started(leader.id().unwrap()));
+        leader.wait().await.unwrap();
+        assert!(is_running(&group));
+        end(vec![group, (pid, started(pid))]);
+        stranger.wait().await.unwrap();
+        for _ in 0..500 {
+            if !is_running(&group) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("it still runs");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn wsl_launchers_are_never_taken_for_bash() {
         assert!(starts_wsl(Path::new(r"C:\Windows\System32\bash.exe")));
