@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Haico is a Windows desktop LLM chat client for OpenAI-compatible servers and LM Studio.
 The UI is drawn by **GPUI** (Zed's GPU UI framework) with widgets from **gpui-kit** (gpui-component); the whole app is one exe.
-It is a desktop app based on Haico coding agent (E:\Projects\Rust\haico).
+It is a desktop app based on Haico CLI coding agent (E:\Projects\Rust\haico-cli).
 
 ## Commands
 

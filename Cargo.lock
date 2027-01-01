@@ -3255,7 +3255,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "haico_agent"
+name = "haico"
 version = "0.7.3"
 dependencies = [
  "anyhow",

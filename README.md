@@ -37,10 +37,10 @@ Handy keys: **Enter** sends (during a reply too), **Shift+Enter** adds a line, *
 
 ## Getting started
 
-Haico currently runs on Windows (it's tested on Windows 11). It's a single file, `haico_agent.exe`.
+Haico currently runs on Windows (it's tested on Windows 11). It's a single file, `haico.exe`.
 
 1. Start LM Studio and turn on its local server.
-2. Run `haico_agent.exe`. It looks for LM Studio at `http://localhost:1234` by default.
+2. Run `haico.exe`. It looks for LM Studio at `http://localhost:1234` by default.
 3. Choose your model in the bottom-right corner and say hello.
 
 To use another server, open Settings and add it with its address and API key. Anything that offers an OpenAI-style `/v1/chat/completions` endpoint works.
