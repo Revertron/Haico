@@ -902,7 +902,7 @@ impl Store {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .context("no APPDATA or HOME to keep data in")?;
-        let dir = base.join("haico_agent");
+        let dir = data_dir(&base);
         std::fs::create_dir_all(dir.join("chats")).with_context(|| format!("creating {}", dir.display()))?;
         keep_private(&dir, 0o700);
         let home = std::env::var_os("USERPROFILE").or(std::env::var_os("HOME")).map(PathBuf::from);
@@ -1300,6 +1300,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
+/// The app's folder in `base`. Up to 0.7.3 it was `haico_agent`: one that is still there is moved,
+/// or the user's chats and settings would seem to be gone. Where it can't be moved, it is used as it
+/// is, and the next start tries again.
+fn data_dir(base: &Path) -> PathBuf {
+    let dir = base.join("haico");
+    let old = base.join("haico_agent");
+    if !dir.exists() && old.is_dir()
+        && let Err(e) = std::fs::rename(&old, &dir)
+    {
+        eprintln!("moving {} to {}: {e}", old.display(), dir.display());
+        // Unless another Haico, started at the same moment, has just moved it.
+        if !dir.exists() {
+            return old;
+        }
+    }
+    dir
+}
+
 /// Leaves a file or a folder to the user alone. There are API keys in the config, and Linux lets
 /// everybody on the computer read what is created without more ado; `%APPDATA%` is the user's own.
 /// Not every file system has permissions, and one without them is no reason not to save.
@@ -1389,6 +1407,24 @@ mod tests {
         let said = std::process::Command::new("date").arg("+%z").output().unwrap().stdout;
         let said: i64 = String::from_utf8(said).unwrap().trim().parse().unwrap();
         assert_eq!(local_offset_ms(), (said / 100 * 60 + said % 100) * 60_000);
+    }
+
+    #[test]
+    fn the_folder_of_earlier_versions_is_moved_once() {
+        let base = std::env::temp_dir().join(format!("haico-store-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (old, new) = (base.join("haico_agent"), base.join("haico"));
+        std::fs::create_dir_all(old.join("chats")).unwrap();
+        std::fs::write(old.join("chats/a.json"), "old").unwrap();
+        assert_eq!(data_dir(&base), new);
+        assert_eq!(std::fs::read_to_string(new.join("chats/a.json")).unwrap(), "old");
+        assert!(!old.exists());
+
+        // One that turns up later, from an earlier version run again, doesn't replace what is there.
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(data_dir(&base), new);
+        assert!(old.exists() && new.join("chats/a.json").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

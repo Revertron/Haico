@@ -18,7 +18,7 @@ A few things that make everyday use nicer:
 - **Let it look things up.** The web tools are off until you allow them in the **Manual** / **Auto** menu at the bottom of the message box; then the model can search the web and read pages before answering. Searches go through DuckDuckGo out of the box; you can switch to your own SearxNG or to TinyFish in Settings.
 - **Plug in more tools with MCP.** Add MCP servers in Settings, as a program on your computer or an HTTP address; the JSON from a server's instructions can be pasted as it is. Then switch them on with the plug under the message box, for each chat by itself: a server, or any one of its tools, can be set to Allow, Ask or Off. New chats in a project start with what its last chat had on. Images a tool returns, such as a browser's screenshots, are shown to the model if it can see. Haico uses the servers' tools (not their prompts or resources), and can't sign in to a server through the browser; one that takes a token gets it in a header.
 - **Teach it with skills.** A skill is a folder with a `SKILL.md`: instructions for one kind of task, in the same format Claude Code and other agents use, so the ones you have just work. Haico finds them in a project's `.haico/skills`, `.agents/skills` and `.claude/skills`, in the same places in your home folder, and in its own. In a project the model loads one when it fits the task; in any chat you can start one yourself by typing **/** and its name. In plain chats the model isn't told about them until you allow Skills in the **Manual** / **Auto** menu. Settings lists them all and can leave any of them out.
-- **Run your own commands with hooks.** A hook is a command (or an HTTP address) that Haico runs at a fixed point: before or after a tool call, when you send a message, when the model wants to stop. Use one to format files after every edit, refuse certain commands, or send the model back until the tests pass. The format is Claude Code's, with Haico's tool names (`run_command`, `edit_file`). Your own go in `%APPDATA%\haico_agent\hooks.json`, which **Settings › Hooks** opens for you, and run in every chat; a project's go in its `.haico/hooks.json` and stay off until you allow them.
+- **Run your own commands with hooks.** A hook is a command (or an HTTP address) that Haico runs at a fixed point: before or after a tool call, when you send a message, when the model wants to stop. Use one to format files after every edit, refuse certain commands, or send the model back until the tests pass. The format is Claude Code's, with Haico's tool names (`run_command`, `edit_file`). Your own go in `%APPDATA%\haico\hooks.json`, which **Settings › Hooks** opens for you, and run in every chat; a project's go in its `.haico/hooks.json` and stay off until you allow them.
 - **Split work between sub-agents.** The model can hand parts of a task to helpers that each start with an empty context and come back with a short report, so its own context stays small. It tells each one where to write its files; you approve that once per helper, and the files show up among the changes, where you can undo them. Helpers can't overwrite each other's files, but they can all add their findings to a shared one. How many run at the same time depends on the model: Haico goes by the slots LM Studio loaded it with, or by the number you set in the model menu.
 - **Work on a project.** Point Haico at a folder and the model can look through its files, edit them and run commands there. Reading is allowed from the start; edits and commands wait for your approval, or, in Auto mode, for a safety check by the model itself (or by another one: see below). You can set each tool to Allow, Ask or Deny. If it makes a web page, it can look at it in a hidden Edge or Chrome, at desktop and phone widths, open its menus and fill in its forms, and is told of errors in the console, files that didn't load and whatever sticks out of the screen. A model that can see gets screenshots as well, 6 at a time unless you set something else in Settings. The browser has no access to the internet; when a page needs a site, such as one with fonts, the model has to ask you for it by name. It follows the project's `AGENTS.md` or `CLAUDE.md`, keeps a task list you can watch, and can ask you when a decision is yours. A project can hold as many chats as you like, and they can work at the same time. Type **@** to name a file or folder: its contents go along with your message.
 - **Choose who checks in Auto mode.** By default the chat's own model takes a second look at each call. It is shown the call and what you have said in the chat (your messages, your answers, what you refused), but not what the model says for itself: what you asked for outright can run, and what you ruled out can't. You can have it see the call alone. In **Settings › Audit** you can give that check a reasoning effort of its own, or hand it to a different model with its own address, token and effort. That can also be a decision model, which answers with probabilities instead of text over `/v1/systemone` (llama.cpp, Ollama, vLLM, OpenRouter and others have them): it is quick, and you set how sure it has to be for a call to run.
@@ -37,22 +37,23 @@ Handy keys: **Enter** sends (during a reply too), **Shift+Enter** adds a line, *
 
 ## Getting started
 
-Haico currently runs on Windows (it's tested on Windows 11). It's a single file, `haico.exe`.
+Haico runs on Windows (it's tested on Windows 11) and on Linux. Ready-made builds of both, for x86_64, are attached to each [release](https://github.com/Revertron/Haico/releases). Unpack one anywhere you like: it's a single file, `haico.exe` or `haico`. The Linux one needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12) and `libxkbcommon-x11`, which most desktops have already.
 
 1. Start LM Studio and turn on its local server.
-2. Run `haico.exe`. It looks for LM Studio at `http://localhost:1234` by default.
+2. Run Haico. It looks for LM Studio at `http://localhost:1234` by default.
 3. Choose your model in the bottom-right corner and say hello.
 
 To use another server, open Settings and add it with its address and API key. Anything that offers an OpenAI-style `/v1/chat/completions` endpoint works.
 
-Your chats and settings live in `%APPDATA%\haico_agent`. API keys are kept there in plain text, the reviewer's too, and so are the variables and headers of MCP servers, so treat that folder accordingly.
+Your chats and settings live in `%APPDATA%\haico`, on Linux in `~/.config/haico`. API keys are kept there in plain text, the reviewer's too, and so are the variables and headers of MCP servers, so treat that folder accordingly.
 
 ## Building it yourself
 
 You'll need:
 
 - [Rust](https://rustup.rs) 1.100 or newer
-- Visual Studio Build Tools, with "Desktop development with C++". Keep the Windows SDK selected: its `fxc.exe` compiles the shaders.
+- On Windows, Visual Studio Build Tools, with "Desktop development with C++". Keep the Windows SDK selected: its `fxc.exe` compiles the shaders.
+- On Linux, a C compiler, `pkg-config` and the development packages of fontconfig and xkbcommon. On Ubuntu: `sudo apt install build-essential pkg-config libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev`
 
 Then run:
 
@@ -60,7 +61,7 @@ Then run:
 cargo build --release
 ```
 
-The first build compiles every dependency and takes several minutes. When it's done, the exe is in `target\release`.
+The first build compiles every dependency and takes several minutes. When it's done, the program is in `target/release`.
 
 ## Hacking on it
 

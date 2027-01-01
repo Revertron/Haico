@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 /// The shell every machine has (`Shell::platform_default`).
 const BASIC_SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
 /// Where `Store::open` keeps everything.
-const DATA_DIR: &str = if cfg!(windows) { r"%APPDATA%\haico_agent" } else { "~/.config/haico_agent" };
+const DATA_DIR: &str = if cfg!(windows) { r"%APPDATA%\haico" } else { "~/.config/haico" };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
