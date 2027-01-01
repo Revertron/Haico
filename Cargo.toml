@@ -1,6 +1,6 @@
 [package]
 name = "haico"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 description = "Haico: a lean LLM chat client for OpenAI-compatible servers, drawn by GPUI."
 
