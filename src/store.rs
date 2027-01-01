@@ -355,12 +355,20 @@ impl Default for Config {
             compress_over: DEFAULT_COMPRESS_OVER,
             notify: true,
             last: Last::default(),
-            servers: vec![Server {
-                name: "LM Studio".into(),
-                url: "http://localhost:1234".into(),
-                token: String::new(),
-                kind: ServerKind::Lmstudio,
-            }],
+            servers: vec![
+                Server {
+                    name: "LM Studio".into(),
+                    url: "http://localhost:1234".into(),
+                    token: String::new(),
+                    kind: ServerKind::Lmstudio,
+                },
+                Server {
+                    name: "Ollama".into(),
+                    url: "http://localhost:11434".into(),
+                    token: String::new(),
+                    kind: ServerKind::Openai,
+                },
+            ],
             experts: vec![Expert {
                 name: "Assistant".into(),
                 system_prompt: "You are a helpful assistant. Answer concisely and use Markdown where it helps.".into(),

@@ -2,7 +2,7 @@
 name = "haico"
 version = "0.7.3"
 edition = "2024"
-description = "Haico: a lean LLM chat client for OpenAI-compatible servers and LM Studio, drawn by GPUI."
+description = "Haico: a lean LLM chat client for OpenAI-compatible servers, drawn by GPUI."
 
 [dependencies]
 # The UI: GPUI with gpui-component's widgets, pinned together (gpui 0.3.0). Pinned exactly

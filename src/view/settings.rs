@@ -661,7 +661,7 @@ impl Settings {
                     "Type",
                     segmented(
                         "kind",
-                        &[("lmstudio", "LM Studio"), ("openai", "OpenAI-compatible")],
+                        &[("openai", "OpenAI-compatible"), ("lmstudio", "LM Studio")],
                         if lmstudio { "lmstudio" } else { "openai" },
                         p,
                         cx,
