@@ -208,24 +208,49 @@ fn bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> impl IntoE
         .child(icon(Mdi::ArrowUp, 19.))
         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
 
+    // What doesn't fit goes on a second line: in a thin window the model's chip was squeezed away to
+    // nothing, and then Send was pushed out of the composer.
+    let options = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.))
+        .child(
+            div()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    icon_btn("attach", Mdi::Paperclip, 19., "Attach images or videos", &p)
+                        .on_click(cx.listener(|this, _, _, _| this.send(UiCmd::PickImages))),
+                )
+                .child(div().max_w_full().overflow_hidden().child(expert_menu(view, cx)))
+                .child(access_menu(view, &p, cx))
+                .child(mcp_menu(view, &p, cx)),
+        )
+        .child(
+            div()
+                .max_w_full()
+                .ml_auto()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().flex_none().child(thinking_menu(view, &p, cx)))
+                // The one that gives way where a line of its own is still too short.
+                .child(div().min_w_0().overflow_hidden().child(model_menu(view, cx))),
+        );
+
     div()
         .flex()
-        .items_center()
+        .items_end()
         .gap(px(4.))
         .pb(px(6.))
         .px(px(6.))
-        .child(
-            icon_btn("attach", Mdi::Paperclip, 19., "Attach images or videos", &p)
-                .on_click(cx.listener(|this, _, _, _| this.send(UiCmd::PickImages))),
-        )
-        .child(expert_menu(view, cx))
-        .child(access_menu(view, &p, cx))
-        .child(mcp_menu(view, &p, cx))
-        .child(div().flex_1())
-        .child(thinking_menu(view, &p, cx))
-        // The one that gives way: beside the changes panel a long model name pushed Send out of
-        // the composer.
-        .child(div().min_w_0().overflow_hidden().child(model_menu(view, cx)))
+        .child(options)
         .when(busy, |d| d.child(stop))
         // Nothing to send while a turn runs: Stop alone, where it has always been.
         .when(!busy || !empty, |d| d.child(send))
@@ -1309,7 +1334,7 @@ fn status_bar(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> imp
         .pt(px(4.))
         .text_size(px(12.5))
         .text_color(p.muted)
-        .child(server)
+        .child(div().min_w_0().overflow_hidden().child(server))
         .child(div().flex_1().min_w_0().truncate().child(bits.join(" · ")))
         .children(meter.map(|m| m.flex_none().whitespace_nowrap()))
 }
