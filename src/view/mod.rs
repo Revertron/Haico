@@ -30,6 +30,7 @@ use gpui_kit::component::{
 use gpui_kit::{TaskExt as _, prelude::FluentBuilder as _, *};
 pub use icons::Mdi;
 pub use palette::{Palette, palette};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -54,7 +55,10 @@ const PROJECT_PROMPT: &str = "Ask about this project, or say what to change. @ n
 /// The room under the last message, when no question is pinned or the answer has outgrown it.
 const SPACER_MIN: Pixels = px(24.);
 /// Rows laid out past the visible ones, so a scroll shows measured rows.
-const LIST_OVERDRAW: Pixels = px(400.);
+const LIST_OVERDRAW: Pixels = px(1000.);
+/// The height a row counts as until it is measured: without one a long chat's scrollbar knew only
+/// the rows seen so far, and dragging it to the top went no further than those.
+const ROW_GUESS: Pixels = px(150.);
 /// Frames a fresh pin is pushed back to the top while rows are still being measured. Past that
 /// it is left where it landed rather than fight a layout that can't hold it.
 const PIN_TRIES: u32 = 10;
@@ -243,6 +247,15 @@ pub struct HaicoView {
     pub changes_scroll: UniformListScrollHandle,
     /// The transcript's rows: one per message, then the spacer.
     pub list: ListState,
+    /// What its rows show as markdown.
+    pub texts: transcript::Texts,
+    /// The user has scrolled it since the last frame.
+    pub moved: Rc<Cell<bool>>,
+    /// The user went to the end of the chat while the model worked, to stay there: the turns after
+    /// that don't pin their question.
+    chase: bool,
+    /// Its width in the last frame.
+    list_width: Pixels,
     /// The question held at the top of the view while its answer comes in.
     pin: Option<usize>,
     pin_tries: u32,
@@ -387,6 +400,17 @@ impl HaicoView {
 
         notices::listen(window, cx);
         let _ = core.send(Input::Ui(UiCmd::Ready));
+        let list = ListState::new(1, ListAlignment::Top, LIST_OVERDRAW);
+        let texts = transcript::Texts::default();
+        list.set_item_measurement_readiness({
+            let texts = texts.clone();
+            move |ix, cx| texts.ready(ix, cx)
+        });
+        let moved = Rc::new(Cell::new(false));
+        list.set_scroll_handler({
+            let moved = moved.clone();
+            move |_, _, _| moved.set(true)
+        });
         let view = HaicoView {
             core,
             config: Config::default(),
@@ -428,7 +452,11 @@ impl HaicoView {
             composer_focused: false,
             changes,
             changes_scroll: UniformListScrollHandle::new(),
-            list: ListState::new(1, ListAlignment::Top, LIST_OVERDRAW),
+            list,
+            texts,
+            moved,
+            chase: false,
+            list_width: px(0.),
             pin: None,
             pin_tries: 0,
             spacer: SPACER_MIN,
@@ -720,6 +748,8 @@ impl HaicoView {
         let first_open = self.chat.as_ref().is_none_or(|c| c.id != chat.id);
         if first_open {
             self.editing = None;
+            self.texts.clear();
+            self.chase = false;
             // The new chat's own list follows.
             self.changes.set(Vec::new());
         }
@@ -756,14 +786,22 @@ impl HaicoView {
         self.composer.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
         let kept = self.list.logical_scroll_top();
-        self.list.reset(count + 1);
+        let following = self.list.is_following_tail();
+        // A turn that goes on with a reply begun before (Continue) has nothing new to pin.
+        let goes_on = self.chat.as_ref().zip(last_user).is_some_and(|(chat, question)| {
+            chat.messages[question + 1..].iter().any(|m| !m.text.is_empty() || !m.tools.is_empty())
+        });
+        self.list.reset_with_uniform_height(count + 1, ROW_GUESS);
+        self.moved.set(false);
         self.pin = None;
-        if turn && let Some(question) = last_user {
+        if turn && (self.chase || goes_on) {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else if turn && let Some(question) = last_user {
             self.pin_to(question);
         } else if first_open && std::mem::take(&mut self.checks.top) {
             self.list.set_follow_mode(FollowMode::Normal);
             self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
-        } else if first_open {
+        } else if first_open || following {
             self.list.set_follow_mode(FollowMode::Tail);
         } else {
             // The same chat again (a message was deleted): the view stays where it was.
@@ -792,6 +830,8 @@ impl HaicoView {
         let server = self.opts.server.clone();
         self.ensure_models(&server);
         self.pin = None;
+        self.chase = false;
+        self.texts.clear();
         self.list.reset(1);
         self.composer.update(cx, |s, cx| {
             s.set_placeholder("Ask anything…", window, cx);
@@ -850,6 +890,39 @@ impl HaicoView {
         self.list.scroll_to(ListOffset { item_ix: question, offset_in_item: px(0.) });
     }
 
+    /// Whether the transcript shows its end, going by the last layout. Not the list's own
+    /// `is_scrolled_to_end`, which doesn't know until it has measured every row: in a long chat
+    /// the button to the end never showed.
+    pub fn at_end(&self) -> bool {
+        self.list.is_following_tail()
+            || self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y < px(1.)
+    }
+
+    /// Follows the end of the chat once the user has scrolled there. After a send the list doesn't
+    /// (`pin_to`), and by itself it looks only after the layout, when a streaming reply has
+    /// already grown past the end the user reached.
+    fn follow(&mut self) {
+        let width = self.list.viewport_bounds().size.width;
+        if width != self.list_width {
+            self.list_width = width;
+            // The list forgets every height with its width.
+            _ = self.list.clone().with_uniform_item_height(ROW_GUESS);
+        }
+        if self.moved.take() {
+            self.pin_tries = PIN_TRIES;
+            let at_end = self.at_end();
+            let busy = self.chat.as_ref().is_some_and(|c| c.busy);
+            self.chase = at_end && (busy || self.chase);
+            if at_end && !self.list.is_following_tail() {
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+        }
+        // The question has gone off the top, so the answer needs no room kept for it.
+        if self.list.is_following_tail() && self.pin.is_some_and(|pin| self.list.logical_scroll_top().item_ix > pin) {
+            self.pin = None;
+        }
+    }
+
     /// Sizes the spacer under the transcript from the last layout, and keeps a fresh pin at the
     /// top until it holds there. One frame late: rows are only measured once laid out.
     fn layout_pin(&mut self, cx: &mut Context<Self>) {
@@ -887,6 +960,7 @@ impl HaicoView {
 
     pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.pin = None;
+        self.chase = self.chat.as_ref().is_some_and(|c| c.busy);
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
@@ -1270,6 +1344,7 @@ impl HaicoView {
 
 impl Render for HaicoView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow();
         self.layout_pin(cx);
         self.track_mention(window, cx);
         self.update_backdrop(window, cx);

@@ -17,12 +17,13 @@ use gpui_kit::component::{
     Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Textarea, TextareaState},
-    scroll::ScrollableElement as _,
-    text::{MarkdownExtensions, TextView},
+    scroll::{ScrollableElement as _, ScrollbarHandle},
+    text::{MarkdownExtensions, TextView, TextViewState},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -32,6 +33,73 @@ const STRIP: usize = 12;
 /// The widest the messages' column gets, and the room kept at its sides.
 pub const COLUMN: f32 = 792.;
 pub const SIDE: f32 = 24.;
+
+/// The parsed texts of the open chat's rows, by row and by name.
+///
+/// GPUI drops the state of an element that isn't drawn, and a text over 4 KB is parsed in the
+/// background: a long reply that came into view was a line high for a frame, and the list kept
+/// that height, so scrolling up into it threw the rows below down by all of its real one.
+#[derive(Clone, Default)]
+pub struct Texts(Rc<RefCell<HashMap<usize, HashMap<String, Entity<TextViewState>>>>>);
+
+impl Texts {
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    /// Whether row `ix` is as high as it will be.
+    pub fn ready(&self, ix: usize, cx: &App) -> bool {
+        self.0.borrow().get(&ix).is_none_or(|row| row.values().all(|text| !text.read(cx).is_parsing()))
+    }
+
+    fn state(&self, ix: usize, name: &str, text: &str, view: &WeakEntity<HaicoView>, cx: &mut App) -> Entity<TextViewState> {
+        let known = self.0.borrow().get(&ix).and_then(|row| row.get(name)).cloned();
+        if let Some(state) = known {
+            state.update(cx, |state, cx| state.set_text(text, cx));
+            return state;
+        }
+        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        // A row past the edge is measured but not drawn, so its parse would end unnoticed.
+        let view = view.clone();
+        cx.observe(&state, move |_, cx| _ = view.update(cx, |_, cx| cx.notify())).detach();
+        self.0.borrow_mut().entry(ix).or_default().insert(name.to_string(), state.clone());
+        state
+    }
+}
+
+/// The transcript's list for its scrollbar, which tells the view when the user moves it.
+#[derive(Clone)]
+struct Bar {
+    list: ListState,
+    moved: Rc<Cell<bool>>,
+}
+
+impl ScrollbarHandle for Bar {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        ScrollbarHandle::offset(&self.list)
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.moved.set(true);
+        ScrollbarHandle::set_offset(&self.list, offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.list.content_size()
+    }
+
+    fn start_drag(&self) {
+        self.list.start_drag();
+    }
+
+    fn end_drag(&self) {
+        self.list.end_drag();
+    }
+}
 
 /// What every row needs to draw itself.
 struct Rows {
@@ -43,6 +111,7 @@ struct Rows {
     editing: Option<usize>,
     edit_input: Entity<TextareaState>,
     view: WeakEntity<HaicoView>,
+    texts: Texts,
     p: Palette,
     last_user: Option<usize>,
 }
@@ -60,12 +129,13 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
         editing: view.editing,
         edit_input: view.edit_input.clone(),
         view: cx.entity().downgrade(),
+        texts: view.texts.clone(),
         p: *p,
         last_user: chat.messages.iter().rposition(|m| m.role == Role::User),
     });
     let spacer = view.spacer;
     let state = &view.list;
-    let scrolled_up = state.max_offset_for_scrollbar().y > px(0.) && !state.is_scrolled_to_end().unwrap_or(true);
+    let scrolled_up = !view.at_end();
     let bg = p.bg;
     let plain = !view.backdrop.shows();
     div()
@@ -78,13 +148,13 @@ pub fn render(view: &HaicoView, p: &Palette, cx: &mut Context<HaicoView>) -> Any
                 // The last row is the spacer under the messages (see `HaicoView::layout_pin`).
                 let row = if ix == rows.messages.len() { div().h(spacer).into_any_element() } else { row(&rows, ix, cx) };
                 match rows.compactions.iter().rposition(|c| c.at == ix) {
-                    Some(n) => div().w_full().child(summarized(&rows, ix, n)).child(row).into_any_element(),
+                    Some(n) => div().w_full().child(summarized(&rows, ix, n, cx)).child(row).into_any_element(),
                     None => row,
                 }
             })
             .size_full(),
         )
-        .vertical_scrollbar(state)
+        .vertical_scrollbar(&Bar { list: state.clone(), moved: view.moved.clone() })
         // There is more below: a fade says so, unless it would blot out the picture behind, and a
         // button goes there.
         .when(scrolled_up && plain, |d| {
@@ -155,7 +225,7 @@ fn empty(view: &HaicoView, p: &Palette) -> AnyElement {
 
 /// The line above row `ix` where notes took the place of the messages before it in what the
 /// model is sent; it opens to the notes.
-fn summarized(rows: &Rows, ix: usize, n: usize) -> impl IntoElement {
+fn summarized(rows: &Rows, ix: usize, n: usize, cx: &mut App) -> impl IntoElement {
     let p = rows.p;
     let key = format!("{}:notes{n}", rows.chat_id);
     let open = rows.open.contains(&key);
@@ -188,13 +258,13 @@ fn summarized(rows: &Rows, ix: usize, n: usize) -> impl IntoElement {
                         .bg(p.soft)
                         .text_color(p.text_2)
                         .text_size(px(13.5))
-                        .child(markdown(format!("{}/notes{n}", rows.chat_id), &rows.compactions[n].text)),
+                        .child(markdown(rows, ix, &format!("notes{n}"), &rows.compactions[n].text, cx)),
                 )
             }),
     )
 }
 
-fn row(rows: &Rows, ix: usize, cx: &App) -> AnyElement {
+fn row(rows: &Rows, ix: usize, cx: &mut App) -> AnyElement {
     let Some(m) = rows.messages.get(ix) else { return div().into_any_element() };
     let is_step = |m: &MessageView| m.role == Role::Assistant && (!m.tools.is_empty() || m.go_on.is_some());
     // A reply that used tools spans several messages; they read as one.
@@ -350,7 +420,7 @@ fn edit_box(rows: &Rows) -> impl IntoElement {
         )
 }
 
-fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement {
+fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, cx: &mut App) -> AnyElement {
     let p = rows.p;
     let key = format!("{}:{ix}", rows.chat_id);
     let group = SharedString::from(format!("msg-{ix}"));
@@ -391,7 +461,7 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
                         size(short),
                         size(&m.reasoning)
                     )))
-                    .child(markdown(format!("{}/{ix}/short", rows.chat_id), short))
+                    .child(markdown(rows, ix, "short", short, cx))
             });
             body = body.child(
                 div()
@@ -405,13 +475,13 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
                     .text_color(p.muted)
                     .text_size(px(13.5))
                     .children(short)
-                    .child(markdown(format!("{}/{ix}/reasoning", rows.chat_id), &m.reasoning)),
+                    .child(markdown(rows, ix, "reasoning", &m.reasoning, cx)),
             );
         }
     }
 
     if !m.text.trim().is_empty() {
-        body = body.child(markdown(format!("{}/{ix}", rows.chat_id), &m.text));
+        body = body.child(markdown(rows, ix, "text", &m.text, cx));
     } else if m.streaming && !m.thinking && m.drafting.is_empty() {
         body = body.child(typing(&p));
     }
@@ -443,7 +513,7 @@ fn assistant(rows: &Rows, ix: usize, m: &Rc<MessageView>, _: &App) -> AnyElement
     }
 
     if !m.tools.is_empty() {
-        body = body.child(tools(rows, ix, m, &key));
+        body = body.child(tools(rows, ix, m, &key, cx));
     }
     let go_on = m.go_on.as_ref().map(|why| HookNote { text: format!("Stop hook sent the model back to work: {why}"), bad: false });
     if go_on.is_some() || !m.hooks.is_empty() {
@@ -526,7 +596,7 @@ fn chips_top(m: &MessageView) -> f32 {
     if m.text.trim().is_empty() && m.error.is_none() { 2. } else { 10. }
 }
 
-fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement {
+fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str, cx: &mut App) -> impl IntoElement {
     let p = rows.p;
     let mut list = div().flex().flex_col().gap(px(2.)).mt(px(chips_top(m))).mb(px(if m.stopped { 10. } else { 4. }));
     for (i, call) in m.tools.iter().enumerate() {
@@ -545,7 +615,7 @@ fn tools(rows: &Rows, ix: usize, m: &MessageView, key: &str) -> impl IntoElement
                         .child(format!("Sub-agents · {done} of {} done", group.len())),
                 );
             }
-            list = list.child(sub_agent(rows, ix, i, m, call, format!("{key}:tool{i}")));
+            list = list.child(sub_agent(rows, ix, i, m, call, format!("{key}:tool{i}"), cx));
             continue;
         }
         let change = call.changes.first();
@@ -670,7 +740,7 @@ fn film_strip(paths: &[PathBuf]) -> Div {
 
 /// A sub-agent's row: what it is about, what it is doing or what came of it. It opens on its
 /// steps and its report.
-fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView, key: String) -> Div {
+fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView, key: String, cx: &mut App) -> Div {
     let p = rows.p;
     let open = rows.open.contains(&key);
     let pending = call.result.is_none() && rows.busy && !m.stopped;
@@ -762,7 +832,7 @@ fn sub_agent(rows: &Rows, ix: usize, i: usize, m: &MessageView, call: &ToolView,
                 .when(!steps.is_empty(), |d| d.mt(px(8.)).pt(px(8.)).border_t_1().border_color(p.border))
                 .text_size(px(13.5))
                 .text_color(p.text_2)
-                .child(markdown(format!("{}/{ix}/agent{i}", rows.chat_id), result)),
+                .child(markdown(rows, ix, &format!("agent{i}"), result, cx)),
         );
     }
     card.child(
@@ -936,8 +1006,9 @@ fn delete_btn(rows: &Rows, ix: usize) -> Stateful<Div> {
 }
 
 /// A reply's markdown, with the untrusted parts defused (see the module doc).
-fn markdown(id: String, text: &str) -> TextView {
-    TextView::markdown(SharedString::from(id), crate::markdown::latex_delimiters(text).into_owned())
+/// A text of row `ix`, which `name` tells from the row's others.
+fn markdown(rows: &Rows, ix: usize, name: &str, text: &str, cx: &mut App) -> TextView {
+    TextView::new(&rows.texts.state(ix, name, &crate::markdown::latex_delimiters(text), &rows.view, cx))
         .markdown_extensions(
             MarkdownExtensions::default().raw_html(false).plugin(math::InlineMath).plugin(math::BlockMath),
         )
